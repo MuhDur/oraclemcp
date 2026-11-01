@@ -549,6 +549,7 @@ fn serialize_nested_result(
     let mut rows = Vec::with_capacity(nested.rows.len());
     let mut total_bytes = 0usize;
     let mut byte_truncated = false;
+    let mut truncation = nested.truncation;
     for (row_index, row) in nested.rows.iter().enumerate() {
         let remaining = opts.max_nested_cursor_bytes.saturating_sub(total_bytes);
         let serialized = match &column_cache {
@@ -572,6 +573,7 @@ fn serialize_nested_result(
                         "row_count": 0,
                         "fetched_count": nested.fetched_count,
                         "truncated": true,
+                        "truncation": crate::OutputTruncation { kind: crate::OutputLimitKind::ByteLimit, limit: opts.max_nested_cursor_bytes, observed: Some(size) },
                     });
                     debug_assert!(
                         json_byte_len(&sentinel) <= NESTED_CURSOR_ERROR_SENTINEL_MAX_BYTES,
@@ -580,6 +582,11 @@ fn serialize_nested_result(
                     return sentinel;
                 }
                 byte_truncated = true;
+                truncation = Some(crate::OutputTruncation {
+                    kind: crate::OutputLimitKind::ByteLimit,
+                    limit: opts.max_nested_cursor_bytes,
+                    observed: Some(total_bytes.saturating_add(size)),
+                });
                 break;
             }
         };
@@ -590,19 +597,29 @@ fn serialize_nested_result(
             // remaining budget, so only an arithmetic/accounting defect could
             // reach here. Fail closed rather than emitting an oversized page.
             byte_truncated = true;
+            truncation = Some(crate::OutputTruncation {
+                kind: crate::OutputLimitKind::ByteLimit,
+                limit: opts.max_nested_cursor_bytes,
+                observed: None,
+            });
             break;
         };
         total_bytes = next_total;
         rows.push(value);
     }
     let row_count = rows.len();
-    json!({
+    let mut value = json!({
         "columns": nested.columns,
         "rows": rows,
         "row_count": row_count,
         "fetched_count": nested.fetched_count,
         "truncated": nested.truncated || byte_truncated || row_count < nested.rows.len(),
-    })
+    });
+    if let Some(truncation) = truncation {
+        value["truncation"] =
+            serde_json::to_value(truncation).expect("typed output cap serializes");
+    }
+    value
 }
 
 /// Serialize a row to a JSON object keyed by (last-wins) column name.
@@ -1009,6 +1026,7 @@ mod tests {
             row_count: 2,
             fetched_count: 2,
             truncated: false,
+            truncation: None,
         };
         let rendered = serialize_cell(
             &OracleCell::nested_result("REF CURSOR", nested),
@@ -1037,6 +1055,7 @@ mod tests {
             row_count: 2,
             fetched_count: 2,
             truncated: false,
+            truncation: None,
         };
         let rendered = serialize_cell(
             &OracleCell::nested_result("REF CURSOR", nested),
@@ -1061,6 +1080,7 @@ mod tests {
             row_count: 1,
             fetched_count: 1,
             truncated: false,
+            truncation: None,
         };
         let rendered = serialize_cell(
             &OracleCell::nested_result("REF CURSOR", nested),

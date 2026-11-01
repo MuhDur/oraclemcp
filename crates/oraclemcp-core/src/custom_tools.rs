@@ -83,6 +83,54 @@ pub enum OutputMode {
     Scalar,
 }
 
+/// Signed bounds for session-local diagnostic output. Capture is opt-in.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PackageDbmsOutput {
+    /// Enable capture only on the routine's own session.
+    pub enabled: bool,
+    /// Maximum returned lines.
+    pub max_lines: u32,
+    /// Maximum returned UTF-8 bytes, excluding JSON framing.
+    pub max_bytes: u32,
+}
+
+impl Default for PackageDbmsOutput {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_lines: 100,
+            max_bytes: 32_767,
+        }
+    }
+}
+
+/// Signed output shaping and cursor bounds for a package call.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PackageOutput {
+    /// Return the sole output value as the scalar result.
+    pub scalar: bool,
+    /// Bounded, off-by-default DBMS_OUTPUT capture.
+    pub dbms_output: PackageDbmsOutput,
+    /// Maximum rows for each REF CURSOR, using the query serializer.
+    pub max_rows: usize,
+    /// Maximum serialized row bytes for each REF CURSOR.
+    pub max_bytes: usize,
+}
+
+impl Default for PackageOutput {
+    fn default() -> Self {
+        let caps = oraclemcp_db::QueryCaps::default();
+        Self {
+            scalar: false,
+            dbms_output: PackageDbmsOutput::default(),
+            max_rows: caps.max_rows,
+            max_bytes: caps.max_result_bytes,
+        }
+    }
+}
+
 /// Dictionary-exact identity of one packaged overload; never executable text.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -122,7 +170,7 @@ pub enum PackageOracleType {
     Timestamp,
     /// Binary scalar.
     Raw,
-    /// Cursor output; unavailable until the bounded output executor is wired.
+    /// Bounded cursor output.
     RefCursor,
 }
 
@@ -134,7 +182,7 @@ pub enum PackageArgDirection {
     In,
     /// Output bind.
     Out,
-    /// Input/output bind; requires the later output adapter.
+    /// Input/output bind, using separate wire input and output slots.
     InOut,
     /// Function return, at dictionary position zero.
     Return,
@@ -178,11 +226,13 @@ impl PackageOracleType {
         }
     }
 
-    fn declaration(self, bytes: u32) -> String {
+    fn declaration(self, _bytes: u32) -> String {
         match self {
-            Self::Varchar2 => format!("VARCHAR2({bytes})"),
-            Self::Nvarchar2 => format!("NVARCHAR2({})", bytes.min(16_383)),
-            Self::Raw => format!("RAW({bytes})"),
+            // Receive the full PL/SQL scalar before applying the signed output
+            // cap, so exceeding a cap produces typed truncation, not ORA-06502.
+            Self::Varchar2 => "VARCHAR2(32767)".into(),
+            Self::Nvarchar2 => "NVARCHAR2(16383)".into(),
+            Self::Raw => "RAW(32767)".into(),
             Self::Timestamp => "TIMESTAMP(9)".into(),
             Self::Boolean => "BOOLEAN".into(),
             Self::RefCursor => "SYS_REFCURSOR".into(),
@@ -292,7 +342,9 @@ pub fn package_call_wrapper(
                 _ => bind,
             };
             sql.push_str(&format!("  omcp_p{index} := {expression};\n"));
-            bindings.push(arg.clone());
+            let mut input = arg.clone();
+            input.direction = PackageArgDirection::In;
+            bindings.push(input);
         }
     }
     sql.push_str("  ");
@@ -319,8 +371,17 @@ pub fn package_call_wrapper(
     sql.push_str(");\n");
     for (index, arg) in def.args.iter().enumerate() {
         if arg.direction != PackageArgDirection::In {
-            sql.push_str(&format!("  :{} := omcp_p{index};\n", arg.bind_name));
-            bindings.push(arg.clone());
+            let wire_name = if arg.direction == PackageArgDirection::InOut {
+                format!("omcp_io{index}")
+            } else {
+                arg.bind_name.clone()
+            };
+            sql.push_str(&format!("  :{wire_name} := omcp_p{index};\n"));
+            let mut output = arg.clone();
+            if output.direction == PackageArgDirection::InOut {
+                output.direction = PackageArgDirection::Out;
+            }
+            bindings.push(output);
         }
     }
     sql.push_str("END;");
@@ -356,12 +417,12 @@ pub struct CustomToolDef {
     /// Pinned complete call-closure fingerprint, inside the HMAC bytes.
     #[serde(default)]
     pub closure_sha256: Option<String>,
-    /// Request implicit results; unavailable until output shaping is wired.
+    /// Request implicit results; unsupported because RETURN_RESULT is unproven.
     #[serde(default)]
     pub implicit_results: bool,
-    /// Request captured DBMS_OUTPUT; unavailable until output shaping is wired.
+    /// Signed package-call output schema and hard bounds.
     #[serde(default)]
-    pub capture_dbms_output: bool,
+    pub output: PackageOutput,
     /// Typed parameters (bind-only).
     #[serde(default)]
     pub params: Vec<ParamDef>,
@@ -399,8 +460,8 @@ pub enum LoadError {
         /// Pending definition name.
         name: String,
     },
-    /// Valid output definition whose bounded execution is supplied by .10.15.
-    #[error("tool '{name}' output channel {channel} is unavailable until pvlqq.10.15")]
+    /// An output channel outside the supported bounded executor.
+    #[error("tool '{name}' output channel {channel} is unavailable")]
     OutputUnavailable {
         /// Definition name.
         name: String,
@@ -537,6 +598,7 @@ fn validate_package_definition(def: &CustomToolDef) -> Result<(), LoadError> {
     for (index, arg) in def.args.iter().enumerate() {
         if !is_bind_ident(&arg.bind_name)
             || arg.bind_name.len() > 128
+            || arg.bind_name.to_ascii_lowercase().starts_with("omcp_")
             || !binds.insert(arg.bind_name.to_ascii_uppercase())
             || matches!(
                 arg.bind_name.to_ascii_lowercase().as_str(),
@@ -588,7 +650,12 @@ fn validate_package_definition(def: &CustomToolDef) -> Result<(), LoadError> {
             "scalar output buffers exceed the aggregate 65536-byte bound",
         ));
     }
-    if def.output_mode == OutputMode::Scalar
+    if def.output_mode != OutputMode::Rows {
+        return Err(invalid(
+            "package scalar shaping requires output = { scalar = true }",
+        ));
+    }
+    if def.output.scalar
         && def
             .args
             .iter()
@@ -599,6 +666,40 @@ fn validate_package_definition(def: &CustomToolDef) -> Result<(), LoadError> {
         return Err(invalid(
             "scalar package output requires exactly one return/OUT slot",
         ));
+    }
+    if !(1..=oraclemcp_db::QueryCaps::MAX_ROWS).contains(&def.output.max_rows)
+        || !(1..=oraclemcp_db::QueryCaps::MAX_RESULT_BYTES).contains(&def.output.max_bytes)
+        || !(1..=10_000).contains(&def.output.dbms_output.max_lines)
+        || !(1..=1_000_000).contains(&def.output.dbms_output.max_bytes)
+    {
+        return Err(invalid(
+            "package output row, byte and line caps must be nonzero and bounded",
+        ));
+    }
+    let cursors = def
+        .args
+        .iter()
+        .filter(|arg| {
+            arg.oracle_type == PackageOracleType::RefCursor
+                && arg.direction != PackageArgDirection::In
+        })
+        .count();
+    if cursors
+        .checked_mul(def.output.max_bytes)
+        .is_none_or(|bytes| bytes > 67_108_864)
+    {
+        return Err(invalid(
+            "REF CURSOR outputs exceed the aggregate 64 MiB byte bound",
+        ));
+    }
+    if def.args.iter().any(|arg| {
+        arg.oracle_type == PackageOracleType::RefCursor
+            && matches!(
+                arg.direction,
+                PackageArgDirection::In | PackageArgDirection::InOut
+            )
+    }) {
+        return Err(invalid("REF CURSOR supports output and return slots only"));
     }
     let mut params = std::collections::BTreeSet::new();
     for param in &def.params {
@@ -653,25 +754,12 @@ fn validate_package_definition(def: &CustomToolDef) -> Result<(), LoadError> {
 }
 
 impl CustomToolDef {
-    /// Unsupported package output remains unadvertised until .10.15.
+    /// Implicit results remain unavailable; supporting output never admits
+    /// DBMS_SQL.RETURN_RESULT or changes its Unknown effect classification.
     #[must_use]
     pub fn deferred_package_output(&self) -> Option<&'static str> {
         if self.implicit_results {
             Some("implicit results")
-        } else if self.capture_dbms_output {
-            Some("DBMS_OUTPUT")
-        } else if self
-            .args
-            .iter()
-            .any(|arg| arg.oracle_type == PackageOracleType::RefCursor)
-        {
-            Some("REF_CURSOR")
-        } else if self
-            .args
-            .iter()
-            .any(|arg| arg.direction == PackageArgDirection::InOut)
-        {
-            Some("IN OUT")
         } else {
             None
         }
@@ -734,7 +822,7 @@ impl CustomToolDef {
         if !self.args.is_empty()
             || self.closure_sha256.is_some()
             || self.implicit_results
-            || self.capture_dbms_output
+            || self.output != PackageOutput::default()
         {
             return Err(invalid(
                 "package argument, closure and output-channel fields require a routine",
@@ -851,12 +939,81 @@ impl CustomToolDef {
     /// The registry descriptor for this tool (live-DB tier).
     #[must_use]
     pub fn to_descriptor(&self) -> ToolDescriptor {
-        ToolDescriptor::new(
+        let descriptor = ToolDescriptor::new(
             self.name.clone(),
             ToolTier::FoundationLiveDb,
             self.description.clone(),
         )
-        .with_input_schema(self.input_schema())
+        .with_input_schema(self.input_schema());
+        if self.routine.is_some() {
+            descriptor.with_output_schema(self.package_output_schema())
+        } else {
+            descriptor
+        }
+    }
+
+    /// Output slots derive from the same signed directions/types that must
+    /// match the pinned ALL_ARGUMENTS rows before live activation.
+    #[must_use]
+    pub fn package_output_schema(&self) -> Value {
+        let mut properties = Map::new();
+        for arg in self
+            .args
+            .iter()
+            .filter(|arg| arg.direction != PackageArgDirection::In)
+        {
+            let schema = match arg.oracle_type {
+                PackageOracleType::RefCursor => json!({
+                    "type":["object","null"], "properties": {
+                        "rows":{"type":"array", "maxItems":self.output.max_rows},
+                        "row_count":{"type":"integer"}, "truncated":{"type":"boolean"},
+                        "truncation":{"type":"object"}
+                    }
+                }),
+                PackageOracleType::Boolean => json!({"type":["boolean","null"]}),
+                PackageOracleType::Raw => json!({"type":["object","string","null"],
+                    "properties":{"encoding":{"const":"base64"},"data":{"type":"string"},
+                        "byte_length":{"type":"integer"},"truncated":{"type":"boolean"}}}),
+                PackageOracleType::BinaryFloat | PackageOracleType::BinaryDouble =>
+                // The shared serializer retains nonfinite or >15 digit
+                // floating values as strings rather than losing precision.
+                {
+                    json!({"type":["number","string","null"]})
+                }
+                // NUMBER uses the query serializer's lossless string form.
+                _ => json!({"type":["string","null"]}),
+            };
+            properties.insert(arg.bind_name.clone(), schema);
+        }
+        let mut output = Map::new();
+        if self.output.scalar {
+            output.insert(
+                "value".into(),
+                properties.into_values().next().unwrap_or(json!({})),
+            );
+        } else {
+            output.insert(
+                "rows".into(),
+                json!({"type":"array","maxItems":1,
+                "items":{"type":"object","properties":properties,"additionalProperties":false}}),
+            );
+        }
+        output.insert("truncated".into(), json!({"type":"boolean"}));
+        output.insert(
+            "truncations".into(),
+            json!({"type":"array","items":{"type":"object"}}),
+        );
+        if self.output.dbms_output.enabled {
+            output.insert(
+                "dbms_output".into(),
+                json!({"type":"object", "properties":{
+                    "lines":{"type":"array","maxItems":self.output.dbms_output.max_lines,
+                        "items":{"type":"string"}}, "truncated":{"type":"boolean"},
+                    "truncation":{"type":"object"}
+                }}),
+            );
+        }
+        json!({"type":"object","properties":output})
     }
 }
 
@@ -976,8 +1133,8 @@ pub fn load_tools(
 // ── HMAC signing on protected profiles (P1-13e / 2.12.5) ──────────────────────
 
 const SIGNATURE_DOMAIN: &str = "oraclemcp.custom-tool.definition";
-const SIGNATURE_VERSION: &str = "v3";
-const SIGNATURE_PREFIX: &str = "oraclemcp-custom-tool:v3:hmac-sha256:";
+const SIGNATURE_VERSION: &str = "v4";
+const SIGNATURE_PREFIX: &str = "oraclemcp-custom-tool:v4:hmac-sha256:";
 
 fn push_len_prefixed(out: &mut Vec<u8>, value: &[u8]) {
     let len = u64::try_from(value.len()).expect("custom-tool field length fits in u64");
@@ -1001,7 +1158,7 @@ fn push_optional_field(out: &mut Vec<u8>, label: &str, value: Option<&str>) {
     }
 }
 
-/// The v3 canonical byte sequence, including structured routine identity and pin.
+/// The v4 canonical bytes include structured identity, closure pin and output bounds.
 ///
 /// The domain and version are explicit, every semantic or agent-visible field
 /// is encoded in a fixed order, optional-field presence is unambiguous, and
@@ -1020,7 +1177,7 @@ fn canonical_bytes(def: &CustomToolDef) -> Vec<u8> {
         args,
         closure_sha256,
         implicit_results,
-        capture_dbms_output,
+        output,
         params,
         output_mode,
         declared_level,
@@ -1046,8 +1203,11 @@ fn canonical_bytes(def: &CustomToolDef) -> Vec<u8> {
     push_optional_field(&mut out, "closure_sha256", closure_sha256.as_deref());
     push_len_prefixed(&mut out, b"implicit_results");
     out.push(u8::from(*implicit_results));
-    push_len_prefixed(&mut out, b"capture_dbms_output");
-    out.push(u8::from(*capture_dbms_output));
+    push_len_prefixed(&mut out, b"output");
+    push_len_prefixed(
+        &mut out,
+        &serde_json::to_vec(output).expect("typed output serializes"),
+    );
     push_field(
         &mut out,
         "output_mode",
@@ -1147,7 +1307,8 @@ pub fn enforce_signature(
 }
 
 fn is_legacy_signature(signature: &str) -> bool {
-    signature.starts_with("oraclemcp-custom-tool:v2:")
+    signature.starts_with("oraclemcp-custom-tool:v3:")
+        || signature.starts_with("oraclemcp-custom-tool:v2:")
         || signature.len() == 64
             && signature
                 .bytes()
@@ -1521,11 +1682,159 @@ mod tests {
         let mut implicit = def.clone();
         implicit.implicit_results = true;
         let mut output = def.clone();
-        output.capture_dbms_output = true;
+        output.output.dbms_output.enabled = true;
         for changed in [pin, identity, argument, implicit, output] {
             assert!(!verify_signature(&changed, &key()));
             assert!(enforce_signature(&changed, &key(), true).is_err());
         }
+        let mut changed = def.clone();
+        changed.output.scalar = true;
+        assert!(!verify_signature(&changed, &key()));
+        let mut changed = def.clone();
+        changed.output.dbms_output.enabled = true;
+        assert!(!verify_signature(&changed, &key()));
+        let mut changed = def.clone();
+        changed.output.dbms_output.max_lines += 1;
+        assert!(!verify_signature(&changed, &key()));
+        let mut changed = def.clone();
+        changed.output.dbms_output.max_bytes += 1;
+        assert!(!verify_signature(&changed, &key()));
+        let mut changed = def.clone();
+        changed.output.max_rows += 1;
+        assert!(!verify_signature(&changed, &key()));
+        let mut changed = def.clone();
+        changed.output.max_bytes += 1;
+        assert!(!verify_signature(&changed, &key()));
+    }
+
+    #[test]
+    fn output_out_and_inout_binds_typed() {
+        let mut def = package_def();
+        def.args[1].direction = PackageArgDirection::InOut;
+        let mut rows = package_argument_rows();
+        replace_argument_cell(&mut rows[1], "IN_OUT", "IN/OUT");
+        let wrapper = package_call_wrapper(&def, &rows).unwrap();
+        assert!(wrapper.sql.contains("omcp_p1 := :x;"));
+        assert!(wrapper.sql.contains(":omcp_io1 := omcp_p1;"));
+        assert_eq!(
+            wrapper
+                .bindings
+                .iter()
+                .map(|a| (&*a.bind_name, a.direction))
+                .collect::<Vec<_>>(),
+            [
+                ("x", PackageArgDirection::In),
+                ("result", PackageArgDirection::Return),
+                ("x", PackageArgDirection::Out)
+            ]
+        );
+        def.args[1].bind_name = "omcp_io1".into();
+        def.params[0].name = "omcp_io1".into();
+        assert!(
+            def.validate().is_err(),
+            "generated wire names cannot be captured"
+        );
+    }
+
+    #[test]
+    fn output_scalar_return() {
+        let mut def = package_def();
+        def.output.scalar = true;
+        def.validate().unwrap();
+        assert_eq!(
+            def.package_output_schema()["properties"]["value"]["type"],
+            json!(["string", "null"])
+        );
+        def.args[1].direction = PackageArgDirection::InOut;
+        assert!(def.validate().is_err(), "scalar output requires one slot");
+    }
+
+    #[test]
+    fn output_dbms_output_off_by_default() {
+        let def = package_def();
+        assert!(!def.output.dbms_output.enabled);
+        assert!(
+            def.package_output_schema()["properties"]
+                .get("dbms_output")
+                .is_none()
+        );
+        for max_bytes in [0, 1_000_001] {
+            let mut invalid = def.clone();
+            invalid.output.dbms_output.max_bytes = max_bytes;
+            assert!(invalid.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn output_cursor_schema_uses_pinned_type_and_signed_caps() {
+        let mut def = package_def();
+        def.args[0].oracle_type = PackageOracleType::RefCursor;
+        def.output.max_rows = 3;
+        let mut rows = package_argument_rows();
+        replace_argument_cell(&mut rows[0], "DATA_TYPE", "REF CURSOR");
+        let wrapper = package_call_wrapper(&def, &rows).unwrap();
+        assert!(wrapper.sql.contains("omcp_p0 SYS_REFCURSOR;"));
+        assert_eq!(
+            def.package_output_schema()["properties"]["rows"]["items"]["properties"]["result"]["properties"]
+                ["rows"]["maxItems"],
+            3
+        );
+    }
+
+    #[test]
+    fn output_cursor_aggregate_budget_and_float_schema_are_bounded() {
+        let mut def = package_def();
+        for ty in [
+            PackageOracleType::BinaryFloat,
+            PackageOracleType::BinaryDouble,
+        ] {
+            def.args[0].oracle_type = ty;
+            assert_eq!(
+                def.package_output_schema()["properties"]["rows"]["items"]["properties"]["result"]
+                    ["type"],
+                json!(["number", "string", "null"])
+            );
+        }
+        def.args[0].oracle_type = PackageOracleType::RefCursor;
+        def.output.max_bytes = 25 * 1024 * 1024;
+        def.validate().unwrap();
+        def.args.push(PackageArgDef {
+            oracle_name: Some("P_C".into()),
+            oracle_type: PackageOracleType::RefCursor,
+            direction: PackageArgDirection::Out,
+            bind_name: "cursor2".into(),
+            max_bytes: 1,
+        });
+        def.validate().unwrap();
+        let mut third = def.args.last().unwrap().clone();
+        third.oracle_name = Some("P_D".into());
+        third.bind_name = "cursor3".into();
+        def.args.push(third);
+        assert!(
+            matches!(def.validate(), Err(LoadError::Invalid { reason, .. })
+            if reason.contains("aggregate 64 MiB"))
+        );
+    }
+
+    #[test]
+    fn output_cursor_hard_caps_match_query_limits() {
+        let mut def = package_def();
+        def.args[0].oracle_type = PackageOracleType::RefCursor;
+        def.output.max_rows = 5_000;
+        def.output.max_bytes = 25 * 1024 * 1024;
+        def.validate().unwrap();
+        let mut rows = def.clone();
+        rows.output.max_rows += 1;
+        assert!(
+            rows.validate().is_err(),
+            "query row ceiling must apply to signed cursor output"
+        );
+        let mut bytes = def;
+        bytes.output.max_bytes += 1;
+        assert!(
+            bytes.validate().is_err(),
+            "query byte ceiling must apply to signed cursor output"
+        );
     }
 
     #[test]
@@ -1545,13 +1854,15 @@ mod tests {
     }
 
     #[test]
-    fn custom_tool_refcursor_remains_unavailable_before_bounded_executor() {
+    fn custom_tool_refcursor_requires_exact_pinned_type_before_bounded_executor() {
         let mut def = package_def();
         def.args[0].oracle_type = PackageOracleType::RefCursor;
         let mut rows = package_argument_rows();
         replace_argument_cell(&mut rows[0], "DATA_TYPE", "REF CURSOR");
-        assert!(matches!(package_call_wrapper(&def, &rows),
-            Err(LoadError::OutputUnavailable { channel, .. }) if channel == "REF_CURSOR"));
+        let wrapper = package_call_wrapper(&def, &rows).unwrap();
+        assert!(wrapper.sql.contains("omcp_p0 SYS_REFCURSOR;"));
+        replace_argument_cell(&mut rows[0], "DATA_TYPE", "NUMBER");
+        assert!(package_call_wrapper(&def, &rows).is_err());
     }
 
     #[test]
@@ -1620,7 +1931,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_tool_deferred_outputs_are_typed_unavailable() {
+    fn custom_tool_implicit_results_remain_typed_unavailable() {
         let mut def = package_def();
         def.implicit_results = true;
         assert!(matches!(
@@ -1628,11 +1939,8 @@ mod tests {
             Err(LoadError::OutputUnavailable { .. })
         ));
         def.implicit_results = false;
-        def.capture_dbms_output = true;
-        assert!(matches!(
-            package_call_wrapper(&def, &package_argument_rows()),
-            Err(LoadError::OutputUnavailable { .. })
-        ));
+        def.output.dbms_output.enabled = true;
+        assert!(package_call_wrapper(&def, &package_argument_rows()).is_ok());
     }
 
     const FORM_A: &str = r#"
@@ -1917,7 +2225,7 @@ mod tests {
             args: Vec::new(),
             closure_sha256: None,
             implicit_results: false,
-            capture_dbms_output: false,
+            output: PackageOutput::default(),
             params: vec![
                 p("acct", ParamType::String, true),
                 p("region", ParamType::String, false),
@@ -2007,7 +2315,7 @@ mod tests {
             args: Vec::new(),
             closure_sha256: None,
             implicit_results: false,
-            capture_dbms_output: false,
+            output: PackageOutput::default(),
             params: vec![],
             output_mode: OutputMode::Rows,
             declared_level: declared.map(str::to_owned),
@@ -2164,7 +2472,7 @@ mod tests {
             args: Vec::new(),
             closure_sha256: None,
             implicit_results: false,
-            capture_dbms_output: false,
+            output: PackageOutput::default(),
             params: vec![
                 ParamDef {
                     name: "id".to_owned(),
@@ -2338,14 +2646,19 @@ mod tests {
         assert_eq!(first, reordered);
         assert_eq!(sign(&first, &key), sign(&reordered, &key));
         // Independently framed with Python struct.pack('>Q') and HMAC-SHA256;
-        // v3 authenticates the new routine/args/pin/output-channel fields.
+        // v4 authenticates the nested output configuration and all its bounds.
         assert_eq!(
             sign(&first, &key),
-            "oraclemcp-custom-tool:v3:hmac-sha256:\
-             84e3613abe4ece9ba5bf19ec82ac39408bcf2cffa6f4431705cab279bbbb11e7"
+            "oraclemcp-custom-tool:v4:hmac-sha256:\
+             95ae319370fc83bf107830234e5cb0e9268507395c594995c02858bde8bfe679"
         );
         let mut legacy = first.clone();
         legacy.signature = Some("oraclemcp-custom-tool:v2:hmac-sha256:59f9f7837480370e5004158d8ad6e7a0d5fc344615758f412579d183c3d0e1fc".into());
+        assert!(matches!(
+            enforce_signature(&legacy, &key, false),
+            Err(LoadError::SignatureVersionUnsupported { .. })
+        ));
+        legacy.signature = Some("oraclemcp-custom-tool:v3:hmac-sha256:84e3613abe4ece9ba5bf19ec82ac39408bcf2cffa6f4431705cab279bbbb11e7".into());
         assert!(matches!(
             enforce_signature(&legacy, &key, false),
             Err(LoadError::SignatureVersionUnsupported { .. })
@@ -2476,7 +2789,7 @@ mod tests {
             args: Vec::new(),
             closure_sha256: None,
             implicit_results: false,
-            capture_dbms_output: false,
+            output: PackageOutput::default(),
             params,
             output_mode: OutputMode::Rows,
             declared_level: None,
@@ -2615,7 +2928,7 @@ mod tests {
             args: Vec::new(),
             closure_sha256: None,
             implicit_results: false,
-            capture_dbms_output: false,
+            output: PackageOutput::default(),
             params: vec![p("id", ParamType::Integer, true)],
             output_mode: OutputMode::Rows,
             declared_level: None,

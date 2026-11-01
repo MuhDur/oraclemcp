@@ -285,8 +285,15 @@ async fn load_sources(
                 "PROCEDURE" => Some("PROCEDURE"),
                 "PACKAGE"
                     if dependency.owner == "SYS"
-                        && matches!(dependency.name.as_str(), "STANDARD" | "DBMS_STANDARD") =>
+                        && (matches!(dependency.name.as_str(), "STANDARD" | "DBMS_STANDARD")
+                            || input.use_context == MutationRoutineUse::CustomToolCall
+                                && dependency.name == "DBMS_OUTPUT") =>
                 {
+                    // The engine models only the exact, qualified output
+                    // producers as session effects. Other members/shadowing
+                    // remain Unknown. Keep this dictionary identity and DDL
+                    // time in captured dependencies; a wrapped SYS body is
+                    // not substituted for that reviewed primitive contract.
                     None
                 }
                 "PACKAGE" | "PACKAGE BODY" => Some("PACKAGE BODY"),
@@ -548,12 +555,17 @@ fn constant_policy_returns(
             | Statement::ForLoop { .. }
             | Statement::WhileLoop { .. }
             | Statement::NestedBlock { .. }
+            | Statement::ValueBinding { .. }
+            | Statement::LocalTypeBinding { .. }
+            | Statement::ValueScopeStart { .. }
+            | Statement::ValueScopeEnd
             | Statement::Null
             | Statement::Assignment { .. }
             | Statement::Raise { .. }
             | Statement::Exit { .. }
             | Statement::ExecuteImmediate { .. }
             | Statement::Sql { .. }
+            | Statement::OpenCursor { .. }
             | Statement::TransactionControl { .. }
             | Statement::Unrecognized { .. } => {}
         }
@@ -760,6 +772,7 @@ pub(crate) struct PackageCallEffects {
     pub(crate) proof: MutationRoutineProof,
     pub(crate) fact_key: oraclemcp_db::ClosureFactKey,
     pub(crate) literal_sql: Vec<String>,
+    pub(crate) static_sql: Vec<String>,
 }
 
 impl EngineMutationEffects {
@@ -800,13 +813,19 @@ impl EngineMutationEffects {
             return Err(Unknown::EffectProofUnavailable);
         }
         let mut literal_sql = Vec::new();
+        let mut static_sql = Vec::new();
         for id in &closure.units {
             let unit = run
                 .invocation_index
                 .units
                 .get(id)
                 .ok_or(Unknown::EffectProofUnavailable)?;
-            project_literal_sql(&unit.statements, &mut literal_sql)?;
+            project_literal_sql(
+                &unit.statements,
+                &closure,
+                &mut literal_sql,
+                &mut static_sql,
+            )?;
         }
         let literal_sql = source_ordered_literal_sql(&literals, literal_sql)?;
         if !has(RoutineEffect::Ddl)
@@ -830,13 +849,14 @@ impl EngineMutationEffects {
             return Err(Unknown::EffectSourceMismatch);
         }
         let fingerprint = digest(&encoded(&(
-            "package-call-engine/v1",
+            "package-call-engine/v2-output",
             &identity,
             source,
             &sources.members,
             &sources.dependencies,
             &effects,
             &literal_sql,
+            &static_sql,
             oraclemcp_guard::SYS_EFFECTS_TOML,
         )));
         Ok(PackageCallEffects {
@@ -855,6 +875,7 @@ impl EngineMutationEffects {
                 mutations,
             },
             literal_sql,
+            static_sql,
         })
     }
 }
@@ -880,11 +901,22 @@ fn package_effects_level(
 // invocation closure. Nested bodies use the engine's own IR lowering function.
 fn project_literal_sql(
     statements: &[plsql_ir::Statement],
+    closure: &plsql_engine::InvocationClosureV1,
     output: &mut Vec<String>,
+    static_sql: &mut Vec<String>,
 ) -> Result<(), Unknown> {
     use plsql_ir::{Expr, Statement, expr::lower_expression, stmt::lower_statement_body};
     let mut pending = vec![(0_u8, statements.to_vec())];
     let mut bytes = 0_usize;
+    if !closure.clean
+        || !closure.unknown_reasons.is_empty()
+        || closure
+            .effects
+            .effects
+            .contains(&plsql_engine::RoutineEffect::Unknown)
+    {
+        return Err(Unknown::EffectProofUnavailable);
+    }
     while let Some((depth, statements)) = pending.pop() {
         if depth > 32 {
             return Err(Unknown::ClosureCapExhausted);
@@ -902,9 +934,17 @@ fn project_literal_sql(
                     bytes = bytes.saturating_add(sql.len());
                     output.push(sql);
                 }
-                Statement::ExecuteImmediate { .. } | Statement::Unrecognized { .. } => {
+                Statement::ExecuteImmediate { .. } => {
                     return Err(Unknown::EffectProofUnavailable);
                 }
+                Statement::OpenCursor { query_text, .. } => {
+                    bytes = bytes.saturating_add(query_text.len());
+                    static_sql.push(query_text);
+                }
+                // A complete engine closure has already resolved procedure
+                // calls and modeled exact supplied output primitives. This
+                // projection collects SQL only; it cannot invent purity.
+                Statement::Unrecognized { .. } => {}
                 Statement::If {
                     arms,
                     else_body_text,
@@ -922,7 +962,9 @@ fn project_literal_sql(
                 bytes = bytes.saturating_add(body.len());
                 pending.push((depth + 1, lower_statement_body(&body)));
             }
-            if bytes > MAX_MUTATION_SOURCE_BYTES || output.len() > MAX_MUTATION_SCOPES {
+            if bytes > MAX_MUTATION_SOURCE_BYTES
+                || output.len().saturating_add(static_sql.len()) > MAX_MUTATION_SCOPES
+            {
                 return Err(Unknown::ClosureCapExhausted);
             }
         }

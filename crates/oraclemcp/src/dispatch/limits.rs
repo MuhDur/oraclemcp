@@ -51,9 +51,9 @@ pub(super) const MAX_SAMPLE_MAX_ROWS: usize = 1_000;
 /// Default cap on `oracle_read_clob` text when the caller omits it.
 pub(super) const DEFAULT_LOB_MAX_CHARS: usize = 1_000_000;
 /// Hard cap on `oracle_query` rows per page when a caller supplies max_rows/limit.
-pub(super) const MAX_QUERY_MAX_ROWS: usize = 5_000;
+pub(super) const MAX_QUERY_MAX_ROWS: usize = oraclemcp_db::QueryCaps::MAX_ROWS;
 /// Hard cap on serialized bytes per `oracle_query` page.
-pub(super) const MAX_QUERY_RESULT_BYTES: usize = 25 * 1024 * 1024;
+pub(super) const MAX_QUERY_RESULT_BYTES: usize = oraclemcp_db::QueryCaps::MAX_RESULT_BYTES;
 /// Arrow cells use compact JSON literals so the IPC stream preserves the exact
 /// governed JSON value contract (including lossless NUMBER strings, truncated
 /// LOB objects, and nested structured cells) without a type-coercion escape.

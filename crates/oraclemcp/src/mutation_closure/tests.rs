@@ -1,5 +1,55 @@
 use super::*;
 
+fn custom_output_engine_closure(source: &str) -> plsql_engine::InvocationClosureV1 {
+    crate::plsql_tools::on_engine_stack(|| {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("output.sql"), source).unwrap();
+        let run = plsql_engine::analyze_project(plsql_engine::AnalysisRequest {
+            project_root: project.path().to_owned(),
+            cache: plsql_engine::CacheConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        run.invocation_index
+            .closure(&plsql_engine::InvocationShapeV1 {
+                routine_id: "APP.PF".into(),
+                ..Default::default()
+            })
+    })
+    .unwrap()
+}
+
+#[test]
+fn custom_output_cursor_and_logging_source_effects_are_complete() {
+    let mut failures = Vec::new();
+    for source in [
+        "CREATE FUNCTION APP.PF RETURN SYS_REFCURSOR IS C SYS_REFCURSOR; BEGIN OPEN C FOR SELECT 7 AS N FROM SYS.DUAL; RETURN C; END;",
+        "CREATE PROCEDURE APP.PF IS BEGIN SYS.DBMS_OUTPUT.PUT_LINE('native output'); END;",
+    ] {
+        let proof = custom_output_engine_closure(source);
+        if !proof.clean {
+            failures.push(format!("{proof:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn custom_output_opaque_name_arguments_are_not_an_absence_proof() {
+    for argument in ["APP.F", "APP.PKG.F"] {
+        let proof = custom_output_engine_closure(&format!(
+            "CREATE PROCEDURE APP.PF IS BEGIN SYS.DBMS_OUTPUT.PUT_LINE({argument}); END;"
+        ));
+        assert!(
+            !proof.clean,
+            "unresolved output argument {argument} was treated as pure: {proof:?}"
+        );
+    }
+}
+
 #[test]
 fn package_effects_reject_implicit_commit_mixes_and_unknown_dynamic_sql() {
     use oraclemcp_guard::{OperatingLevel, RoutineEffectsV1};

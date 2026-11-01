@@ -768,6 +768,64 @@ pub struct DbmsOutput {
     pub truncated: bool,
 }
 
+/// Byte-accurate diagnostic output with a typed reason for any cap.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundedDbmsOutput {
+    /// Complete or UTF-8-safe prefix lines in emission order.
+    pub lines: Vec<String>,
+    /// Total UTF-8 bytes in the returned lines.
+    pub bytes: usize,
+    /// Whether any output was omitted.
+    pub truncated: bool,
+    /// The first bound that omitted output; absent only for a complete drain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncation: Option<crate::OutputTruncation>,
+}
+
+fn bound_dbms_output(output: DbmsOutput, max_lines: usize, max_bytes: usize) -> BoundedDbmsOutput {
+    use crate::{OutputLimitKind, OutputTruncation};
+    let mut bounded = BoundedDbmsOutput::default();
+    for line in output.lines {
+        let (kind, limit, observed) = if bounded.lines.len() == max_lines {
+            (
+                OutputLimitKind::LineLimit,
+                max_lines,
+                bounded.lines.len().checked_add(1),
+            )
+        } else if line.len() > max_bytes.saturating_sub(bounded.bytes) {
+            let mut end = max_bytes.saturating_sub(bounded.bytes).min(line.len());
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            let observed = bounded.bytes.checked_add(line.len());
+            bounded.bytes += end;
+            if end > 0 {
+                bounded.lines.push(line[..end].to_owned());
+            }
+            (OutputLimitKind::ByteLimit, max_bytes, observed)
+        } else {
+            bounded.bytes += line.len();
+            bounded.lines.push(line);
+            continue;
+        };
+        bounded.truncation = Some(OutputTruncation {
+            kind,
+            limit,
+            observed,
+        });
+        break;
+    }
+    if bounded.truncation.is_none() && output.truncated {
+        bounded.truncation = Some(OutputTruncation {
+            kind: OutputLimitKind::ByteLimit,
+            limit: max_bytes,
+            observed: None,
+        });
+    }
+    bounded.truncated = bounded.truncation.is_some();
+    bounded
+}
+
 /// Adapter-layer PL/SQL routine argument for IN, OUT, IN-OUT, and return values.
 ///
 /// This type is intentionally **not** deserializable: routine execution is an
@@ -781,6 +839,7 @@ pub struct OracleRoutineArg {
     /// The caller's input value, kept so a backend with its own driver binds
     /// the same value instead of re-decoding the driver-cx wire form.
     input: Option<OracleBind>,
+    cursor_caps: Option<(usize, usize)>,
 }
 
 /// How a backend other than driver-cx sees one routine argument.
@@ -798,6 +857,7 @@ impl OracleRoutineArg {
         Ok(Self {
             bind: oracle_bind_to_driver(&value)?,
             input: Some(value),
+            cursor_caps: None,
         })
     }
 
@@ -812,6 +872,7 @@ impl OracleRoutineArg {
                 buffer_size,
             },
             input: None,
+            cursor_caps: None,
         }
     }
 
@@ -830,6 +891,7 @@ impl OracleRoutineArg {
                 buffer_size,
             },
             input: None,
+            cursor_caps: None,
         }
     }
 
@@ -846,6 +908,24 @@ impl OracleRoutineArg {
         buffer_size: u32,
     ) -> Self {
         Self::object_output_inner(schema, type_name, oid, version, buffer_size, false)
+    }
+
+    /// A REF CURSOR output carrying its admitted row and compact-byte budgets.
+    /// The result is materialized and serialized under these caps before it
+    /// crosses the adapter boundary; it never exposes a live cursor handle.
+    pub fn ref_cursor(caps: crate::QueryCaps) -> Result<Self, DbError> {
+        if caps.max_rows == 0
+            || caps.max_rows > crate::QueryCaps::MAX_ROWS
+            || caps.max_result_bytes == 0
+            || caps.max_result_bytes > crate::QueryCaps::MAX_RESULT_BYTES
+        {
+            return Err(DbError::Execute(
+                "REF CURSOR budgets are outside the bounded query limits".into(),
+            ));
+        }
+        let mut arg = Self::output(102, 1, 0);
+        arg.cursor_caps = Some((caps.max_rows, caps.max_result_bytes));
+        Ok(arg)
     }
 
     /// Build an object return-value argument.
@@ -881,6 +961,7 @@ impl OracleRoutineArg {
                 is_return,
             },
             input: None,
+            cursor_caps: None,
         }
     }
 
@@ -1496,6 +1577,25 @@ pub trait OracleConnection: Send + Sync {
         Err(DbError::Execute(
             "DBMS_OUTPUT capture is not supported by this Oracle backend".to_owned(),
         ))
+    }
+
+    /// Drain with one-line/one-character lookahead so an exact fit is complete.
+    /// The returned payload uses UTF-8 byte bounds, independent of NLS settings.
+    async fn read_bounded_dbms_output(
+        &self,
+        cx: &Cx,
+        max_lines: usize,
+        max_bytes: usize,
+    ) -> Result<BoundedDbmsOutput, DbError> {
+        if !(1..=10_000).contains(&max_lines) || !(1..=1_000_000).contains(&max_bytes) {
+            return Err(DbError::Execute(
+                "DBMS_OUTPUT requires nonzero bounded line and byte caps".into(),
+            ));
+        }
+        let output = self
+            .read_dbms_output(cx, max_lines + 1, max_bytes + 1)
+            .await?;
+        Ok(bound_dbms_output(output, max_lines, max_bytes))
     }
 
     /// Commit the current transaction on this session. There is intentionally
@@ -2572,6 +2672,7 @@ mod driver {
     use crate::types::{
         IamTokenRefreshError, IamTokenSourceHandle, OracleBind, OracleCell, OracleConnectOptions,
         OracleConnectionInfo, OracleNestedResult, OracleRow, OracleSessionIdentity,
+        OutputLimitKind, OutputTruncation,
     };
     use asupersync::Cx;
     use asupersync::combinator::try_commit_section;
@@ -3431,6 +3532,22 @@ mod driver {
         }
     }
 
+    /// Custody of output cursors that have not yet reached the materializer.
+    /// Validation errors, an earlier scalar error, and dropped futures must
+    /// close later cursor slots too.
+    struct PendingRoutineCursors<'a> {
+        inner: &'a mut oraclemcp_driver_cx::Connection,
+        ids: std::collections::BTreeSet<u32>,
+    }
+
+    impl Drop for PendingRoutineCursors<'_> {
+        fn drop(&mut self) {
+            for id in &self.ids {
+                self.inner.close_cursor(*id);
+            }
+        }
+    }
+
     async fn routine_out_binds(
         cx: &Cx,
         inner: &mut oraclemcp_driver_cx::Connection,
@@ -3440,6 +3557,21 @@ mod driver {
         serialize_opts: &SerializeOptions,
         limits: super::WireLimits,
     ) -> Result<Vec<OracleCell>, DbError> {
+        let mut pending = PendingRoutineCursors {
+            inner,
+            ids: result
+                .out_values
+                .iter()
+                .filter_map(|(_, value)| match value {
+                    Some(QueryValue::Cursor(cursor))
+                        if cursor.cursor_id != 0 && u16::try_from(cursor.cursor_id).is_ok() =>
+                    {
+                        Some(cursor.cursor_id)
+                    }
+                    _ => None,
+                })
+                .collect(),
+        };
         let output_args: Vec<(usize, &OracleRoutineArg)> = args
             .iter()
             .enumerate()
@@ -3449,21 +3581,163 @@ mod driver {
         let mut out = Vec::with_capacity(output_args.len());
         for ((index, arg), value) in output_args.into_iter().zip(ordered) {
             let metadata = routine_arg_metadata(index, arg);
-            out.push(
-                value_to_cell(
-                    cx,
-                    inner,
-                    &metadata,
-                    value,
-                    opts,
-                    serialize_opts,
-                    limits.clone(),
-                    0,
+            let mut cursor_options;
+            let options = if let Some((rows, bytes)) = arg.cursor_caps {
+                cursor_options = serialize_opts.clone();
+                cursor_options.max_nested_cursor_rows = rows;
+                cursor_options.max_nested_cursor_bytes = bytes;
+                &cursor_options
+            } else {
+                serialize_opts
+            };
+            // There is no suspension point before value_to_cell installs the
+            // materializer's own ResultCursor guard for this direct cursor.
+            if let Some(QueryValue::Cursor(cursor)) = &value {
+                pending.ids.remove(&cursor.cursor_id);
+            }
+            if let (Some((rows, bytes)), Some(QueryValue::Cursor(cursor))) =
+                (arg.cursor_caps, &value)
+            {
+                out.push(
+                    materialize_routine_cursor(
+                        cx,
+                        pending.inner,
+                        cursor,
+                        opts,
+                        options,
+                        limits.clone(),
+                        QueryCaps {
+                            max_rows: rows,
+                            max_result_bytes: bytes,
+                        },
+                    )
+                    .await?,
+                );
+                continue;
+            }
+            let cell = value_to_cell(
+                cx,
+                pending.inner,
+                &metadata,
+                value,
+                opts,
+                options,
+                limits.clone(),
+                0,
+            )
+            .await?;
+            out.push(if arg.cursor_caps.is_some() {
+                OracleCell::structured(
+                    cell.oracle_type.clone(),
+                    crate::serialize_cell(&cell, options),
                 )
-                .await?,
-            );
+            } else {
+                cell
+            });
         }
         Ok(out)
+    }
+
+    /// Use the query page builder and one-row wire fetches, so a small byte
+    /// cap never materializes the whole row allowance before stopping.
+    #[allow(clippy::too_many_arguments)]
+    async fn materialize_routine_cursor(
+        cx: &Cx,
+        inner: &mut oraclemcp_driver_cx::Connection,
+        cursor: &CursorValue,
+        opts: &OracleConnectOptions,
+        serialize_opts: &SerializeOptions,
+        limits: super::WireLimits,
+        caps: QueryCaps,
+    ) -> Result<OracleCell, DbError> {
+        // An unopened/NULL routine cursor is encoded without a handle or
+        // describe metadata. It owns no resource and needs no fetch/close.
+        if cursor.cursor_id == 0 && cursor.columns.is_empty() {
+            return Ok(OracleCell::new("REF CURSOR", None));
+        }
+        if cursor.cursor_id == 0 || u16::try_from(cursor.cursor_id).is_err() {
+            return Err(DbError::Query(
+                "REF CURSOR fetch failed: invalid server cursor id".into(),
+            ));
+        }
+        let mut custody = ResultCursor {
+            inner,
+            cursor_id: cursor.cursor_id,
+            cached: false,
+        };
+        let timeout = limits.effective_timeout_ms(cx, "oracle_db.routine_cursor.define")?;
+        let fetched = bounded_fetch_batch(
+            timeout,
+            custody.define_and_fetch_rows_with_columns(
+                cx,
+                cursor.cursor_id,
+                BOUNDED_PAGE_FETCH_ROWS,
+                &cursor.columns,
+                None,
+            ),
+        )
+        .await;
+        let mut result = resolve_fetch_batch(cx, &mut custody, fetched, opts).await?;
+        if result.columns.is_empty() {
+            result.columns = cursor.columns.clone();
+        }
+        if result.cursor_id == 0 {
+            result.cursor_id = cursor.cursor_id;
+        }
+        // Transfer custody into the query collector without a suspension gap.
+        custody.cursor_id = 0;
+        let page = collect_bounded_query_page(
+            cx,
+            &mut custody,
+            result,
+            false,
+            opts,
+            serialize_opts,
+            limits,
+            caps,
+            0,
+        )
+        .await;
+        let value = match page {
+            Ok(page) => {
+                let truncation = page.truncated.then_some(OutputTruncation {
+                    kind: if page.row_count >= caps.max_rows {
+                        OutputLimitKind::RowLimit
+                    } else {
+                        OutputLimitKind::ByteLimit
+                    },
+                    limit: if page.row_count >= caps.max_rows {
+                        caps.max_rows
+                    } else {
+                        caps.max_result_bytes
+                    },
+                    observed: None,
+                });
+                let mut value = serde_json::to_value(page).map_err(|err| {
+                    DbError::Internal(format!("cursor output serialization: {err}"))
+                })?;
+                value
+                    .as_object_mut()
+                    .expect("query response is an object")
+                    .remove("next_cursor");
+                if let Some(truncation) = truncation {
+                    value["truncation"] = json!(truncation);
+                }
+                value
+            }
+            Err(DbError::QueryRowTooLarge {
+                row_bytes,
+                max_result_bytes,
+                ..
+            }) => json!({
+                "columns":[], "rows":[], "row_count":0, "total_bytes":0, "truncated":true,
+                "error":{"type":"ROW_TOO_LARGE"},
+                "truncation": OutputTruncation { kind: OutputLimitKind::ByteLimit,
+                    limit: max_result_bytes, observed: Some(row_bytes) }
+            }),
+            Err(error) => return Err(error),
+        };
+        Ok(OracleCell::structured("REF CURSOR", value))
     }
 
     fn order_named_binds_for_driver(
@@ -3769,6 +4043,12 @@ mod driver {
 
             loop {
                 while let Some(row) = rows.pop_front() {
+                    // A transport "more rows" flag is not proof that another
+                    // row exists. Wait for a real lookahead row (without
+                    // materializing its values) or a confirmed exhaustion.
+                    if builder.row_count() >= caps.max_rows {
+                        return builder.finish(cx, true);
+                    }
                     previous_row = Some(row);
                     let row_serialize_opts =
                         bounded_cell_options(serialize_opts, caps.max_result_bytes);
@@ -3789,9 +4069,6 @@ mod driver {
                         == QueryPagePush::ByteLimit
                     {
                         return builder.finish(cx, true);
-                    }
-                    if builder.row_count() >= caps.max_rows {
-                        return builder.finish(cx, !rows.is_empty() || result.more_rows);
                     }
                 }
 
@@ -5436,6 +5713,11 @@ mod driver {
                     OracleNestedResult {
                         columns: cursor_column_names(&cursor.columns),
                         truncated: true,
+                        truncation: Some(OutputTruncation {
+                            kind: OutputLimitKind::DepthLimit,
+                            limit: serialize_opts.max_nested_cursor_depth,
+                            observed: Some(depth),
+                        }),
                         ..Default::default()
                     },
                 ));
@@ -5483,7 +5765,20 @@ mod driver {
                     row_count: nested_rows.len(),
                     fetched_count,
                     rows: nested_rows,
-                    truncated: row_limited || cell_limited,
+                    truncated: row_limited,
+                    truncation: row_limited.then_some(OutputTruncation {
+                        kind: if cell_limited {
+                            OutputLimitKind::CellLimit
+                        } else {
+                            OutputLimitKind::RowLimit
+                        },
+                        limit: if cell_limited {
+                            serialize_opts.max_nested_cursor_cells
+                        } else {
+                            serialize_opts.max_nested_cursor_rows
+                        },
+                        observed: None,
+                    }),
                 },
             ))
         })
@@ -5870,6 +6165,37 @@ mod driver {
         #[test]
         fn cursor_closed_on_ref_cursor_error() {
             assert_ref_cursor_closed("deadline");
+        }
+
+        #[cfg(feature = "live-xe")]
+        #[test]
+        fn output_refcursor_closed_on_error() {
+            let opts = live_opts_from_env()
+                .expect("output cursor cleanup proof requires ORACLEMCP_TEST_*");
+            let reactor = asupersync::runtime::reactor::create_reactor().unwrap();
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .with_reactor(reactor)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let cx = Cx::current().unwrap();
+                let mut inner = oraclemcp_driver_cx::Connection::connect(&cx, to_connect_options(&opts).unwrap()).await.unwrap();
+                let before = opened_cursors_current(&cx, &mut inner).await;
+                let args = [OracleRoutineArg::ref_cursor(QueryCaps { max_rows: 2, max_result_bytes: 1024 }).unwrap(),
+                    OracleRoutineArg::ref_cursor(QueryCaps { max_rows: 2, max_result_bytes: 1024 }).unwrap()];
+                let binds = args.iter().cloned().map(OracleRoutineArg::into_driver_bind).collect();
+                let result = inner.execute_raw(&cx,
+                    "BEGIN OPEN :1 FOR SELECT 1 AS N FROM SYS.DUAL; OPEN :2 FOR SELECT 2 AS N FROM SYS.DUAL; END;",
+                    0, &[binds], ExecuteOptions::default().with_cache_statement(false), None).await.unwrap();
+                let mut mismatched = args.to_vec(); mismatched.push(OracleRoutineArg::output(2,1,22));
+                let error = routine_out_binds(&cx, &mut inner, &result, &mismatched, &opts,
+                    &SerializeOptions::default(), super::super::WireLimits::default()).await.unwrap_err();
+                assert!(error.to_string().contains("was not returned by the driver"));
+                inner.close_cursor(result.cursor_id);
+                let after = opened_cursors_current(&cx, &mut inner).await;
+                assert_eq!(after, before, "validation error leaked later output cursors on Oracle");
+                inner.close(&cx).await.unwrap();
+            });
         }
 
         #[cfg(feature = "live-xe")]
@@ -8338,7 +8664,7 @@ mod driver {
                 let result = inner
                     .execute_raw(
                         cx,
-                        "BEGIN SYS.DBMS_OUTPUT.GET_LINE(:1, :2); END;",
+                        "DECLARE omcp_lines SYS.DBMS_OUTPUT.CHARARR; omcp_n PLS_INTEGER := 1; omcp_line VARCHAR2(32767); omcp_status NUMBER := 1; BEGIN SYS.DBMS_OUTPUT.GET_LINES(omcp_lines, omcp_n); IF omcp_n = 1 THEN omcp_line := omcp_lines(1); omcp_status := 0; END IF; :1 := omcp_line; :2 := omcp_status; END;",
                         0,
                         &[vec![
                             BindValue::Output {
@@ -8369,7 +8695,7 @@ mod driver {
                     .and_then(QueryValue::as_i64)
                     .ok_or_else(|| {
                         DbError::Execute(
-                            "DBMS_OUTPUT.GET_LINE did not return a numeric status".to_owned(),
+                            "DBMS_OUTPUT.GET_LINES did not return a numeric status".to_owned(),
                         )
                     })?;
                 if status != 0 {
@@ -8378,7 +8704,11 @@ mod driver {
                 let line = match output_value(&result, 0) {
                     Some(QueryValue::Text(value) | QueryValue::Rowid(value)) => value.to_owned(),
                     Some(QueryValue::Number(value)) => value.to_canonical_string(),
-                    Some(value) => format!("{value:?}"),
+                    Some(_) => {
+                        return Err(DbError::Execute(
+                            "DBMS_OUTPUT.GET_LINES returned an unsupported line type".into(),
+                        ));
+                    }
                     None => String::new(),
                 };
                 let next_count = char_count.saturating_add(line.chars().count());
@@ -8488,6 +8818,37 @@ mod driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_dbms_output_bounded_and_flagged_truncated() {
+        let fixture = |lines: &[&str]| DbmsOutput {
+            lines: lines.iter().map(|s| (*s).into()).collect(),
+            line_count: lines.len(),
+            char_count: lines.iter().map(|s| s.chars().count()).sum(),
+            truncated: false,
+        };
+        let exact = bound_dbms_output(fixture(&["ab", "é"]), 2, 4);
+        assert_eq!(exact.lines, ["ab", "é"]);
+        assert_eq!(exact.bytes, 4);
+        assert!(!exact.truncated);
+        let bytes = bound_dbms_output(fixture(&["ab", "éx"]), 3, 3);
+        assert_eq!(bytes.lines, ["ab"]);
+        assert_eq!(
+            bytes.truncation.unwrap().kind,
+            crate::OutputLimitKind::ByteLimit
+        );
+        let lines = bound_dbms_output(fixture(&["a", "b", "c"]), 2, 100);
+        assert_eq!(lines.lines, ["a", "b"]);
+        assert_eq!(
+            lines.truncation.unwrap().kind,
+            crate::OutputLimitKind::LineLimit
+        );
+        let mut unknown_tail = fixture(&[]);
+        unknown_tail.truncated = true;
+        let bounded = bound_dbms_output(unknown_tail, 3, 1);
+        assert!(bounded.truncated);
+        assert_eq!(bounded.truncation.unwrap().observed, None);
+    }
     use crate::auth_adapter::AuthAdapter;
     use crate::types::{
         IamTokenFuture, IamTokenRefreshError, IamTokenSourceHandle, OracleSessionIdentity,

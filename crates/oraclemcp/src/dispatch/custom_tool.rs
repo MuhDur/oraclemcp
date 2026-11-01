@@ -15,6 +15,9 @@ use oraclemcp_core::{PackageArgDirection, PackageCallWrapper, SignedPackageDefin
 use oraclemcp_db::{CatalogQueryId, run_catalog_query};
 use sha2::{Digest, Sha256};
 
+mod output;
+use output::package_result;
+
 #[derive(Clone, Debug)]
 pub(super) struct PackageCallPlan {
     pub(super) approval_action: oraclemcp_core::tools::ApprovalAction,
@@ -165,19 +168,8 @@ async fn collect_package_plan(
     strict_security: bool,
 ) -> Result<PackageCallPlan, ErrorEnvelope> {
     let def = signed.definition();
-    let output = def.implicit_results
-        || def.capture_dbms_output
-        || def
-            .args
-            .iter()
-            .any(|arg| arg.direction != PackageArgDirection::In);
-    if masked && output {
-        return Err(ErrorEnvelope::new(
-            ErrorClass::PolicyDenied,
-            "CUSTOM_TOOL_MASKED_OUTPUT: package output cannot be proven masked",
-        )
-        .with_statement_outcome(StatementOutcome::NotStarted));
-    }
+    output::guard_masked_output(def, masked)?;
+    output::guard_backend_output(def, conn.backend())?;
     #[cfg(not(feature = "plsql-intelligence"))]
     {
         let _ = (cx, conn, max_level, strict_security);
@@ -203,14 +195,17 @@ async fn collect_package_plan(
         .await
         .map_err(|_| package_unknown("session visibility unreadable"))?;
         check_package_name_capture(cx, conn, &context.current_schema, &routine.owner).await?;
-        if def.args.iter().any(|arg| {
-            matches!(
-                arg.oracle_type,
-                oraclemcp_core::PackageOracleType::Date
-                    | oraclemcp_core::PackageOracleType::Timestamp
-                    | oraclemcp_core::PackageOracleType::Raw
-            )
-        }) {
+        if def.output.dbms_output.enabled
+            || def.args.iter().any(|arg| {
+                matches!(
+                    arg.oracle_type,
+                    oraclemcp_core::PackageOracleType::Date
+                        | oraclemcp_core::PackageOracleType::Timestamp
+                        | oraclemcp_core::PackageOracleType::Raw
+                        | oraclemcp_core::PackageOracleType::RefCursor
+                )
+            })
+        {
             check_package_name_capture(cx, conn, &context.current_schema, "SYS").await?;
         }
         let identities = run_catalog_query(
@@ -258,8 +253,8 @@ async fn collect_package_plan(
         .await
         .map_err(|_| package_unknown("argument metadata unreadable"))?;
         let wrapper = oraclemcp_core::package_call_wrapper(def, &rows).map_err(|error| match error {
-            oraclemcp_core::LoadError::OutputUnavailable { channel, .. } => package_unavailable(format!("CUSTOM_TOOL_OUTPUT_UNAVAILABLE: {channel} requires pvlqq.10.15"))
-                .with_next_step("pvlqq.10.15 must provide bounded output execution before this definition can be advertised"),
+            oraclemcp_core::LoadError::OutputUnavailable { channel, .. } => package_unavailable(format!("CUSTOM_TOOL_OUTPUT_UNAVAILABLE: {channel} is outside the supported bounded executor"))
+                .with_next_step("Use explicit OUT parameters or a capped REF_CURSOR; implicit results remain unsupported"),
             other => package_unknown(other),
         })?;
         let mut source = read_pinned_mutation_routine_source(
@@ -288,11 +283,17 @@ async fn collect_package_plan(
             )
             .with_statement_outcome(StatementOutcome::NotStarted));
         }
-        let derived = oraclemcp_guard::admit(
-            &proof.proof.effects,
-            oraclemcp_guard::AdmissionContext::CustomToolCall,
-        )
-        .map_err(package_unknown)?;
+        let mut effects = proof.proof.effects.clone();
+        if def.output.dbms_output.enabled {
+            // Capture itself mutates session state even when the routine is
+            // pure. Bind this effect before either level/ceiling decision.
+            effects = effects.union(&oraclemcp_guard::RoutineEffectsV1::new([
+                oraclemcp_guard::RoutineEffect::SessionState,
+            ]));
+        }
+        let derived =
+            oraclemcp_guard::admit(&effects, oraclemcp_guard::AdmissionContext::CustomToolCall)
+                .map_err(package_unknown)?;
         let required_level = def
             .declared_level
             .as_deref()
@@ -325,7 +326,6 @@ async fn collect_package_plan(
         let mut callback_digests = Vec::new();
         let mut ddl_closures = Vec::new();
         let mut compile_observation = false;
-        let mut effects = proof.proof.effects.clone();
         for request in &proof.proof.mutations {
             let closure = oraclemcp_db::mutation_closure::collect_mutation_effect_closure(
                 cx,
@@ -451,6 +451,23 @@ async fn collect_package_plan(
                 compile_observation |= compile_has_observations(&compile);
                 callback_digests.push(hex_bytes(&compile.digest()));
             }
+        }
+        for sql in &proof.static_sql {
+            oraclemcp_guard::semantic_read_plan_checked(sql).map_err(package_unknown)?;
+            let carrier = format!(
+                "CREATE VIEW \"{}\".\"OMCP_STATIC_PROOF\" AS {sql}",
+                routine.owner
+            );
+            let compile = super::compile_parse_closure::collect_compile_parse_effect_closure(
+                cx,
+                conn,
+                &carrier,
+                &routine.owner,
+                strict_security,
+            )
+            .await?;
+            compile_observation |= compile_has_observations(&compile);
+            callback_digests.push(hex_bytes(&compile.digest()));
         }
         let signature: Vec<_> = rows
             .iter()
@@ -594,16 +611,23 @@ fn package_call_args(
         } else {
             let (kind, charset, bytes) = match slot.oracle_type {
                 Ty::Number => (2, 1, 22),
-                Ty::Varchar2 => (1, 1, slot.max_bytes),
-                Ty::Nvarchar2 => (1, 2, slot.max_bytes),
+                Ty::Varchar2 => (1, 1, 32_767),
+                Ty::Nvarchar2 => (1, 2, 32_767),
                 Ty::Boolean => (252, 1, 1),
                 Ty::BinaryFloat => (100, 1, 4),
                 Ty::BinaryDouble => (101, 1, 8),
                 Ty::Date => (12, 1, 7),
                 Ty::Timestamp => (180, 1, 11),
-                Ty::Raw => (23, 1, slot.max_bytes),
+                Ty::Raw => (23, 1, 32_767),
                 Ty::RefCursor => {
-                    return Err(package_unavailable("REF_CURSOR requires pvlqq.10.15"));
+                    wire.push(
+                        OracleRoutineArg::ref_cursor(oraclemcp_db::QueryCaps {
+                            max_rows: def.output.max_rows,
+                            max_result_bytes: def.output.max_bytes,
+                        })
+                        .map_err(DbError::into_envelope)?,
+                    );
+                    continue;
                 }
             };
             wire.push(OracleRoutineArg::output(kind, charset, bytes));
@@ -615,67 +639,6 @@ fn package_call_args(
         commit,
         confirm,
     })
-}
-
-fn package_result(
-    plan: &PackageCallPlan,
-    result: &oraclemcp_db::ExecuteOutcome,
-) -> Result<Value, ErrorEnvelope> {
-    let slots: Vec<_> = plan
-        .wrapper
-        .bindings
-        .iter()
-        .filter(|slot| slot.direction != PackageArgDirection::In)
-        .collect();
-    if slots.len() != result.out_binds().len() {
-        return Err(package_unavailable(
-            "native package output does not match the signed scalar slots",
-        ));
-    }
-    let mut row = serde_json::Map::new();
-    for (slot, cell) in slots.iter().zip(result.out_binds()) {
-        let bytes = cell.bytes.as_ref().map_or_else(
-            || {
-                cell.value.as_ref().map_or(0, |value| {
-                    if slot.oracle_type == oraclemcp_core::PackageOracleType::Raw {
-                        value.len() / 2
-                    } else {
-                        value.len()
-                    }
-                })
-            },
-            Vec::len,
-        );
-        if bytes > slot.max_bytes as usize
-            || cell.source_length.is_some_and(|length| {
-                length > cell.value.as_ref().map_or(0, |value| value.chars().count())
-            })
-        {
-            return Err(package_unavailable(
-                "native package output exceeds its signed byte limit or is truncated",
-            ));
-        }
-        row.insert(
-            slot.bind_name.clone(),
-            oraclemcp_db::serialize_cell(cell, &SerializeOptions::default()),
-        );
-    }
-    match plan.signed.definition().output_mode {
-        oraclemcp_core::OutputMode::Rows => {
-            let rows = if row.is_empty() {
-                Vec::new()
-            } else {
-                vec![Value::Object(row)]
-            };
-            Ok(json!({"rows":rows}))
-        }
-        oraclemcp_core::OutputMode::Scalar if row.len() == 1 => {
-            Ok(json!({"value": row.into_values().next().expect("one scalar")}))
-        }
-        _ => Err(package_unavailable(
-            "scalar output requires exactly one signed output slot",
-        )),
-    }
 }
 
 fn package_approval(
@@ -698,9 +661,17 @@ fn package_approval(
         kind: plan.approval_action.resolve(plan.required_level, 0),
         commit: args.commit,
         hold: false,
-        capture_dbms_output: false,
-        max_lines: None,
-        max_chars: None,
+        capture_dbms_output: def.output.dbms_output.enabled,
+        max_lines: def
+            .output
+            .dbms_output
+            .enabled
+            .then_some(def.output.dbms_output.max_lines as usize),
+        max_chars: def
+            .output
+            .dbms_output
+            .enabled
+            .then_some(def.output.dbms_output.max_bytes as usize),
         timeout_seconds: None,
         scoped_grant: None,
     });
@@ -813,6 +784,7 @@ impl OracleDispatcher {
             .iter()
             .any(|effect| effect == oraclemcp_guard::RoutineEffect::Ddl);
         let isolated = ddl
+            || plan.signed.definition().output.dbms_output.enabled
             || plan.effects.iter().any(|effect| {
                 matches!(
                     effect,
@@ -977,7 +949,7 @@ impl OracleDispatcher {
                     &parsed,
                     &material,
                     confirmation.as_deref(),
-                    ddl,
+                    masked,
                 ))
                 .await;
                 let restored = limits.restore().map_err(DbError::into_envelope);
@@ -1046,7 +1018,7 @@ impl OracleDispatcher {
                 &parsed,
                 &material,
                 confirmation.as_deref(),
-                false,
+                masked,
             ))
             .await
         }
@@ -1060,8 +1032,14 @@ async fn run_package_wire(
     args: &PackageCallArgs,
     material: &oraclemcp_guard::GrantMaterial,
     confirmation: Option<&str>,
-    ddl: bool,
+    masked: bool,
 ) -> Result<Value, ErrorEnvelope> {
+    output::guard_masked_output(plan.signed.definition(), masked)?;
+    output::guard_backend_output(plan.signed.definition(), conn.backend())?;
+    let ddl = plan
+        .effects
+        .iter()
+        .any(|effect| effect == oraclemcp_guard::RoutineEffect::Ddl);
     let tool = &plan.signed.definition().name;
     let sql = &plan.wrapper.sql;
     let write = plan.required_level > OperatingLevel::ReadOnly;
@@ -1129,7 +1107,29 @@ async fn run_package_wire(
         )?;
         return Err(write_not_started(error));
     }
-    let executed = conn.call_routine(ctx.cx, sql, &args.wire).await;
+    let mut captured = (None, None);
+    let mut candidate_started = false;
+    let mut capture_enabled = false;
+    let executed = match output::enable_output(ctx.cx, conn, plan.signed.definition()).await {
+        Ok(capture) => {
+            capture_enabled = capture.enabled;
+            candidate_started = true;
+            match conn.call_routine(ctx.cx, sql, &args.wire).await {
+                Ok(result) => {
+                    match output::read_output(ctx.cx, conn, plan.signed.definition(), capture).await
+                    {
+                        Ok(output) => {
+                            captured = output;
+                            Ok(result)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    };
     let mut output = None;
     let (outcome, terminal, failure) = match executed {
         Ok(result) => {
@@ -1197,7 +1197,11 @@ async fn run_package_wire(
                     Some(
                         error
                             .into_envelope()
-                            .with_statement_outcome(StatementOutcome::RolledBack),
+                            .with_statement_outcome(if candidate_started {
+                                StatementOutcome::RolledBack
+                            } else {
+                                StatementOutcome::NotStarted
+                            }),
                     ),
                 )
             }
@@ -1227,7 +1231,11 @@ async fn run_package_wire(
         )?;
     }
     if let Some(error) = failure {
-        return Err(error);
+        return Err(output::annotate_output_error(
+            error,
+            plan.signed.definition(),
+            capture_enabled,
+        ));
     }
     let mut value = output
         .expect("successful call has outputs")
@@ -1240,6 +1248,7 @@ async fn run_package_wire(
                 StatementOutcome::CompletedRead
             })
         })?;
+    output::attach_output(&mut value, captured.0, captured.1);
     value["status"] = json!(audit_outcome_label(outcome));
     value["package_call"] = json!(true);
     value["executed"] = json!(true);

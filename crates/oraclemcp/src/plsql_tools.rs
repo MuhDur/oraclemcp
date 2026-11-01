@@ -3863,6 +3863,9 @@ mod tests {
                 params: Vec::new(),
                 source_complete: true,
                 source_reasons: BTreeSet::new(),
+                visible_values: BTreeSet::new(),
+                visible_value_types: Default::default(),
+                package_part: None,
             });
     }
 

@@ -4171,7 +4171,7 @@ fn custom_tool_loader_never_skips_a_tampered_signature() {
         description = "Lookup one row"
         sql = "SELECT 1 FROM dual"
         output_mode = "rows"
-        signature = "oraclemcp-custom-tool:v3:hmac-sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        signature = "oraclemcp-custom-tool:v4:hmac-sha256:0000000000000000000000000000000000000000000000000000000000000000"
         "#,
     )
     .expect("write tampered signed tool");
@@ -4199,7 +4199,7 @@ fn tampered_custom_tool_signature_is_recorded_on_the_unsigned_b8c_trail() {
         description = "Lookup one row"
         sql = "SELECT 1 FROM dual"
         output_mode = "rows"
-        signature = "oraclemcp-custom-tool:v3:hmac-sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        signature = "oraclemcp-custom-tool:v4:hmac-sha256:0000000000000000000000000000000000000000000000000000000000000000"
         "#,
     )
     .expect("write tampered signed tool");

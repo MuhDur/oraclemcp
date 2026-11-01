@@ -10,6 +10,8 @@ use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use oraclemcp_error::{OutputLimitKind, OutputTruncation};
+
 use crate::auth_adapter::AuthAdapter;
 
 /// The connectivity backend.
@@ -372,6 +374,9 @@ pub struct OracleNestedResult {
     pub fetched_count: usize,
     /// Whether row, cell, byte, or nesting caps stopped materialization.
     pub truncated: bool,
+    /// Specific cap evidence, when materialization stopped at a budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation: Option<OutputTruncation>,
 }
 
 /// One result row: ordered `(column_name, cell)` pairs. Column names are

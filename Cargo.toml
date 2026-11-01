@@ -97,20 +97,20 @@ plsql-output = { version = "=0.7.0", default-features = false }
 [patch.crates-io]
 oraclemcp-driver-cx = { git = "https://github.com/MuhDur/rust-oracledb", rev = "0cda6761ed4fe42c74dfb96c7f3c2c1713434931" }
 oraclemcp-driver-cx-protocol = { git = "https://github.com/MuhDur/rust-oracledb", rev = "0cda6761ed4fe42c74dfb96c7f3c2c1713434931" }
-plsql-core = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "a19a4126327ad8ad7275fcebfa63fe551c1edef9" }
-plsql-engine = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "a19a4126327ad8ad7275fcebfa63fe551c1edef9" }
-plsql-catalog = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "a19a4126327ad8ad7275fcebfa63fe551c1edef9" }
-plsql-depgraph = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "a19a4126327ad8ad7275fcebfa63fe551c1edef9" }
-plsql-lineage = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "a19a4126327ad8ad7275fcebfa63fe551c1edef9" }
-plsql-project = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "a19a4126327ad8ad7275fcebfa63fe551c1edef9" }
-plsql-ir = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "a19a4126327ad8ad7275fcebfa63fe551c1edef9" }
-plsql-parser = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "a19a4126327ad8ad7275fcebfa63fe551c1edef9" }
-plsql-parser-antlr = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "a19a4126327ad8ad7275fcebfa63fe551c1edef9" }
-plsql-symbols = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "a19a4126327ad8ad7275fcebfa63fe551c1edef9" }
-plsql-cicd = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "a19a4126327ad8ad7275fcebfa63fe551c1edef9" }
-plsql-doc = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "a19a4126327ad8ad7275fcebfa63fe551c1edef9" }
-plsql-sast = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "a19a4126327ad8ad7275fcebfa63fe551c1edef9" }
-plsql-output = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "a19a4126327ad8ad7275fcebfa63fe551c1edef9" }
+plsql-core = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "885eca5c18b24fe3e2c5339186323194ce2d292c" }
+plsql-engine = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "885eca5c18b24fe3e2c5339186323194ce2d292c" }
+plsql-catalog = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "885eca5c18b24fe3e2c5339186323194ce2d292c" }
+plsql-depgraph = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "885eca5c18b24fe3e2c5339186323194ce2d292c" }
+plsql-lineage = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "885eca5c18b24fe3e2c5339186323194ce2d292c" }
+plsql-project = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "885eca5c18b24fe3e2c5339186323194ce2d292c" }
+plsql-ir = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "885eca5c18b24fe3e2c5339186323194ce2d292c" }
+plsql-parser = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "885eca5c18b24fe3e2c5339186323194ce2d292c" }
+plsql-parser-antlr = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "885eca5c18b24fe3e2c5339186323194ce2d292c" }
+plsql-symbols = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "885eca5c18b24fe3e2c5339186323194ce2d292c" }
+plsql-cicd = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "885eca5c18b24fe3e2c5339186323194ce2d292c" }
+plsql-doc = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "885eca5c18b24fe3e2c5339186323194ce2d292c" }
+plsql-sast = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "885eca5c18b24fe3e2c5339186323194ce2d292c" }
+plsql-output = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "885eca5c18b24fe3e2c5339186323194ce2d292c" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

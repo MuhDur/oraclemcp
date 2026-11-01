@@ -83,6 +83,13 @@ pub struct QueryCaps {
     pub max_result_bytes: usize,
 }
 
+impl QueryCaps {
+    /// Hard row ceiling shared by query pages and routine REF CURSOR outputs.
+    pub const MAX_ROWS: usize = 5_000;
+    /// Hard compact-row byte ceiling shared by both bounded result paths.
+    pub const MAX_RESULT_BYTES: usize = 25 * 1024 * 1024;
+}
+
 impl Default for QueryCaps {
     fn default() -> Self {
         // Plan §8.2: default 200 rows, 10 MB, sized against the ~25k-token

@@ -178,7 +178,7 @@ fn custom_tool_masked_profile_refuses_each_output_channel_before_io() {
                     }
                     "inout" => def.args[0].direction = PackageArgDirection::InOut,
                     "implicit" => def.implicit_results = true,
-                    "dbms_output" => def.capture_dbms_output = true,
+                    "dbms_output" => def.output.dbms_output.enabled = true,
                     _ => {}
                 }
                 def.signature = Some(oraclemcp_core::sign(&def, &key));
@@ -451,7 +451,7 @@ fn package_scoped_execution_is_terminal_and_values_cannot_add_output_controls() 
 }
 
 #[test]
-fn package_native_output_retains_names_and_refuses_missing_or_oversize_slots() {
+fn package_native_output_retains_names_refuses_missing_and_types_oversize_slots() {
     let plan = plan();
     let output = oraclemcp_db::ExecuteOutcome::new(
         0,
@@ -464,7 +464,13 @@ fn package_native_output_retains_names_and_refuses_missing_or_oversize_slots() {
     assert!(package_result(&plan, &oraclemcp_db::ExecuteOutcome::new(0, vec![])).is_err());
     let mut limited = plan;
     limited.wrapper.bindings[1].max_bytes = 1;
-    assert!(package_result(&limited, &output).is_err());
+    let capped = package_result(&limited, &output).unwrap();
+    assert!(capped["rows"][0]["result"].is_null());
+    assert_eq!(capped["truncated"], true);
+    assert_eq!(
+        capped["truncations"][0],
+        json!({"channel":"result","kind":"SCALAR_BYTE_LIMIT","limit":1,"observed":2})
+    );
 }
 
 #[test]
@@ -755,7 +761,7 @@ fn custom_package_live_activation_scalar_out_dml_and_fresh_ddl() {
         }));
 }
 
-fn package_guard_test_context<'a>(
+pub(super) fn package_guard_test_context<'a>(
     dispatcher: &'a OracleDispatcher,
     state: &'a DispatcherState,
     cx: &'a Cx,
@@ -1182,7 +1188,7 @@ async fn guard_native_activation(
         owner,
         package,
         "RC",
-        "guard_deferred_cursor",
+        "guard_cursor",
         Some("REF_CURSOR"),
     )
     .await?;
@@ -1206,10 +1212,29 @@ async fn guard_native_activation(
         .iter()
         .map(|tool| tool.name.as_str())
         .collect();
-    if names != ["guard_pure"] {
+    if names != ["guard_pure", "guard_cursor"] {
         return Err(format!(
-            "unproven output/ceiling definition advertised: {names:?}"
+            "bounded cursor missing or above-ceiling definition advertised: {names:?}"
         ));
+    }
+    let cursor = Box::pin(ToolDispatch::dispatch(
+        &dispatcher,
+        cx,
+        DispatchContext::default(),
+        "guard_cursor",
+        json!({}),
+    ))
+    .await;
+    match cursor {
+        Outcome::Ok(value)
+            if value["rows"][0]["result"].is_null()
+                && value["truncated"] == false
+                && value["executed"] == true => {}
+        other => {
+            return Err(format!(
+                "advertised cursor did not execute with a typed NULL result: {other:?}"
+            ));
+        }
     }
     let state = dispatcher.state.lock(cx).await.unwrap();
     close_conn_cleanup(cx, state.conn.as_ref())
@@ -1298,7 +1323,7 @@ fn run_native_package_guard_case(case: &str) {
 #[cfg(feature = "plsql-intelligence")]
 #[test]
 #[ignore = "requires a local Oracle lab; creates run-owned guard fixtures"]
-fn custom_tool_live_activation_rejects_overload_ceiling_and_deferred_cursor() {
+fn custom_tool_live_activation_rejects_overload_ceiling_and_executes_bounded_cursor() {
     run_native_package_guard_case("activation");
 }
 #[cfg(feature = "plsql-intelligence")]
