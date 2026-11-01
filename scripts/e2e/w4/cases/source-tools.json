@@ -1643,6 +1643,21 @@
         ]
       }
     ],
+    "cleanup": [
+      {
+        "sql": "DROP TRIGGER ${owner}.TRG_BAD_${run_id}"
+      }
+    ],
+    "cleanup_reread": [
+      {
+        "sql": "SELECT COUNT(*) FROM ALL_OBJECTS WHERE OWNER = '${owner}' AND OBJECT_NAME = 'TRG_BAD_${run_id}'",
+        "rows": [
+          [
+            0
+          ]
+        ]
+      }
+    ],
     "audit_expect": [
       {
         "tool": "oracle_compile_object",
@@ -3247,6 +3262,21 @@
         "rows": [
           [
             2
+          ]
+        ]
+      }
+    ],
+    "cleanup": [
+      {
+        "sql": "DROP TRIGGER ${owner}.TRG_BAD_${run_id}"
+      }
+    ],
+    "cleanup_reread": [
+      {
+        "sql": "SELECT COUNT(*) FROM ALL_OBJECTS WHERE OWNER = '${owner}' AND OBJECT_NAME = 'TRG_BAD_${run_id}'",
+        "rows": [
+          [
+            0
           ]
         ]
       }
