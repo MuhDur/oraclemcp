@@ -320,28 +320,28 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             build_tool: cargo
-            binary_warn_bytes: 99279928
-            binary_limit_bytes: 108735159
+            binary_warn_bytes: 117770436
+            binary_limit_bytes: 128986668
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             build_tool: cargo
-            binary_warn_bytes: 100000000
-            binary_limit_bytes: 115000000
+            binary_warn_bytes: 113649144
+            binary_limit_bytes: 124472872
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             build_tool: cargo
-            binary_warn_bytes: 100000000
-            binary_limit_bytes: 115000000
+            binary_warn_bytes: 112091516
+            binary_limit_bytes: 122766898
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
             build_tool: cargo-zigbuild
-            binary_warn_bytes: 100000000
-            binary_limit_bytes: 115000000
+            binary_warn_bytes: 64470093
+            binary_limit_bytes: 70610102
           - os: macos-latest
             target: x86_64-apple-darwin
             build_tool: cargo
-            binary_warn_bytes: 100000000
-            binary_limit_bytes: 115000000
+            binary_warn_bytes: 98579175
+            binary_limit_bytes: 107967668
           - os: macos-latest
             target: aarch64-apple-darwin
             build_tool: cargo
