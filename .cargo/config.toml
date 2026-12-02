@@ -5,3 +5,8 @@
 rustc-wrapper = "scripts/cargo_build_guard.sh"
 # RUSTSEC-2026-0620: dalek 4.1.3 otherwise selects SIMD on nightly x86-64.
 rustflags = ["--cfg", 'curve25519_dalek_backend="serial"']
+
+# trybuild sets target-specific rustflags for its offline fixture crates. Cargo
+# merges this rule with those flags so the fixtures also compile dalek as serial.
+[target.'cfg(trybuild)']
+rustflags = ["--cfg", 'curve25519_dalek_backend="serial"']

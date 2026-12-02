@@ -61,6 +61,11 @@
       "trace": "required-quality"
     },
     {
+      "path": "scripts/check_dalek_backend.py",
+      "kind": "entry_point",
+      "trace": "required-quality"
+    },
+    {
       "path": "scripts/check_entry_trace_contract.sh",
       "kind": "entry_point",
       "trace": "required-quality"

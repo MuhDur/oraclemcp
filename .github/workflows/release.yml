@@ -144,6 +144,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p oraclemcp-core --all-targets --features dashboard-bundle -- -D warnings
       - run: cargo clippy -p oraclemcp --all-targets --features dashboard-bundle -- -D warnings
+      - name: Fetch locked dependencies for offline trybuild tests
+        run: cargo fetch --locked
       - name: cargo test --workspace --all-targets
         run: |
           set -euo pipefail

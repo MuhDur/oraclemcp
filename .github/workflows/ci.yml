@@ -126,6 +126,8 @@ jobs:
           # PRs restore the main cache but never save (their short-lived
           # merge-ref caches would evict the useful main population).
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Fetch locked dependencies for offline trybuild tests
+        run: cargo fetch --locked
       - name: cargo test --workspace --all-targets
         run: |
           set -euo pipefail
@@ -558,6 +560,8 @@ jobs:
               ;;
           esac
       - run: cargo +stable check --workspace --all-targets --locked
+      - name: Fetch locked dependencies for offline trybuild tests
+        run: cargo +stable fetch --locked
       - run: cargo +stable test --workspace --locked
       - run: cargo +stable package --workspace --no-verify --locked
 
@@ -823,6 +827,11 @@ jobs:
         run: |
           set -o pipefail
           cargo build --locked -p curve25519-dalek --message-format=json-render-diagnostics |
+            python3 scripts/check_dalek_backend.py
+          # trybuild supplies its own target rustflags to compile the offline fixtures.
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          cargo build --locked -p curve25519-dalek --target "$host" \
+            --config "target.$host.rustflags=['--cfg','trybuild']" --message-format=json-render-diagnostics |
             python3 scripts/check_dalek_backend.py
       - run: cargo deny check
       - run: cargo deny --features oraclemcp/dashboard-bundle,oraclemcp-core/dashboard-bundle check

@@ -800,7 +800,12 @@ mod tests {
             OperatingLevel::Ddl,
         )
         .unwrap();
-        let path = dir.path().join("audit.jsonl");
+        let audit_dir = dir.path().join("audit");
+        #[cfg(windows)]
+        oraclemcp_audit::create_windows_private_audit_directory(&audit_dir).unwrap();
+        #[cfg(not(windows))]
+        std::fs::create_dir(&audit_dir).unwrap();
+        let path = audit_dir.join("audit.jsonl");
         let auditor = Auditor::new(
             Box::new(FileAuditSink::open(&path).unwrap()),
             SigningKey::new("local", vec![42; 32]).unwrap(),
