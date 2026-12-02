@@ -1196,9 +1196,16 @@ with oracledb.connect(user='sys',password=os.environ['ORACLEMCP_TEST_PASSWORD'],
     // The live proof is ignored in ordinary offline runs and explicitly invoked
     // with --ignored on the local lab. It never substitutes a pure policy for
     // the autonomous INSERT + COMMIT canary.
+    #[derive(Clone, Copy)]
+    enum NativeFixture {
+        CompilePaths,
+        CiView,
+        RestrictedView,
+    }
+
     struct NativeFixtureHarness {
         options: OracleConnectOptions,
-        security_visibility: bool,
+        fixture: NativeFixture,
     }
     impl oraclemcp_core::ToolDispatch for NativeFixtureHarness {
         fn request_timeout_ceiling(&self) -> Result<Duration, ErrorEnvelope> {
@@ -1212,10 +1219,14 @@ with oracledb.connect(user='sys',password=os.environ['ORACLEMCP_TEST_PASSWORD'],
             _: Value,
         ) -> oraclemcp_core::DispatchFuture<'a> {
             Box::pin(async move {
-                let result = if self.security_visibility {
-                    native_security_visibility(cx, self.options.clone()).await
-                } else {
-                    native_fixture(cx, self.options.clone()).await
+                let result = match self.fixture {
+                    NativeFixture::CompilePaths => native_fixture(cx, self.options.clone()).await,
+                    NativeFixture::CiView => {
+                        native_security_visibility(cx, self.options.clone(), false).await
+                    }
+                    NativeFixture::RestrictedView => {
+                        native_security_visibility(cx, self.options.clone(), true).await
+                    }
                 };
                 match result {
                     Ok(()) => asupersync::Outcome::Ok(json!({"fixture":"passed"})),
@@ -1230,20 +1241,26 @@ with oracledb.connect(user='sys',password=os.environ['ORACLEMCP_TEST_PASSWORD'],
     #[test]
     #[ignore = "requires administrative local FREE23 fixture setup"]
     fn compile_parse_closure_native_free23_paths_canary_and_drift() {
-        run_native_fixture(false);
+        run_native_fixture(NativeFixture::CompilePaths);
     }
 
     #[test]
     #[ignore = "requires CI-equivalent E2E_ORACLE on local FREE23"]
-    fn compile_parse_closure_native_free23_security_visibility() {
-        run_native_fixture(true);
+    fn compile_parse_closure_native_free23_ci_account_clean_view() {
+        run_native_fixture(NativeFixture::CiView);
     }
 
-    fn run_native_fixture(security_visibility: bool) {
+    #[test]
+    #[ignore = "requires a run-owned OM_CV_ account with decisive catalog reads and no redaction catalog access"]
+    fn compile_parse_closure_native_free23_restricted_account_redaction_visibility() {
+        run_native_fixture(NativeFixture::RestrictedView);
+    }
+
+    fn run_native_fixture(fixture: NativeFixture) {
         let options = OracleConnectOptions {
             connect_string: std::env::var("ORACLEMCP_TEST_DSN").expect("FREE23 DSN"),
-            username: Some(std::env::var("ORACLEMCP_TEST_USER").expect("admin user")),
-            password: Some(std::env::var("ORACLEMCP_TEST_PASSWORD").expect("admin password")),
+            username: Some(std::env::var("ORACLEMCP_TEST_USER").expect("fixture user")),
+            password: Some(std::env::var("ORACLEMCP_TEST_PASSWORD").expect("fixture password")),
             call_timeout: Some(Duration::from_secs(20)),
             ..Default::default()
         };
@@ -1252,10 +1269,7 @@ with oracledb.connect(user='sys',password=os.environ['ORACLEMCP_TEST_PASSWORD'],
         use oraclemcp_core::ToolDispatch;
         let lane = oraclemcp_core::LaneRuntime::spawn_default(
             "compile-fixture",
-            Arc::new(NativeFixtureHarness {
-                options,
-                security_visibility,
-            }),
+            Arc::new(NativeFixtureHarness { options, fixture }),
         );
         let outcome = oraclemcp_core::block_on_lane_bridge(async {
             let cx = Cx::current().unwrap();
@@ -1295,20 +1309,58 @@ with oracledb.connect(user='sys',password=os.environ['ORACLEMCP_TEST_PASSWORD'],
                 })
         {
             return Err(format!(
-                "unreadable redaction must remain an identity-bound observation: {value}"
+                "expected SYS.DUAL redaction observation, got {observation}"
             ));
         }
         Ok(())
     }
 
+    fn clean_view_confirmation(preview: &Value) -> Result<String, String> {
+        bound(preview)?;
+        let digest =
+            &preview["impact"]["binding"]["decisive"]["compile_parse_closure_digest"]["value"];
+        serde_json::from_value::<[u8; 32]>(digest.clone())
+            .map_err(|_| "clean view preview lacks a 32-byte compile closure digest".to_owned())?;
+        confirmed(preview)
+    }
+
+    #[test]
+    fn clean_view_confirmation_requires_the_digest_bytes_and_confirmation() {
+        let mut preview = json!({
+            "impact": {"binding": {"decisive": {"compile_parse_closure_digest": {
+                "status": "computed", "value": vec![7_u8; 32]
+            }}}},
+            "confirmation": {"confirm": "test-token"}
+        });
+        assert_eq!(clean_view_confirmation(&preview).unwrap(), "test-token");
+        preview["impact"]["binding"]["decisive"]["compile_parse_closure_digest"]["value"] =
+            json!([7]);
+        assert!(
+            clean_view_confirmation(&preview)
+                .unwrap_err()
+                .contains("32-byte")
+        );
+        preview["impact"]["binding"]["decisive"]["compile_parse_closure_digest"]["value"] =
+            json!(vec![7_u8; 32]);
+        preview["confirmation"] = Value::Null;
+        assert!(
+            clean_view_confirmation(&preview)
+                .unwrap_err()
+                .contains("missing grant")
+        );
+    }
+
     async fn native_security_visibility(
         cx: &Cx,
         options: OracleConnectOptions,
+        restricted: bool,
     ) -> Result<(), String> {
-        if options.username.as_deref() != Some("E2E_ORACLE") {
-            return Err(
-                "security-visibility fixture requires the unchanged CI E2E_ORACLE user".into(),
-            );
+        let username = options.username.as_deref().unwrap_or_default();
+        if restricted && !username.starts_with("OM_CV_") {
+            return Err("restricted fixture requires a run-owned OM_CV_ account".into());
+        }
+        if !restricted && username != "E2E_ORACLE" {
+            return Err("clean CI fixture requires E2E_ORACLE".into());
         }
         let admin = RustOracleConnection::connect(cx, options.clone())
             .await
@@ -1318,41 +1370,107 @@ with oracledb.connect(user='sys',password=os.environ['ORACLEMCP_TEST_PASSWORD'],
         let source = format!("CREATE OR REPLACE VIEW {view} AS SELECT 1 AS id FROM dual");
         let compiles = Arc::new(AtomicUsize::new(0));
         let result = Box::pin(async {
-            for strict in [false, true] {
-                let conn = RustOracleConnection::connect(cx, options.clone()).await.map_err(|error|error.to_string())?;
+            let dictionary_grant = count(
+                cx,
+                &admin,
+                "SELECT COUNT(*) N FROM SESSION_PRIVS WHERE privilege='SELECT ANY DICTIONARY'",
+            )
+            .await?;
+            if dictionary_grant != i64::from(!restricted) {
+                return Err(format!(
+                    "unexpected SELECT ANY DICTIONARY grant count {dictionary_grant} for {username}"
+                ));
+            }
+            let modes: &[bool] = if restricted { &[false, true] } else { &[false] };
+            for &strict in modes {
+                let conn = RustOracleConnection::connect(cx, options.clone())
+                    .await
+                    .map_err(|error| error.to_string())?;
                 let mut level = SessionLevelState::new(OperatingLevel::Ddl, false);
                 level.set_current_level(OperatingLevel::Ddl).unwrap();
                 let dispatcher = OracleDispatcher::new_with_profile_level(
-                    Box::new(NativeCompileObserver { inner: conn, compiles: Arc::clone(&compiles) }),
-                    Some("compile-security-native".into()), level,
-                ).with_security_feature_evidence_requirement(strict);
+                    Box::new(NativeCompileObserver {
+                        inner: conn,
+                        compiles: Arc::clone(&compiles),
+                    }),
+                    Some("compile-security-native".into()),
+                    level,
+                )
+                .with_security_feature_evidence_requirement(strict);
                 let outcome = Box::pin(async {
                     let args = json!({"source_code":source});
                     if strict {
-                        refuse(cx, &dispatcher, "oracle_create_or_replace", args, &compiles).await?;
-                        let error = call(cx, &dispatcher, "oracle_create_or_replace", json!({"source_code":source,"execute":true,"confirm":"unissued"})).await.expect_err("strict direct apply must refuse");
-                        if error.structured_reason.as_ref().is_none_or(|reason| reason.category != ReasonCategory::ParseCallbackUnproven) {
+                        refuse(cx, &dispatcher, "oracle_create_or_replace", args, &compiles)
+                            .await?;
+                        let error = call(
+                            cx,
+                            &dispatcher,
+                            "oracle_create_or_replace",
+                            json!({"source_code":source,"execute":true,"confirm":"unissued"}),
+                        )
+                        .await
+                        .expect_err("strict direct apply must refuse");
+                        if error.structured_reason.as_ref().is_none_or(|reason| {
+                            reason.category != ReasonCategory::ParseCallbackUnproven
+                        }) {
                             return Err(envelope(error));
                         }
                     } else {
-                        let preview = call(cx, &dispatcher, "oracle_create_or_replace", args).await.map_err(|error| clean_view_error("preview", error))?;
-                        bound(&preview)?;
-                        observed_security(&preview)?;
-                        let applied = call(cx, &dispatcher, "oracle_create_or_replace", json!({"source_code":source,"execute":true,"confirm":confirmed(&preview)?})).await.map_err(|error| clean_view_error("apply", error))?;
-                        if applied["applied"] != true {return Err(format!("view was not applied: {applied}"));}
-                        observed_security(&applied)?;
-                        if count(cx, &admin, &format!("SELECT COUNT(*) N FROM {view} WHERE id=1")).await? != 1 {return Err("admitted view is not usable".into());}
+                        let preview = call(cx, &dispatcher, "oracle_create_or_replace", args)
+                            .await
+                            .map_err(|error| clean_view_error("preview", error))?;
+                        let confirmation = clean_view_confirmation(&preview)?;
+                        if restricted {
+                            observed_security(&preview)?;
+                        }
+                        let applied = call(
+                            cx,
+                            &dispatcher,
+                            "oracle_create_or_replace",
+                            json!({"source_code":source,"execute":true,"confirm":confirmation}),
+                        )
+                        .await
+                        .map_err(|error| clean_view_error("apply", error))?;
+                        if applied["applied"] != true {
+                            return Err(format!("view was not applied: {applied}"));
+                        }
+                        if restricted {
+                            observed_security(&applied)?;
+                        }
+                        if count(
+                            cx,
+                            &admin,
+                            &format!("SELECT COUNT(*) N FROM {view} WHERE id=1"),
+                        )
+                        .await?
+                            != 1
+                        {
+                            return Err("admitted view is not usable".into());
+                        }
                     }
-                    if compiles.load(Ordering::SeqCst) != 1 {return Err("only the default observed apply may reach candidate DDL".into());}
-                    Ok::<_,String>(())
-                }).await;
-                let close = dispatcher.state.lock(cx).await.unwrap().conn.close(cx).await.map_err(|error|error.to_string());
+                    if compiles.load(Ordering::SeqCst) != 1 {
+                        return Err(
+                            "expected exactly one candidate DDL from the default apply".into()
+                        );
+                    }
+                    Ok::<_, String>(())
+                })
+                .await;
+                let close = dispatcher
+                    .state
+                    .lock(cx)
+                    .await
+                    .unwrap()
+                    .conn
+                    .close(cx)
+                    .await
+                    .map_err(|error| error.to_string());
                 outcome?;
                 close?;
             }
-            eprintln!("compile security visibility: unchanged CI account, observed preview/apply, strict preview/direct-apply refusal, one real candidate compile PASS");
-            Ok::<_,String>(())
-        }).await;
+            Ok::<_, String>(())
+        })
+        .await;
         let cleanup = admin.execute(cx, &format!("DROP VIEW {view}"), &[]).await;
         let close = admin.close(cx).await.map_err(|error| error.to_string());
         result?;
