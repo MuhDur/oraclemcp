@@ -9,7 +9,7 @@ use oraclemcp_error::{
 use oraclemcp_guard::{
     ImpactBindingV1, OperatorStatementClass,
     ddl_closure::{DdlClosureRefusal, DdlEffectClosureV1, DdlEvent, DdlObject},
-    impact_binding::{DecisiveField, FieldStatus},
+    impact_binding::{DecisiveField, FieldStatus, IMPACT_BINDING_VERSION},
 };
 use serde::Serialize;
 
@@ -219,8 +219,9 @@ pub struct W12DdlTriggerRecheck {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct W12DdlTriggerRecheckFailure {
     pub refusal: W12DdlTriggerRefusal,
-    pub bound_digest: [u8; 32],
-    /// None means the supplied binding was already invalid before collection.
+    /// Absent if the supplied binding has no supported, computed closure field.
+    pub bound_digest: Option<[u8; 32]>,
+    /// Absent when the binding was refused before collection.
     pub observed_digest: Option<[u8; 32]>,
 }
 
@@ -230,25 +231,36 @@ impl W12DdlTriggerRecheckFailure {
     }
 }
 
-fn binding_matches(binding: &ImpactBindingV1, proof: &W12DdlTriggerProof) -> bool {
-    matches!(binding.decisive.action_fields.get(&DecisiveField::DdlEffectClosure),
-        Some(FieldStatus::Computed { value }) if *value == proof.digest())
+fn bound_trigger_digest(
+    binding: &ImpactBindingV1,
+) -> Result<[u8; 32], W12DdlTriggerRecheckFailure> {
+    if binding.version == IMPACT_BINDING_VERSION
+        && let Some(FieldStatus::Computed { value }) = binding
+            .decisive
+            .action_fields
+            .get(&DecisiveField::DdlEffectClosure)
+    {
+        return Ok(*value);
+    }
+    Err(W12DdlTriggerRecheckFailure {
+        refusal: W12DdlTriggerRefusal::RepreviewRequired,
+        bound_digest: None,
+        observed_digest: None,
+    })
 }
 
 fn compare_recollected(
-    binding: &ImpactBindingV1,
-    preview: &W12DdlTriggerProof,
+    bound_digest: [u8; 32],
+    request: &W12DdlTriggerRequest,
     current: DdlEffectClosureV1,
 ) -> Result<W12DdlTriggerRecheck, W12DdlTriggerRecheckFailure> {
-    let bound_digest = preview.digest();
     let observed_digest = proof_digest(&current);
-    if !binding_matches(binding, preview)
-        || W12DdlTriggerProof::from_collected(preview.request.clone(), current).is_err()
+    if W12DdlTriggerProof::from_collected(request.clone(), current).is_err()
         || observed_digest != bound_digest
     {
         return Err(W12DdlTriggerRecheckFailure {
             refusal: W12DdlTriggerRefusal::RepreviewRequired,
-            bound_digest,
+            bound_digest: Some(bound_digest),
             observed_digest: Some(observed_digest),
         });
     }
@@ -259,22 +271,17 @@ fn compare_recollected(
 }
 
 /// Call on the same W12 lane after consuming the confirmation token and
-/// immediately before its separately guarded DDL. This executes catalog reads
+/// immediately before its separately guarded DDL. Supply the authenticated
+/// preview binding and the request derived from the operation being applied.
+/// The original in-memory proof is unnecessary. This executes catalog reads
 /// only; it never authorizes SQL or substitutes for the caller's other checks.
 pub async fn recheck_before_execute(
     cx: &Cx,
     conn: &dyn OracleConnection,
     binding: &ImpactBindingV1,
-    preview: &W12DdlTriggerProof,
+    request: &W12DdlTriggerRequest,
 ) -> Result<W12DdlTriggerRecheck, W12DdlTriggerRecheckFailure> {
-    if !binding_matches(binding, preview) {
-        return Err(W12DdlTriggerRecheckFailure {
-            refusal: W12DdlTriggerRefusal::RepreviewRequired,
-            bound_digest: preview.digest(),
-            observed_digest: None,
-        });
-    }
-    let request = &preview.request;
+    let bound_digest = bound_trigger_digest(binding)?;
     let current = crate::ddl_closure::collect_ddl_effect_closure(
         cx,
         conn,
@@ -283,7 +290,7 @@ pub async fn recheck_before_execute(
         &request.container,
     )
     .await;
-    compare_recollected(binding, preview, current)
+    compare_recollected(bound_digest, request, current)
 }
 
 pub async fn collect_ddl_trigger_proof(

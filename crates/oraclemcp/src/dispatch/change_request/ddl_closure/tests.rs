@@ -236,17 +236,53 @@ fn w12_recheck_refuses_clean_source_drift_and_retains_both_digests() {
         W12DdlTriggerProof::from_collected(request(), collected([RoutineEffect::ReadDb])).unwrap();
     let mut binding = ImpactBindingV1::default();
     preview.bind_into(&mut binding);
-    let matched = compare_recollected(&binding, &preview, preview.closure.clone()).unwrap();
+    let restored: ImpactBindingV1 =
+        serde_json::from_slice(&serde_json::to_vec(&binding).unwrap()).unwrap();
+    let bound = bound_trigger_digest(&restored).unwrap();
+    let matched = compare_recollected(bound, &request(), preview.closure.clone()).unwrap();
     assert_eq!(matched.bound_digest, preview.digest());
     assert_eq!(matched.observed_digest, preview.digest());
     let mut changed = preview.closure.clone();
     changed.triggers[0].source_sha256 = Some("e".repeat(64));
     let expected = proof_digest(&changed);
-    let error = compare_recollected(&binding, &preview, changed).unwrap_err();
+    let error = compare_recollected(bound, &request(), changed).unwrap_err();
     assert_eq!(error.refusal, W12DdlTriggerRefusal::RepreviewRequired);
-    assert_eq!(error.bound_digest, preview.digest());
+    assert_eq!(error.bound_digest, Some(preview.digest()));
     assert_eq!(error.observed_digest, Some(expected));
-    assert_ne!(error.bound_digest, error.observed_digest.unwrap());
+    assert_ne!(error.bound_digest, error.observed_digest);
+}
+
+#[test]
+fn w12_open_and_retirement_require_their_own_bound_event() {
+    let open =
+        W12DdlTriggerRequest::new(W12DdlEvent::CreateEdition, "APP", "C", "FREEPDB1").unwrap();
+    let retire =
+        W12DdlTriggerRequest::new(W12DdlEvent::DropEdition, "APP", "C", "FREEPDB1").unwrap();
+    let mut created = collected([RoutineEffect::ReadDb]);
+    created.object = open.object().clone();
+    created.triggers[0].events = BTreeSet::from([DdlEvent::Ddl]);
+    let preview = W12DdlTriggerProof::from_collected(open, created.clone()).unwrap();
+    let mut binding = ImpactBindingV1::default();
+    preview.bind_into(&mut binding);
+    let bound = bound_trigger_digest(&binding).unwrap();
+    let mut dropped = created.clone();
+    dropped.event = DdlEvent::Drop;
+    let observed = proof_digest(&dropped);
+    assert!(W12DdlTriggerProof::from_collected(retire.clone(), dropped.clone()).is_ok());
+    let drift = compare_recollected(bound, &retire, dropped).unwrap_err();
+    assert_eq!(drift.refusal, W12DdlTriggerRefusal::RepreviewRequired);
+    assert_eq!(
+        (drift.bound_digest, drift.observed_digest),
+        (Some(bound), Some(observed))
+    );
+    assert_ne!(bound, observed);
+    // Even identical catalog bytes cannot stand in for the actual operation.
+    assert_eq!(
+        compare_recollected(bound, &retire, created)
+            .unwrap_err()
+            .refusal,
+        W12DdlTriggerRefusal::RepreviewRequired
+    );
 }
 
 #[test]
@@ -254,7 +290,12 @@ fn w12_recheck_refuses_missing_or_noncomputed_binding_and_new_effects() {
     let preview =
         W12DdlTriggerProof::from_collected(request(), collected([RoutineEffect::ReadDb])).unwrap();
     let mut binding = ImpactBindingV1::default();
-    assert!(compare_recollected(&binding, &preview, preview.closure.clone()).is_err());
+    let missing = bound_trigger_digest(&binding).unwrap_err();
+    assert_eq!(missing.refusal, W12DdlTriggerRefusal::RepreviewRequired);
+    assert_eq!(
+        (missing.bound_digest, missing.observed_digest),
+        (None, None)
+    );
     for status in [
         FieldStatus::Unavailable {
             reason: oraclemcp_guard::UnavailableReason::Truncated,
@@ -262,21 +303,35 @@ fn w12_recheck_refuses_missing_or_noncomputed_binding_and_new_effects() {
         FieldStatus::Estimated {
             value: preview.digest(),
         },
-        FieldStatus::Computed { value: [9; 32] },
     ] {
         binding
             .decisive
             .action_fields
             .insert(DecisiveField::DdlEffectClosure, status);
-        assert!(compare_recollected(&binding, &preview, preview.closure.clone()).is_err());
+        assert_eq!(bound_trigger_digest(&binding).unwrap_err(), missing);
     }
+    let other_digest = [9; 32];
+    binding.decisive.action_fields.insert(
+        DecisiveField::DdlEffectClosure,
+        FieldStatus::Computed {
+            value: other_digest,
+        },
+    );
+    let bound = bound_trigger_digest(&binding).unwrap();
+    let mismatch = compare_recollected(bound, &request(), preview.closure.clone()).unwrap_err();
+    assert_eq!(mismatch.refusal, W12DdlTriggerRefusal::RepreviewRequired);
+    assert_eq!(mismatch.bound_digest, Some(other_digest));
+    assert_eq!(mismatch.observed_digest, Some(preview.digest()));
     preview.bind_into(&mut binding);
+    let bound = bound_trigger_digest(&binding).unwrap();
+    binding.version += 1;
+    assert_eq!(bound_trigger_digest(&binding).unwrap_err(), missing);
     for closure in [
         collected([RoutineEffect::Autonomous]),
         DdlEffectClosureV1::new(DdlEvent::Create, preview.request.object.clone()),
     ] {
         assert_eq!(
-            compare_recollected(&binding, &preview, closure)
+            compare_recollected(bound, &request(), closure)
                 .unwrap_err()
                 .refusal,
             W12DdlTriggerRefusal::RepreviewRequired

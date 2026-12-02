@@ -116,11 +116,12 @@ async fn boundary(
     };
     let mut binding = ImpactBindingV1::default();
     preview.bind_into(&mut binding);
+    let saved_binding = serde_json::to_vec(&binding).map_err(|e| e.to_string())?;
     let material = GrantMaterial::new(statement, &binding).map_err(|e| e.to_string())?;
     let grants = ExecGrantStore::new();
     let owner = ExecGrantBinding::new("w12-live", "owned-child", "fixture", 1);
     let token = grants.issue(
-        material.clone(),
+        material,
         owner.clone(),
         OperatingLevel::Admin,
         Duration::from_secs(60),
@@ -128,13 +129,15 @@ async fn boundary(
     if let Some(statement) = drift {
         sql(cx, conn, statement).await?;
     }
+    let restored = serde_json::from_slice(&saved_binding).map_err(|e| e.to_string())?;
+    let material = GrantMaterial::new(statement, &restored).map_err(|e| e.to_string())?;
     grants
         .consume(&token, &material, &owner, OperatingLevel::Admin)
         .map_err(|e| format!("consume: {e:?}"))?;
     let consumed_once = grants
         .consume(&token, &material, &owner, OperatingLevel::Admin)
         .is_err();
-    if let Err(error) = recheck_before_execute(cx, conn, &binding, &preview).await {
+    if let Err(error) = recheck_before_execute(cx, conn, &restored, request).await {
         return Ok((Some(error.refusal), Some(preview), consumed_once));
     }
     sql(cx, conn, statement).await?;
