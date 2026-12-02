@@ -3564,15 +3564,61 @@ mod driver {
         }
     }
 
-    /// Custody of output cursors that have not yet reached the materializer.
-    /// Validation errors, an earlier scalar error, and dropped futures must
-    /// close later cursor slots too.
-    struct PendingRoutineCursors<'a> {
+    /// Returned REF CURSOR descriptors have no driver-side Drop. Hold every
+    /// child until its materializer takes ownership, including lookahead rows.
+    struct PendingCursors<'a> {
         inner: &'a mut oraclemcp_driver_cx::Connection,
         ids: std::collections::BTreeSet<u32>,
     }
 
-    impl Drop for PendingRoutineCursors<'_> {
+    impl<'a> PendingCursors<'a> {
+        fn from_result(
+            inner: &'a mut oraclemcp_driver_cx::Connection,
+            result: &QueryResult,
+        ) -> Self {
+            let mut pending = Self {
+                inner,
+                ids: Default::default(),
+            };
+            pending.track_result(result);
+            pending
+        }
+
+        fn track_result(&mut self, result: &QueryResult) {
+            self.ids.extend(returned_cursor_ids(result));
+        }
+    }
+
+    fn returned_cursor_ids(result: &QueryResult) -> impl Iterator<Item = u32> + '_ {
+        result
+            .rows
+            .iter()
+            .flatten()
+            .flatten()
+            .chain(
+                result
+                    .out_values
+                    .iter()
+                    .filter_map(|(_, value)| value.as_ref()),
+            )
+            .chain(
+                result
+                    .return_values
+                    .iter()
+                    .flat_map(|(_, values)| values.iter().flatten()),
+            )
+            .chain(result.implicit_resultsets.iter().flatten())
+            .filter_map(|value| match value {
+                QueryValue::Cursor(cursor)
+                    if cursor.cursor_id != 0 && u16::try_from(cursor.cursor_id).is_ok() =>
+                {
+                    Some(cursor.cursor_id)
+                }
+                _ => None,
+            })
+    }
+
+    impl Drop for PendingCursors<'_> {
         fn drop(&mut self) {
             for id in &self.ids {
                 self.inner.close_cursor(*id);
@@ -3589,21 +3635,7 @@ mod driver {
         serialize_opts: &SerializeOptions,
         limits: super::WireLimits,
     ) -> Result<Vec<OracleCell>, DbError> {
-        let mut pending = PendingRoutineCursors {
-            inner,
-            ids: result
-                .out_values
-                .iter()
-                .filter_map(|(_, value)| match value {
-                    Some(QueryValue::Cursor(cursor))
-                        if cursor.cursor_id != 0 && u16::try_from(cursor.cursor_id).is_ok() =>
-                    {
-                        Some(cursor.cursor_id)
-                    }
-                    _ => None,
-                })
-                .collect(),
-        };
+        let mut pending = PendingCursors::from_result(inner, result);
         let output_args: Vec<(usize, &OracleRoutineArg)> = args
             .iter()
             .enumerate()
@@ -3912,11 +3944,12 @@ mod driver {
         limits: super::WireLimits,
     ) -> Result<Vec<OracleRow>, DbError> {
         let cursor_id = result.cursor_id;
-        let mut inner = ResultCursor {
+        let mut parent = ResultCursor {
             inner,
             cursor_id,
-            cached,
+            cached: false,
         };
+        let mut pending = PendingCursors::from_result(&mut parent, &result);
         let implicit_resultsets = result.implicit_resultsets.take();
         let mut columns = result.columns.clone();
         let mut rows = std::mem::take(&mut result.rows);
@@ -3931,7 +3964,7 @@ mod driver {
                 limits.effective_timeout_ms(cx, "oracle_db.query_rows.define_fetch")?;
             let fetch_result = bounded_fetch_batch(
                 timeout_ms,
-                inner.define_and_fetch_rows_with_columns(
+                pending.inner.define_and_fetch_rows_with_columns(
                     cx,
                     cursor_id,
                     FETCH_BATCH_ROWS,
@@ -3940,7 +3973,8 @@ mod driver {
                 ),
             )
             .await;
-            let fetched = resolve_fetch_batch(cx, &mut inner, fetch_result, opts).await?;
+            let fetched = resolve_fetch_batch(cx, pending.inner, fetch_result, opts).await?;
+            pending.track_result(&fetched);
             if !fetched.columns.is_empty() {
                 columns = fetched.columns.clone();
             }
@@ -3953,7 +3987,7 @@ mod driver {
             let fetch_result = if columns_require_define(&columns) {
                 bounded_fetch_batch(
                     timeout_ms,
-                    inner.define_and_fetch_rows_with_columns(
+                    pending.inner.define_and_fetch_rows_with_columns(
                         cx,
                         cursor_id,
                         FETCH_BATCH_ROWS,
@@ -3965,7 +3999,7 @@ mod driver {
             } else {
                 bounded_fetch_batch(
                     timeout_ms,
-                    inner.fetch_rows_with_columns(
+                    pending.inner.fetch_rows_with_columns(
                         cx,
                         cursor_id,
                         FETCH_BATCH_ROWS,
@@ -3975,7 +4009,8 @@ mod driver {
                 )
                 .await
             };
-            let fetched = resolve_fetch_batch(cx, &mut inner, fetch_result, opts).await?;
+            let fetched = resolve_fetch_batch(cx, pending.inner, fetch_result, opts).await?;
+            pending.track_result(&fetched);
             if !fetched.columns.is_empty() {
                 columns = fetched.columns.clone();
             }
@@ -3985,7 +4020,7 @@ mod driver {
         }
         let mut converted = rows_to_oracle_rows(
             cx,
-            &mut inner,
+            &mut pending,
             &columns,
             rows,
             opts,
@@ -3997,7 +4032,7 @@ mod driver {
         if let Some(implicit_resultsets) = implicit_resultsets
             && let Some(row) = implicit_resultsets_to_row(
                 cx,
-                &mut inner,
+                &mut pending,
                 implicit_resultsets,
                 opts,
                 serialize_opts,
@@ -4007,6 +4042,9 @@ mod driver {
         {
             converted.push(row);
         }
+        drop(pending);
+        // Only a successfully collected statement may re-enter the cache.
+        parent.cached = cached;
         Ok(converted)
     }
 
@@ -4025,12 +4063,13 @@ mod driver {
         use std::collections::VecDeque;
 
         let cursor_id = result.cursor_id;
-        let mut inner = ResultCursor {
+        let mut parent = ResultCursor {
             inner,
             cursor_id,
-            cached,
+            cached: false,
         };
-        async {
+        let mut pending = PendingCursors::from_result(&mut parent, &result);
+        let page = async {
             if result.implicit_resultsets.is_some() {
                 return Err(DbError::UnsupportedFeature(
                     "bounded SELECT paging does not admit implicit result sets".to_owned(),
@@ -4055,7 +4094,7 @@ mod driver {
                     limits.effective_timeout_ms(cx, "oracle_db.query_bounded_page.define_fetch")?;
                 let fetch = bounded_fetch_batch(
                     timeout_ms,
-                    inner.define_and_fetch_rows_with_columns(
+                    pending.inner.define_and_fetch_rows_with_columns(
                         cx,
                         cursor_id,
                         BOUNDED_PAGE_FETCH_ROWS,
@@ -4064,7 +4103,8 @@ mod driver {
                     ),
                 )
                 .await;
-                let fetched = resolve_fetch_batch(cx, &mut inner, fetch, opts).await?;
+                let fetched = resolve_fetch_batch(cx, pending.inner, fetch, opts).await?;
+                pending.track_result(&fetched);
                 if !fetched.columns.is_empty() {
                     columns = fetched.columns.clone();
                 }
@@ -4086,7 +4126,7 @@ mod driver {
                         bounded_cell_options(serialize_opts, caps.max_result_bytes);
                     let row = row_to_oracle_row(
                         cx,
-                        &mut inner,
+                        &mut pending,
                         &columns,
                         previous_row
                             .as_deref()
@@ -4112,7 +4152,7 @@ mod driver {
                 let fetch = if columns_require_define(&columns) {
                     bounded_fetch_batch(
                         timeout_ms,
-                        inner.define_and_fetch_rows_with_columns(
+                        pending.inner.define_and_fetch_rows_with_columns(
                             cx,
                             cursor_id,
                             BOUNDED_PAGE_FETCH_ROWS,
@@ -4124,7 +4164,7 @@ mod driver {
                 } else {
                     bounded_fetch_batch(
                         timeout_ms,
-                        inner.fetch_rows_with_columns(
+                        pending.inner.fetch_rows_with_columns(
                             cx,
                             cursor_id,
                             BOUNDED_PAGE_FETCH_ROWS,
@@ -4134,7 +4174,8 @@ mod driver {
                     )
                     .await
                 };
-                let fetched = resolve_fetch_batch(cx, &mut inner, fetch, opts).await?;
+                let fetched = resolve_fetch_batch(cx, pending.inner, fetch, opts).await?;
+                pending.track_result(&fetched);
                 if !fetched.columns.is_empty() {
                     columns = fetched.columns.clone();
                 }
@@ -4143,7 +4184,10 @@ mod driver {
                 result.more_rows = fetched.more_rows;
             }
         }
-        .await
+        .await;
+        drop(pending);
+        parent.cached = cached && page.is_ok();
+        page
     }
 
     pub(super) fn bounded_cell_options(
@@ -4674,7 +4718,7 @@ mod driver {
     #[allow(clippy::too_many_arguments)]
     fn rows_to_oracle_rows<'a>(
         cx: &'a Cx,
-        inner: &'a mut oraclemcp_driver_cx::Connection,
+        pending: &'a mut PendingCursors<'_>,
         columns: &'a [ColumnMetadata],
         rows: Vec<Vec<Option<QueryValue>>>,
         opts: &'a OracleConnectOptions,
@@ -4689,7 +4733,7 @@ mod driver {
                 out.push(
                     row_to_oracle_row(
                         cx,
-                        inner,
+                        pending,
                         columns,
                         &row,
                         opts,
@@ -4707,7 +4751,7 @@ mod driver {
     #[allow(clippy::too_many_arguments)]
     fn row_to_oracle_row<'a>(
         cx: &'a Cx,
-        inner: &'a mut oraclemcp_driver_cx::Connection,
+        pending: &'a mut PendingCursors<'_>,
         columns: &'a [ColumnMetadata],
         row: &'a [Option<QueryValue>],
         opts: &'a OracleConnectOptions,
@@ -4750,9 +4794,12 @@ mod driver {
                     match bounded_cell {
                         Some(cell) => cell,
                         None => {
+                            if let Some(QueryValue::Cursor(cursor)) = value {
+                                pending.ids.remove(&cursor.cursor_id);
+                            }
                             value_to_cell(
                                 cx,
-                                inner,
+                                pending.inner,
                                 meta,
                                 value.cloned(),
                                 opts,
@@ -5670,7 +5717,7 @@ mod driver {
 
     fn implicit_resultsets_to_row<'a>(
         cx: &'a Cx,
-        inner: &'a mut oraclemcp_driver_cx::Connection,
+        pending: &'a mut PendingCursors<'_>,
         values: Vec<QueryValue>,
         opts: &'a OracleConnectOptions,
         serialize_opts: &'a SerializeOptions,
@@ -5683,9 +5730,10 @@ mod driver {
                 let name = format!("IMPLICIT_RESULT_{}", idx + 1);
                 let cell = match value {
                     QueryValue::Cursor(cursor) => {
+                        pending.ids.remove(&cursor.cursor_id);
                         materialize_cursor_cell(
                             cx,
-                            inner,
+                            pending.inner,
                             "REF CURSOR".to_owned(),
                             &cursor,
                             opts,
@@ -5770,6 +5818,7 @@ mod driver {
                     });
                 }
             };
+            let mut pending = PendingCursors::from_result(&mut inner, &result);
             let mut rows = result.rows;
             let fetched_count = rows.len().min(row_cap);
             let row_limited = rows.len() > row_cap;
@@ -5781,7 +5830,7 @@ mod driver {
             };
             let nested_rows = rows_to_oracle_rows(
                 cx,
-                &mut inner,
+                &mut pending,
                 &columns,
                 rows,
                 opts,
@@ -5944,6 +5993,27 @@ mod driver {
         };
         use oraclemcp_driver_cx::{CollectionElement, ObjectAttribute, ObjectType, decode_object};
         use serde_json::json;
+
+        #[test]
+        fn pending_cursor_ids_cover_rows_implicit_and_output_values() {
+            let cursor = |cursor_id| {
+                QueryValue::Cursor(Box::new(CursorValue {
+                    cursor_id,
+                    columns: Vec::new(),
+                }))
+            };
+            let result = QueryResult {
+                rows: vec![vec![None, Some(cursor(7)), Some(cursor(0))]],
+                out_values: vec![(0, Some(cursor(9)))],
+                return_values: vec![(1, vec![Some(cursor(11))])],
+                implicit_resultsets: Some(vec![cursor(13), cursor(70_000)]),
+                ..Default::default()
+            };
+            assert_eq!(
+                returned_cursor_ids(&result).collect::<Vec<_>>(),
+                [7, 9, 11, 13]
+            );
+        }
 
         #[test]
         fn cursor_closed_on_catalog_read_including_explain() {
@@ -6140,6 +6210,171 @@ mod driver {
                 .unwrap();
             inner.release_cursor(result.cursor_id);
             count
+        }
+
+        #[cfg(feature = "live-xe")]
+        enum ImplicitExit {
+            Success,
+            Deadline,
+            PageRefusal,
+        }
+
+        #[cfg(feature = "live-xe")]
+        fn check_implicit_siblings(exit: ImplicitExit) {
+            let opts = live_opts_from_env().expect("explicit lab credentials required");
+            let reactor = asupersync::runtime::reactor::create_reactor().unwrap();
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .with_reactor(reactor)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let cx = Cx::current().unwrap();
+                let mut inner = oraclemcp_driver_cx::Connection::connect(
+                    &cx,
+                    to_connect_options(&opts).unwrap(),
+                )
+                .await
+                .unwrap();
+                let sql = "DECLARE a SYS_REFCURSOR; b SYS_REFCURSOR; BEGIN
+                    OPEN a FOR SELECT 17 AS N FROM dual; OPEN b FOR SELECT 19 AS N FROM dual;
+                    DBMS_SQL.RETURN_RESULT(a); DBMS_SQL.RETURN_RESULT(b); END;";
+                let execute = ExecuteOptions::default().with_cache_statement(false);
+                let warm = inner
+                    .execute_raw(&cx, sql, 0, &[], execute.clone(), None)
+                    .await
+                    .unwrap();
+                for value in warm.implicit_resultsets.as_ref().unwrap() {
+                    let QueryValue::Cursor(cursor) = value else {
+                        panic!("expected an implicit cursor")
+                    };
+                    inner.close_cursor(cursor.cursor_id);
+                }
+                inner.close_cursor(warm.cursor_id);
+                opened_cursors_current(&cx, &mut inner).await;
+                let before = opened_cursors_current(&cx, &mut inner).await;
+                let result = inner
+                    .execute_raw(&cx, sql, 0, &[], execute, None)
+                    .await
+                    .unwrap();
+                assert_eq!(result.implicit_resultsets.as_ref().unwrap().len(), 2);
+                let options = SerializeOptions::default();
+                match exit {
+                    ImplicitExit::PageRefusal => {
+                        let err = collect_bounded_query_page(
+                            &cx,
+                            &mut inner,
+                            result,
+                            false,
+                            &opts,
+                            &options,
+                            Default::default(),
+                            QueryCaps::default(),
+                            0,
+                        )
+                        .await
+                        .unwrap_err();
+                        assert!(matches!(err, DbError::UnsupportedFeature(_)));
+                    }
+                    ImplicitExit::Deadline => {
+                        let limits = super::super::WireLimits {
+                            request_deadline: Some(cx.now()),
+                            ..Default::default()
+                        };
+                        let err = collect_all_rows(
+                            &cx, &mut inner, result, false, &opts, &options, limits,
+                        )
+                        .await
+                        .unwrap_err();
+                        assert!(matches!(err, DbError::Cancelled(_)));
+                    }
+                    ImplicitExit::Success => {
+                        let rows = collect_all_rows(
+                            &cx,
+                            &mut inner,
+                            result,
+                            false,
+                            &opts,
+                            &options,
+                            Default::default(),
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(rows.len(), 1);
+                        let actual = rows[0]
+                            .columns
+                            .iter()
+                            .map(|(_, cell)| {
+                                let nested = cell.nested_result.as_ref().unwrap();
+                                assert_eq!(nested.rows.len(), 1);
+                                nested.rows[0].columns[0].1.value.as_deref().unwrap()
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(actual, ["17", "19"]);
+                    }
+                }
+                let after = opened_cursors_current(&cx, &mut inner).await;
+                inner.close(&cx).await.unwrap();
+                assert_eq!(
+                    after, before,
+                    "unconsumed implicit result handles remained open"
+                );
+            });
+        }
+
+        #[cfg(feature = "live-xe")]
+        #[test]
+        #[ignore = "requires a disposable Oracle account with cursor statistics access"]
+        fn cursor_closed_on_implicit_sibling_deadline() {
+            check_implicit_siblings(ImplicitExit::Deadline);
+        }
+
+        #[cfg(feature = "live-xe")]
+        #[test]
+        #[ignore = "requires a disposable Oracle account with cursor statistics access"]
+        fn cursor_closed_on_implicit_sibling_page_refusal() {
+            check_implicit_siblings(ImplicitExit::PageRefusal);
+        }
+
+        #[cfg(feature = "live-xe")]
+        #[test]
+        #[ignore = "requires a disposable Oracle account with cursor statistics access"]
+        fn cursor_closed_on_implicit_sibling_success() {
+            check_implicit_siblings(ImplicitExit::Success);
+        }
+
+        #[cfg(feature = "live-xe")]
+        #[test]
+        #[ignore = "requires a disposable Oracle account with cursor statistics access"]
+        fn cursor_closed_on_pagination_abandon_with_nested_lookahead() {
+            let opts = live_opts_from_env().expect("explicit lab credentials required");
+            let reactor = asupersync::runtime::reactor::create_reactor().unwrap();
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .with_reactor(reactor)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let cx = Cx::current().unwrap();
+                let mut inner = oraclemcp_driver_cx::Connection::connect(&cx, to_connect_options(&opts).unwrap()).await.unwrap();
+                let sql = "SELECT LEVEL AS I, CURSOR(SELECT 17 AS N FROM DUAL) AS A FROM DUAL CONNECT BY LEVEL <= 2";
+                let options = SerializeOptions::default();
+                let mut baseline = None;
+                for cap in [2, 1, 1] {
+                    let limits = super::super::WireLimits::default();
+                    let (result, cached) = execute_with_timeout(&cx, &mut inner, sql, BOUNDED_PAGE_FETCH_ROWS, &[],
+                        limits.clone(), &opts, "pagination cursor cleanup", None).await.unwrap();
+                    let page = collect_bounded_query_page(&cx, &mut inner, result, cached, &opts, &options, limits,
+                        QueryCaps { max_rows: cap, ..Default::default() }, 0).await.unwrap();
+                    assert_eq!(page.row_count, cap);
+                    assert_eq!(page.truncated, cap == 1);
+                    let opened = opened_cursors_current(&cx, &mut inner).await;
+                    if let Some(before) = baseline {
+                        assert_eq!(opened, before, "abandoned page retained its nested lookahead cursor");
+                    } else {
+                        baseline = Some(opened);
+                    }
+                }
+                inner.close(&cx).await.unwrap();
+            });
         }
 
         #[cfg(feature = "live-xe")]
@@ -8454,11 +8689,13 @@ mod driver {
                 DbError::Query(msg) => DbError::Execute(msg),
                 other => other,
             })?;
-            drop(ResultCursor {
+            let mut parent = ResultCursor {
                 inner: &mut inner,
                 cursor_id: result.cursor_id,
                 cached,
-            });
+            };
+            drop(PendingCursors::from_result(&mut parent, &result));
+            drop(parent);
             drop(inner);
             super::db_checkpoint(cx, "oracle_db.execute.after")?;
             Ok(result.row_count)

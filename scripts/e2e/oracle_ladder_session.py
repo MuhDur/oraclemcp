@@ -1632,12 +1632,6 @@ class Ladder:
             refusal = self.query_refused(
                 f"INSERT INTO {table} (id, note) VALUES (1, 'refused-again')"
             )
-            # The source-object PL/SQL sub-ladder above ran many governed
-            # statements on this pinned session; hand the diagnostics phase
-            # (explain_plan's DBMS_XPLAN.DISPLAY) a fresh cursor budget so it
-            # cannot exceed OPEN_CURSORS. A fresh session is READ_ONLY, matching
-            # the drop this step just proved.
-            self.reconnect_primary()
             return {"dropped": dropped, "refusal": refusal}
 
         def elevate_read_write():
