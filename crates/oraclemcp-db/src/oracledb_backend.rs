@@ -30,7 +30,8 @@ use crate::{DbError, SerializeOptions};
 
 mod requests;
 use requests::{
-    OfficialCallBudget, OfficialCommand, OfficialLobLimits, OfficialReply, OfficialWireLimits,
+    OfficialCallBudget, OfficialCommand, OfficialLobLimits, OfficialOutKind, OfficialReply,
+    OfficialRoutineBind, OfficialWireLimits,
 };
 
 const CLEANUP_MASKED_POLLS: u32 = 100;
@@ -342,21 +343,6 @@ impl OfficialBind {
     }
 }
 
-/// One routine argument for the official driver: an input value, or an OUT
-/// slot of a scalar type this adapter decodes exactly (NUMBER as its exact
-/// decimal text, VARCHAR2). Other OUT kinds are refused before the call.
-#[derive(Clone)]
-enum OfficialRoutineBind {
-    In(OfficialBind),
-    Out(OfficialOutKind),
-}
-
-#[derive(Clone, Copy)]
-enum OfficialOutKind {
-    Number,
-    Varchar2,
-}
-
 impl OfficialOutKind {
     const NUMBER: &'static oracledb::DbType = oracledb::DB_TYPE_NUMBER;
     const VARCHAR: &'static oracledb::DbType = oracledb::DB_TYPE_VARCHAR;
@@ -365,30 +351,6 @@ impl OfficialOutKind {
         match self {
             Self::Number => &Self::NUMBER,
             Self::Varchar2 => &Self::VARCHAR,
-        }
-    }
-}
-
-impl OfficialRoutineBind {
-    fn from_routine_arg(arg: &OracleRoutineArg) -> Result<Self, DbError> {
-        match arg.view() {
-            crate::connection::RoutineArgView::Input(value) => {
-                OfficialBind::from_oracle_bind(value).map(Self::In)
-            }
-            // ORA type 2 is NUMBER; type 1 with the implicit character set
-            // form (csfrm 1) is VARCHAR2.
-            crate::connection::RoutineArgView::Output {
-                ora_type_num: 2, ..
-            } => Ok(Self::Out(OfficialOutKind::Number)),
-            crate::connection::RoutineArgView::Output {
-                ora_type_num: 1,
-                csfrm: 1,
-            } => Ok(Self::Out(OfficialOutKind::Varchar2)),
-            crate::connection::RoutineArgView::Output { .. }
-            | crate::connection::RoutineArgView::ObjectOutput => Err(DbError::UnsupportedFeature(
-                "official Oracle backend routine calls support only NUMBER and VARCHAR2 OUT binds"
-                    .to_owned(),
-            )),
         }
     }
 }
@@ -2494,88 +2456,7 @@ mod tests {
     }
 
     #[cfg(feature = "live-xe")]
-    #[test]
-    #[ignore = "requires a disposable Oracle account"]
-    fn cursor_closed_on_typed_catalog_read_through_official_backend() {
-        use crate::{CatalogQueryId, ReadQueryProvenance};
-
-        let id = CatalogQueryId::PlanTableCurrentObjects;
-        let sql = id.spec().sql;
-        let owner = std::env::var("ORACLEMCP_TEST_USER").unwrap();
-        let options = OracleConnectOptions {
-            connect_string: std::env::var("ORACLEMCP_TEST_DSN").unwrap(),
-            username: Some(owner.clone()),
-            password: Some(std::env::var("ORACLEMCP_TEST_PASSWORD").unwrap()),
-            statement_cache_size: Some(50),
-            ..Default::default()
-        };
-        let described = Arc::new(Mutex::new(Vec::new()));
-        let collected = Arc::clone(&described);
-        let actor = BlockingConnectionActor::spawn(
-            OfficialActorResource::default,
-            move |resource, command, admission| {
-                let probe =
-                    matches!(&command, OfficialCommand::Query { sql: query, .. } if query == sql);
-                let reply = execute_actor_command(resource, command, admission)?;
-                if probe {
-                    // A built statement exposes column metadata before it is
-                    // executed only if the SDK found a previously parsed entry.
-                    // Take it out of the cache so the next phase starts cold.
-                    let statement = ready_connection(resource)?
-                        .statement(sql)
-                        .unwrap()
-                        .exclude_from_cache()
-                        .fetch_lobs()
-                        .build()
-                        .unwrap();
-                    collected
-                        .lock()
-                        .unwrap()
-                        .push(statement.out_metadata().len());
-                }
-                Ok(reply)
-            },
-        )
-        .unwrap();
-        let connection = OfficialOracleConnection {
-            options: options.clone(),
-            actor: Arc::new(actor),
-            wire_limits: Arc::new(Mutex::new(OfficialWireLimits::default())),
-            closed: AtomicBool::new(false),
-            policy_observation_pool: Default::default(),
-        };
-        block_on_backend(async {
-            let cx = Cx::current().unwrap();
-            let reply = connection
-                .call(
-                    &cx,
-                    OfficialCommand::Connect {
-                        options: Box::new(options),
-                        timeout: None,
-                    },
-                    "official cache test connect",
-                )
-                .await
-                .unwrap();
-            assert!(matches!(reply, OfficialReply::Unit));
-            let binds = [OracleBind::String(owner)];
-            for provenance in [
-                ReadQueryProvenance::Catalog(id),
-                ReadQueryProvenance::CallerRead,
-            ] {
-                connection
-                    .query_rows_with_provenance(&cx, sql, &binds, provenance, None)
-                    .await
-                    .unwrap();
-            }
-            connection.close(&cx).await.unwrap();
-        });
-        assert_eq!(
-            *described.lock().unwrap(),
-            [0, 1],
-            "the official cache must retain only the caller's described statement"
-        );
-    }
+    mod native;
 
     #[test]
     fn official_query_command_preserves_provenance_and_lob_caps() {

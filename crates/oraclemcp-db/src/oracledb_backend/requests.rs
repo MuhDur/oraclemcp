@@ -1,11 +1,50 @@
 //! Owned actor requests, replies and budgets, independent of the Oracle SDK.
 
 use super::{
-    ConnectFailure, DbError, DbRequestQuota, ExecuteOutcome, OfficialBinds, OfficialRoutineBind,
-    OracleConnectOptions, OracleConnectionInfo, OracleRow, SerializeOptions,
+    ConnectFailure, DbError, DbRequestQuota, ExecuteOutcome, OfficialBind, OfficialBinds,
+    OracleConnectOptions, OracleConnectionInfo, OracleRoutineArg, OracleRow, SerializeOptions,
 };
 use asupersync::{Cx, types::Time};
 use std::time::Duration;
+
+/// One routine argument for the official driver: an input value, or an OUT
+/// slot of a scalar type this adapter decodes exactly (NUMBER as its exact
+/// decimal text, VARCHAR2). Other OUT kinds are refused before the call.
+#[derive(Clone)]
+pub(super) enum OfficialRoutineBind {
+    In(OfficialBind),
+    Out(OfficialOutKind),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OfficialOutKind {
+    Number,
+    Varchar2,
+}
+
+impl OfficialRoutineBind {
+    pub(super) fn from_routine_arg(arg: &OracleRoutineArg) -> Result<Self, DbError> {
+        match arg.view() {
+            crate::connection::RoutineArgView::Input(value) => {
+                OfficialBind::from_oracle_bind(value).map(Self::In)
+            }
+            // ORA type 2 is NUMBER; type 1 with the implicit character set
+            // form (csfrm 1) is VARCHAR2.
+            crate::connection::RoutineArgView::Output {
+                ora_type_num: 2, ..
+            } => Ok(Self::Out(OfficialOutKind::Number)),
+            crate::connection::RoutineArgView::Output {
+                ora_type_num: 1,
+                csfrm: 1,
+            } => Ok(Self::Out(OfficialOutKind::Varchar2)),
+            crate::connection::RoutineArgView::Output { .. }
+            | crate::connection::RoutineArgView::ObjectOutput => Err(DbError::UnsupportedFeature(
+                "official Oracle backend routine calls support only NUMBER and VARCHAR2 OUT binds"
+                    .to_owned(),
+            )),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct OfficialCallBudget {
