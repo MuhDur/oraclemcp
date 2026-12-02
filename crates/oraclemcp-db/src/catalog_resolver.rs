@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use asupersync::Cx;
 use oraclemcp_error::{ErrorClass, ErrorEnvelope, ReasonCategory, StructuredReason};
+use oraclemcp_guard::mutation_closure::{MutationSecurityCatalog, MutationSecurityCatalogFailure};
 use oraclemcp_guard::{
     CatalogObjectKind, CatalogResolver, ObjectRef, Purity, QueryBlock, QueryBlockKind,
     QuoteSemantics, RawName, RawNamePart, Resolution, ResolveCtx, ResolvedContainer,
@@ -1513,7 +1514,17 @@ pub async fn observe_relation_security(
     conn: &dyn OracleConnection,
     relations: &[ResolvedObject],
 ) -> Result<Vec<RelationSecurityObservation>, RelationSecurityProofError> {
-    let observations = observe_relation_security_inner(cx, conn, relations, true).await?;
+    observe_mutation_relation_security(cx, conn, relations, &mut BTreeSet::new()).await
+}
+
+pub(crate) async fn observe_mutation_relation_security(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    relations: &[ResolvedObject],
+    unreadable: &mut BTreeSet<MutationSecurityCatalogFailure>,
+) -> Result<Vec<RelationSecurityObservation>, RelationSecurityProofError> {
+    let observations =
+        observe_relation_security_inner(cx, conn, relations, true, unreadable).await?;
     if let Some(observation) = observations.iter().find(|observation| {
         observation.ols == RelationSecurityState::Unavailable
             || observation.ras == RelationSecurityState::Unavailable
@@ -1542,7 +1553,7 @@ pub(crate) async fn observe_relation_security_for_read(
     conn: &dyn OracleConnection,
     relations: &[ResolvedObject],
 ) -> Result<Vec<RelationSecurityObservation>, RelationSecurityProofError> {
-    observe_relation_security_inner(cx, conn, relations, false).await
+    observe_relation_security_inner(cx, conn, relations, false, &mut BTreeSet::new()).await
 }
 
 /// Compile proofs need every policy flag, including write-only RAS policies.
@@ -1552,7 +1563,7 @@ pub(crate) async fn observe_relation_security_for_compile(
     conn: &dyn OracleConnection,
     relations: &[ResolvedObject],
 ) -> Result<Vec<RelationSecurityObservation>, RelationSecurityProofError> {
-    observe_relation_security_inner(cx, conn, relations, true).await
+    observe_relation_security_inner(cx, conn, relations, true, &mut BTreeSet::new()).await
 }
 
 async fn observe_relation_security_inner(
@@ -1560,6 +1571,7 @@ async fn observe_relation_security_inner(
     conn: &dyn OracleConnection,
     relations: &[ResolvedObject],
     mutation: bool,
+    unreadable: &mut BTreeSet<MutationSecurityCatalogFailure>,
 ) -> Result<Vec<RelationSecurityObservation>, RelationSecurityProofError> {
     if relations.is_empty() {
         return Ok(Vec::new());
@@ -1622,95 +1634,64 @@ async fn observe_relation_security_inner(
             });
         }
 
-        match ols_installation_evidence(cx, conn).await {
-            Ok(false) => {
-                observation.ols = RelationSecurityState::NotInstalled;
-            }
-            Ok(true) => {
-                let table_policies = if relation.kind == CatalogObjectKind::Table {
-                    run_catalog_query(
-                        cx,
-                        conn,
-                        CatalogQueryId::ReadOlsTablePolicies,
-                        &[
-                            OracleBind::from(relation.owner.as_str()),
-                            OracleBind::from(relation.name.as_str()),
-                            OracleBind::I64(2),
-                        ],
-                    )
-                    .await
-                } else {
-                    Ok(Vec::new())
-                };
-                let schema_policies = run_catalog_query(
+        let mut record_failure = |view, error: DbError| {
+            unreadable.insert(MutationSecurityCatalogFailure {
+                view,
+                ora_code: error.into_envelope().ora_code,
+            });
+        };
+        let ols = ols_installation_evidence(cx, conn).await.map_err(|error| {
+            record_failure(MutationSecurityCatalog::DatabaseOptions, error);
+        });
+        if matches!(ols, Ok(false)) {
+            observation.ols = RelationSecurityState::NotInstalled;
+        } else {
+            let table_policies = if relation.kind == CatalogObjectKind::Table {
+                run_catalog_query(
                     cx,
                     conn,
-                    CatalogQueryId::ReadOlsSchemaPolicies,
+                    CatalogQueryId::ReadOlsTablePolicies,
                     &[
                         OracleBind::from(relation.owner.as_str()),
+                        OracleBind::from(relation.name.as_str()),
                         OracleBind::I64(2),
                     ],
                 )
-                .await;
-                let protected = table_policies
+                .await
+                .map_err(|error| {
+                    record_failure(MutationSecurityCatalog::OlsTablePolicies, error);
+                })
+            } else {
+                Ok(Vec::new())
+            };
+            let schema_policies = run_catalog_query(
+                cx,
+                conn,
+                CatalogQueryId::ReadOlsSchemaPolicies,
+                &[
+                    OracleBind::from(relation.owner.as_str()),
+                    OracleBind::I64(2),
+                ],
+            )
+            .await
+            .map_err(|error| {
+                record_failure(MutationSecurityCatalog::OlsSchemaPolicies, error);
+            });
+            if table_policies
+                .as_ref()
+                .is_ok_and(|policies| !policies.is_empty())
+                || schema_policies
                     .as_ref()
                     .is_ok_and(|policies| !policies.is_empty())
-                    || schema_policies
-                        .as_ref()
-                        .is_ok_and(|policies| !policies.is_empty());
-                if protected {
-                    observation.ols = RelationSecurityState::Protected;
-                    return Err(RelationSecurityProofError::Protected {
-                        feature: RelationSecurityFeature::Ols,
-                        observation,
-                    });
-                }
-                observation.ols = if table_policies.is_ok() && schema_policies.is_ok() {
-                    RelationSecurityState::Absent
-                } else {
-                    RelationSecurityState::Unavailable
-                };
+            {
+                observation.ols = RelationSecurityState::Protected;
+                return Err(RelationSecurityProofError::Protected {
+                    feature: RelationSecurityFeature::Ols,
+                    observation,
+                });
             }
-            Err(_) => {
-                let table_policies = if relation.kind == CatalogObjectKind::Table {
-                    run_catalog_query(
-                        cx,
-                        conn,
-                        CatalogQueryId::ReadOlsTablePolicies,
-                        &[
-                            OracleBind::from(relation.owner.as_str()),
-                            OracleBind::from(relation.name.as_str()),
-                            OracleBind::I64(2),
-                        ],
-                    )
-                    .await
-                } else {
-                    Ok(Vec::new())
-                };
-                let schema_policies = run_catalog_query(
-                    cx,
-                    conn,
-                    CatalogQueryId::ReadOlsSchemaPolicies,
-                    &[
-                        OracleBind::from(relation.owner.as_str()),
-                        OracleBind::I64(2),
-                    ],
-                )
-                .await;
-                let protected = table_policies
-                    .as_ref()
-                    .is_ok_and(|policies| !policies.is_empty())
-                    || schema_policies
-                        .as_ref()
-                        .is_ok_and(|policies| !policies.is_empty());
-                if protected {
-                    observation.ols = RelationSecurityState::Protected;
-                    return Err(RelationSecurityProofError::Protected {
-                        feature: RelationSecurityFeature::Ols,
-                        observation,
-                    });
-                }
-                observation.ols = RelationSecurityState::Unavailable;
+            if ols.is_ok() && table_policies.is_ok() && schema_policies.is_ok() {
+                observation.ols = RelationSecurityState::Absent;
             }
         }
 
@@ -1738,65 +1719,44 @@ async fn observe_relation_security_inner(
                 });
             }
             Ok(_) => observation.ras = RelationSecurityState::Absent,
-            Err(_) => observation.ras = RelationSecurityState::Unavailable,
+            Err(error) => {
+                record_failure(MutationSecurityCatalog::RasPolicies, error);
+            }
         }
 
-        match redaction_installation_evidence(cx, conn).await {
-            Ok(false) => {
-                observation.redaction = RelationSecurityState::NotInstalled;
-                observations.push(observation);
-                continue;
-            }
-            Ok(true) => observation.redaction = RelationSecurityState::Absent,
-            Err(_) => {
-                let redaction_policies = run_catalog_query(
-                    cx,
-                    conn,
-                    CatalogQueryId::ReadRedactionPolicies,
-                    &[
-                        OracleBind::from(relation.owner.as_str()),
-                        OracleBind::from(relation.name.as_str()),
-                        OracleBind::I64(2),
-                    ],
-                )
-                .await;
-                match redaction_policies {
-                    Ok(policies) if !policies.is_empty() => {
-                        observation.redaction = RelationSecurityState::Protected;
-                        return Err(RelationSecurityProofError::Protected {
-                            feature: RelationSecurityFeature::Redaction,
-                            observation,
-                        });
-                    }
-                    _ => observation.redaction = RelationSecurityState::Unavailable,
+        let redaction = redaction_installation_evidence(cx, conn)
+            .await
+            .map_err(|error| {
+                record_failure(MutationSecurityCatalog::DatabaseOptions, error);
+            });
+        if matches!(redaction, Ok(false)) {
+            observation.redaction = RelationSecurityState::NotInstalled;
+        } else {
+            let policies = run_catalog_query(
+                cx,
+                conn,
+                CatalogQueryId::ReadRedactionPolicies,
+                &[
+                    OracleBind::from(relation.owner.as_str()),
+                    OracleBind::from(relation.name.as_str()),
+                    OracleBind::I64(2),
+                ],
+            )
+            .await
+            .map_err(|error| {
+                record_failure(MutationSecurityCatalog::RedactionPolicies, error);
+            });
+            match policies {
+                Ok(policies) if !policies.is_empty() => {
+                    observation.redaction = RelationSecurityState::Protected;
+                    return Err(RelationSecurityProofError::Protected {
+                        feature: RelationSecurityFeature::Redaction,
+                        observation,
+                    });
                 }
+                Ok(_) if redaction.is_ok() => observation.redaction = RelationSecurityState::Absent,
+                _ => {}
             }
-        }
-        if observation.redaction == RelationSecurityState::Unavailable {
-            observations.push(observation);
-            continue;
-        }
-        let redaction_policies = run_catalog_query(
-            cx,
-            conn,
-            CatalogQueryId::ReadRedactionPolicies,
-            &[
-                OracleBind::from(relation.owner.as_str()),
-                OracleBind::from(relation.name.as_str()),
-                OracleBind::I64(2),
-            ],
-        )
-        .await;
-        match redaction_policies {
-            Ok(redaction_policies) if !redaction_policies.is_empty() => {
-                observation.redaction = RelationSecurityState::Protected;
-                return Err(RelationSecurityProofError::Protected {
-                    feature: RelationSecurityFeature::Redaction,
-                    observation,
-                });
-            }
-            Ok(_) => observation.redaction = RelationSecurityState::Absent,
-            Err(_) => observation.redaction = RelationSecurityState::Unavailable,
         }
         observations.push(observation);
     }

@@ -1414,7 +1414,7 @@ pub(super) fn repreview_required() -> ErrorEnvelope {
     .with_statement_outcome(StatementOutcome::NotStarted)
 }
 
-fn unreadable_mutation_catalogs(closure: &MutationEffectClosureV1) -> Vec<&'static str> {
+fn unreadable_mutation_catalogs(closure: &MutationEffectClosureV1) -> Vec<String> {
     let unreadable = |source| {
         closure.observations.iter().any(|observation| {
             observation.source == source
@@ -1428,11 +1428,33 @@ fn unreadable_mutation_catalogs(closure: &MutationEffectClosureV1) -> Vec<&'stat
     };
     let mut catalogs = Vec::new();
     if unreadable(MutationCatalogSource::IncomingForeignKeys) {
-        catalogs.push("incoming foreign keys (SYS.DBA_CONSTRAINTS, SYS.ALL_CONSTRAINTS, SYS.DBA_CONS_COLUMNS, SYS.ALL_CONS_COLUMNS)");
+        catalogs.push("incoming foreign keys (SYS.DBA_CONSTRAINTS, SYS.ALL_CONSTRAINTS, SYS.DBA_CONS_COLUMNS, SYS.ALL_CONS_COLUMNS)".to_owned());
     }
     if unreadable(MutationCatalogSource::FgaPolicies) {
-        catalogs.push("fine-grained audit policies (SYS.ALL_AUDIT_POLICIES)");
+        catalogs.push("fine-grained audit policies (SYS.ALL_AUDIT_POLICIES)".to_owned());
     }
+    use oraclemcp_guard::mutation_closure::MutationSecurityCatalog;
+    catalogs.extend(closure.unreadable_security_catalogs.iter().map(|failure| {
+        let label = match failure.view {
+            MutationSecurityCatalog::DatabaseOptions => "security option evidence (SYS.V_$OPTION)",
+            MutationSecurityCatalog::OlsTablePolicies => {
+                "label security table policies (LBACSYS.ALL_SA_TABLE_POLICIES)"
+            }
+            MutationSecurityCatalog::OlsSchemaPolicies => {
+                "label security schema policies (LBACSYS.ALL_SA_SCHEMA_POLICIES)"
+            }
+            MutationSecurityCatalog::RasPolicies => {
+                "Real Application Security policies (SYS.ALL_XS_APPLIED_POLICIES)"
+            }
+            MutationSecurityCatalog::RedactionPolicies => {
+                "Data Redaction policies (SYS.REDACTION_POLICIES)"
+            }
+        };
+        match failure.ora_code {
+            Some(code) => format!("{label} ORA-{code:05}"),
+            None => label.to_owned(),
+        }
+    }));
     catalogs
 }
 

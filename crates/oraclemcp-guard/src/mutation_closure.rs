@@ -93,6 +93,25 @@ impl MutationCatalogSource {
     ];
 }
 
+/// Dictionary views used by the per-relation OLS, RAS and redaction proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MutationSecurityCatalog {
+    DatabaseOptions,
+    OlsTablePolicies,
+    OlsSchemaPolicies,
+    RasPolicies,
+    RedactionPolicies,
+}
+
+/// A bounded catalog diagnostic. Raw database error text never enters the closure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MutationSecurityCatalogFailure {
+    pub view: MutationSecurityCatalog,
+    pub ora_code: Option<i32>,
+}
+
 /// A stable uncertainty reason, without query text or driver diagnostics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -216,6 +235,9 @@ pub struct MutationEffectClosureV1 {
     pub scopes: Vec<MutationRelationScope>,
     pub mechanisms: Vec<MutationMechanismFact>,
     pub observations: Vec<MutationCatalogObservation>,
+    /// Specific security views that could not supply evidence for this closure.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unreadable_security_catalogs: BTreeSet<MutationSecurityCatalogFailure>,
     pub unavailable: BTreeSet<MutationUnavailableReason>,
 }
 
@@ -244,6 +266,7 @@ impl MutationEffectClosureV1 {
             root,
             mechanisms: Vec::new(),
             observations: Vec::new(),
+            unreadable_security_catalogs: BTreeSet::new(),
             unavailable: BTreeSet::new(),
         }
     }
@@ -251,7 +274,8 @@ impl MutationEffectClosureV1 {
     /// Complete evidence includes all cascading child scopes and all families.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        if !self.unavailable.is_empty()
+        if !self.unreadable_security_catalogs.is_empty()
+            || !self.unavailable.is_empty()
             || self.database.as_ref().is_none_or(|database| {
                 database.dbid.is_empty()
                     || database.container.is_empty()

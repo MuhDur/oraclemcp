@@ -463,13 +463,26 @@ fn default_ddl_preview_refuses_a_timed_out_dependency_read() {
 fn mutation_catalog_refusal_names_only_failed_reads() {
     let fk = CatalogQueryId::MutationForeignKeys;
     let fga = CatalogQueryId::MutationFgaPolicies;
+    let redaction = CatalogQueryId::ReadRedactionPolicies;
+    let options = CatalogQueryId::RedactionInstallationEvidence;
     for denied in [
         vec![fk],
         vec![fga],
         vec![fk, fga],
+        vec![redaction],
+        vec![options],
+        vec![fk, fga, options, redaction],
+        vec![CatalogQueryId::MutationRasPolicies],
         vec![CatalogQueryId::MutationMvLogs],
     ] {
         let (dispatcher, state) = dispatcher();
+        state.impact_catalog_reads.lock().unwrap().extend([
+            (
+                options.spec().sql,
+                Ok(vec![semantic_row(&[("DATA_REDACTION", Some("TRUE"))])]),
+            ),
+            (redaction.spec().sql, Ok(Vec::new())),
+        ]);
         for id in &denied {
             state.impact_catalog_reads.lock().unwrap().insert(
                 id.spec().sql,
@@ -503,12 +516,32 @@ fn mutation_catalog_refusal_names_only_failed_reads() {
             error.message.contains("SYS.ALL_AUDIT_POLICIES"),
             denied.contains(&fga)
         );
+        if denied.contains(&redaction) {
+            assert!(
+                error.message.contains("SYS.REDACTION_POLICIES) ORA-00942"),
+                "{error:?}"
+            );
+        }
+        for (view, query) in [
+            ("SYS.REDACTION_POLICIES", redaction),
+            ("SYS.V_$OPTION", options),
+            (
+                "SYS.ALL_XS_APPLIED_POLICIES",
+                CatalogQueryId::MutationRasPolicies,
+            ),
+        ] {
+            assert_eq!(
+                error.message.contains(view),
+                denied.contains(&query),
+                "{error:?}"
+            );
+        }
         assert_eq!(
             error
                 .next_steps
                 .iter()
                 .any(|s| s.contains("SELECT ANY DICTIONARY")),
-            denied.contains(&fk) || denied.contains(&fga)
+            !denied.contains(&CatalogQueryId::MutationMvLogs)
         );
         assert!(state.executed.lock().unwrap().is_empty());
     }

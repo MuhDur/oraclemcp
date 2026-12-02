@@ -5337,6 +5337,74 @@ pub type oraclemcp_guard::mutation_closure::MutationMechanism::Output = T
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_guard::mutation_closure::MutationMechanism where T: ?core::marker::Sized
 impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::mutation_closure::MutationMechanism where V: ppv_lite86::types::MultiLane<T>
 pub fn oraclemcp_guard::mutation_closure::MutationMechanism::vzip(self) -> V
+pub enum oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+pub oraclemcp_guard::mutation_closure::MutationSecurityCatalog::DatabaseOptions
+pub oraclemcp_guard::mutation_closure::MutationSecurityCatalog::OlsSchemaPolicies
+pub oraclemcp_guard::mutation_closure::MutationSecurityCatalog::OlsTablePolicies
+pub oraclemcp_guard::mutation_closure::MutationSecurityCatalog::RasPolicies
+pub oraclemcp_guard::mutation_closure::MutationSecurityCatalog::RedactionPolicies
+impl core::clone::Clone for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::clone(&self) -> oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+impl core::cmp::Eq for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+impl core::cmp::Ord for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::cmp(&self, &oraclemcp_guard::mutation_closure::MutationSecurityCatalog) -> core::cmp::Ordering
+impl core::cmp::PartialEq for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::eq(&self, &oraclemcp_guard::mutation_closure::MutationSecurityCatalog) -> bool
+impl core::cmp::PartialOrd for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::partial_cmp(&self, &oraclemcp_guard::mutation_closure::MutationSecurityCatalog) -> core::option::Option<core::cmp::Ordering>
+impl core::fmt::Debug for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+impl core::marker::StructuralPartialEq for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+impl serde_core::ser::Serialize for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+impl core::marker::Send for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+impl core::marker::Sync for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+impl core::marker::Unpin for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+impl core::marker::UnsafeUnpin for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+impl core::panic::unwind_safe::RefUnwindSafe for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+impl core::panic::unwind_safe::UnwindSafe for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+impl<Q, K> equivalent::Comparable<K> for oraclemcp_guard::mutation_closure::MutationSecurityCatalog where Q: core::cmp::Ord + ?core::marker::Sized, K: core::borrow::Borrow<Q> + ?core::marker::Sized
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::compare(&self, &K) -> core::cmp::Ordering
+impl<Q, K> equivalent::Equivalent<K> for oraclemcp_guard::mutation_closure::MutationSecurityCatalog where Q: core::cmp::Eq + ?core::marker::Sized, K: core::borrow::Borrow<Q> + ?core::marker::Sized
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::equivalent(&self, &K) -> bool
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for oraclemcp_guard::mutation_closure::MutationSecurityCatalog where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for oraclemcp_guard::mutation_closure::MutationSecurityCatalog where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<T, U> core::convert::Into<U> for oraclemcp_guard::mutation_closure::MutationSecurityCatalog where U: core::convert::From<T>
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for oraclemcp_guard::mutation_closure::MutationSecurityCatalog where U: core::convert::Into<T>
+pub type oraclemcp_guard::mutation_closure::MutationSecurityCatalog::Error = core::convert::Infallible
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::try_from(U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for oraclemcp_guard::mutation_closure::MutationSecurityCatalog where U: core::convert::TryFrom<T>
+pub type oraclemcp_guard::mutation_closure::MutationSecurityCatalog::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> alloc::borrow::ToOwned for oraclemcp_guard::mutation_closure::MutationSecurityCatalog where T: core::clone::Clone
+pub type oraclemcp_guard::mutation_closure::MutationSecurityCatalog::Owned = T
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::clone_into(&self, &mut T)
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::to_owned(&self) -> T
+impl<T> asupersync::tracing_compat::Instrument for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+impl<T> core::any::Any for oraclemcp_guard::mutation_closure::MutationSecurityCatalog where T: 'static + ?core::marker::Sized
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for oraclemcp_guard::mutation_closure::MutationSecurityCatalog where T: ?core::marker::Sized
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for oraclemcp_guard::mutation_closure::MutationSecurityCatalog where T: ?core::marker::Sized
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::borrow_mut(&mut self) -> &mut T
+impl<T> core::clone::CloneToUninit for oraclemcp_guard::mutation_closure::MutationSecurityCatalog where T: core::clone::Clone
+pub unsafe fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::clone_to_uninit(&self, *mut u8)
+impl<T> core::convert::From<T> for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::from(T) -> T
+impl<T> opentelemetry::context::future_ext::FutureExt for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+impl<T> serde_core::de::DeserializeOwned for oraclemcp_guard::mutation_closure::MutationSecurityCatalog where T: for<'de> serde_core::de::Deserialize<'de>
+impl<T> tracing::instrument::Instrument for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+impl<T> tracing::instrument::WithSubscriber for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+impl<T> typenum::type_operators::Same for oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+pub type oraclemcp_guard::mutation_closure::MutationSecurityCatalog::Output = T
+impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_guard::mutation_closure::MutationSecurityCatalog where T: ?core::marker::Sized
+impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::mutation_closure::MutationSecurityCatalog where V: ppv_lite86::types::MultiLane<T>
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalog::vzip(self) -> V
 pub enum oraclemcp_guard::mutation_closure::MutationStatementKind
 pub oraclemcp_guard::mutation_closure::MutationStatementKind::Delete
 pub oraclemcp_guard::mutation_closure::MutationStatementKind::Insert
@@ -5604,6 +5672,7 @@ pub oraclemcp_guard::mutation_closure::MutationEffectClosureV1::observations: al
 pub oraclemcp_guard::mutation_closure::MutationEffectClosureV1::root: oraclemcp_guard::mutation_closure::MutationRelationScope
 pub oraclemcp_guard::mutation_closure::MutationEffectClosureV1::scopes: alloc::vec::Vec<oraclemcp_guard::mutation_closure::MutationRelationScope>
 pub oraclemcp_guard::mutation_closure::MutationEffectClosureV1::unavailable: alloc::collections::btree::set::BTreeSet<oraclemcp_guard::mutation_closure::MutationUnavailableReason>
+pub oraclemcp_guard::mutation_closure::MutationEffectClosureV1::unreadable_security_catalogs: alloc::collections::btree::set::BTreeSet<oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure>
 impl oraclemcp_guard::mutation_closure::MutationEffectClosureV1
 pub fn oraclemcp_guard::mutation_closure::MutationEffectClosureV1::admit(&self) -> core::result::Result<oraclemcp_guard::levels::OperatingLevel, oraclemcp_guard::mutation_closure::MutationClosureRefusal>
 pub fn oraclemcp_guard::mutation_closure::MutationEffectClosureV1::canonical_bytes(&self) -> alloc::vec::Vec<u8>
@@ -5790,6 +5859,71 @@ pub type oraclemcp_guard::mutation_closure::MutationRelationScope::Output = T
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_guard::mutation_closure::MutationRelationScope where T: ?core::marker::Sized
 impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::mutation_closure::MutationRelationScope where V: ppv_lite86::types::MultiLane<T>
 pub fn oraclemcp_guard::mutation_closure::MutationRelationScope::vzip(self) -> V
+pub struct oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+pub oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::ora_code: core::option::Option<i32>
+pub oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::view: oraclemcp_guard::mutation_closure::MutationSecurityCatalog
+impl core::clone::Clone for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::clone(&self) -> oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+impl core::cmp::Eq for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+impl core::cmp::Ord for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::cmp(&self, &oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure) -> core::cmp::Ordering
+impl core::cmp::PartialEq for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::eq(&self, &oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure) -> bool
+impl core::cmp::PartialOrd for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::partial_cmp(&self, &oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure) -> core::option::Option<core::cmp::Ordering>
+impl core::fmt::Debug for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+impl core::marker::StructuralPartialEq for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+impl serde_core::ser::Serialize for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+impl core::marker::Send for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+impl core::marker::Sync for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+impl core::marker::Unpin for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+impl core::marker::UnsafeUnpin for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+impl core::panic::unwind_safe::RefUnwindSafe for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+impl core::panic::unwind_safe::UnwindSafe for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+impl<Q, K> equivalent::Comparable<K> for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure where Q: core::cmp::Ord + ?core::marker::Sized, K: core::borrow::Borrow<Q> + ?core::marker::Sized
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::compare(&self, &K) -> core::cmp::Ordering
+impl<Q, K> equivalent::Equivalent<K> for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure where Q: core::cmp::Eq + ?core::marker::Sized, K: core::borrow::Borrow<Q> + ?core::marker::Sized
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::equivalent(&self, &K) -> bool
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<T, U> core::convert::Into<U> for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure where U: core::convert::From<T>
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure where U: core::convert::Into<T>
+pub type oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::Error = core::convert::Infallible
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::try_from(U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure where U: core::convert::TryFrom<T>
+pub type oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> alloc::borrow::ToOwned for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure where T: core::clone::Clone
+pub type oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::Owned = T
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::clone_into(&self, &mut T)
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::to_owned(&self) -> T
+impl<T> asupersync::tracing_compat::Instrument for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+impl<T> core::any::Any for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure where T: 'static + ?core::marker::Sized
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure where T: ?core::marker::Sized
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure where T: ?core::marker::Sized
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::borrow_mut(&mut self) -> &mut T
+impl<T> core::clone::CloneToUninit for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure where T: core::clone::Clone
+pub unsafe fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::clone_to_uninit(&self, *mut u8)
+impl<T> core::convert::From<T> for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::from(T) -> T
+impl<T> opentelemetry::context::future_ext::FutureExt for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+impl<T> serde_core::de::DeserializeOwned for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure where T: for<'de> serde_core::de::Deserialize<'de>
+impl<T> tracing::instrument::Instrument for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+impl<T> tracing::instrument::WithSubscriber for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+impl<T> typenum::type_operators::Same for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure
+pub type oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::Output = T
+impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure where T: ?core::marker::Sized
+impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure where V: ppv_lite86::types::MultiLane<T>
+pub fn oraclemcp_guard::mutation_closure::MutationSecurityCatalogFailure::vzip(self) -> V
 pub struct oraclemcp_guard::mutation_closure::MutationTarget
 pub oraclemcp_guard::mutation_closure::MutationTarget::last_ddl_time: alloc::string::String
 pub oraclemcp_guard::mutation_closure::MutationTarget::name: alloc::string::String

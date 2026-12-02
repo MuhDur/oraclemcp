@@ -14,10 +14,10 @@ use oraclemcp_guard::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::catalog_resolver::observe_mutation_relation_security;
 use crate::{
     CatalogQueryId, OracleBind, OracleConnection, OracleRow, RelationSecurityProofError,
-    RelationSecurityState, observe_relation_security, read_closure_database_identity,
-    run_catalog_query,
+    RelationSecurityState, read_closure_database_identity, run_catalog_query,
 };
 
 /// Maximum rows in one complete mechanism-family answer.
@@ -1755,20 +1755,25 @@ impl Collector<'_> {
     }
 
     async fn security(&mut self, scope: &MutationRelationScope, target: &ResolvedObject) {
-        let observation =
-            match observe_relation_security(self.cx, self.conn, std::slice::from_ref(target)).await
-            {
-                Ok(mut observations) if observations.len() == 1 => observations.remove(0),
-                Err(RelationSecurityProofError::Protected { observation, .. }) => observation,
-                Err(_) | Ok(_) => {
-                    self.unavailable_source(
-                        scope,
-                        MutationCatalogSource::SecurityPolicies,
-                        MutationUnavailableReason::CatalogUnreadable,
-                    );
-                    return;
-                }
-            };
+        let observation = match observe_mutation_relation_security(
+            self.cx,
+            self.conn,
+            std::slice::from_ref(target),
+            &mut self.closure.unreadable_security_catalogs,
+        )
+        .await
+        {
+            Ok(mut observations) if observations.len() == 1 => observations.remove(0),
+            Err(RelationSecurityProofError::Protected { observation, .. }) => observation,
+            Err(_) | Ok(_) => {
+                self.unavailable_source(
+                    scope,
+                    MutationCatalogSource::SecurityPolicies,
+                    MutationUnavailableReason::CatalogUnreadable,
+                );
+                return;
+            }
+        };
         let Some(database) = &self.closure.database else {
             self.unavailable_source(
                 scope,
@@ -1872,9 +1877,13 @@ impl Collector<'_> {
             if expected.is_none() {
                 continue;
             }
-            let result =
-                observe_relation_security(self.cx, self.conn, &[resolved_target(&scope.target)])
-                    .await;
+            let result = observe_mutation_relation_security(
+                self.cx,
+                self.conn,
+                &[resolved_target(&scope.target)],
+                &mut self.closure.unreadable_security_catalogs,
+            )
+            .await;
             match result {
                 Ok(observations)
                     if observations.len() == 1
