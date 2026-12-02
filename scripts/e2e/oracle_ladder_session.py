@@ -479,14 +479,26 @@ class Ladder:
         )
 
     def elevate(self, level, ttl_seconds=60):
-        preview = structured(
-            self.session.call(
-                "oracle_set_session_level",
-                {"level": level, "ttl_seconds": ttl_seconds},
-            )
+        result = self.session.call(
+            "oracle_set_session_level",
+            {"level": level, "ttl_seconds": ttl_seconds},
         )
+        preview = structured(result)
+        require(result.get("isError") is not True, "session-level preview succeeds", preview)
         confirmation = preview.get("confirmation") or {}
         token = confirmation.get("confirm")
+        session = preview.get("session") or {}
+        current = session.get("current_level")
+        levels = ("READ_ONLY", "READ_WRITE", "DDL", "ADMIN")
+        if (
+            not token
+            and session.get("has_active_elevation") is True
+            and level in levels and current in levels
+            and levels.index(current) >= levels.index(level)
+        ):
+            self.harness.level = current
+            self.harness.grant = "none"
+            return {"preview": preview, "applied": None}
         require(token, f"elevation preview to {level} returns a confirmation grant", preview)
         self.harness.grant = "session-level"
         applied = structured(
