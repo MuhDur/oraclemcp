@@ -55,7 +55,7 @@ OPTIONAL_CASE_FIELDS = {"setup_phase", "setup_ready_sql", "profile_variant", "au
                         "finding_row_contains", "runtime_retention_probe", "flashback_grant_owner",
                         "environment_skips", "skip_when_capability_missing", "runtime_awr_probe", "audit_optional_prefix", "test_id",
                         "name_alias_matrix", "mask_certificate_audit", "catalog_rows_positive", "view_proof_audit",
-                        "runtime_timeout_probe"}
+                        "runtime_timeout_probe", "conditional_ddl"}
 FLASHBACK_OWNER_PROFILES = {
     "w4_diff_as_of_scn_detects_change": "synthetic_owner_rw",
     "w4_impact_rows_read_only_estimate": "synthetic_owner",
@@ -731,6 +731,14 @@ def validate_case(case, filename):
                 and declared["tool_or_path"] == case["tool"],
                 "test_id must declare a live release scenario for this exact tool")
     require(case["level"] in {"READ_ONLY", "READ_WRITE", "DDL", "ADMIN"}, "invalid level")
+    if "conditional_ddl" in case:
+        fixture = case["conditional_ddl"]
+        require(isinstance(fixture, dict) and set(fixture) == {"scenario", "owner", "name", "object_type"}
+                and fixture["scenario"] in {"create_twice", "create_index", "drop_absent", "drop_present", "pre23_refusal"}
+                and fixture["owner"] == "${owner}" and isinstance(fixture["name"], str)
+                and fixture["object_type"] in {"TABLE", "INDEX"} and case["level"] == "DDL"
+                and case["tool"] == ("oracle_preview_sql" if fixture["scenario"] == "pre23_refusal" else "oracle_execute"),
+                "conditional DDL needs its run-owned target, scenario, tool and level")
     require(case.get("profile_variant", "masked") in PROFILE_VARIANTS,
             f"profile_variant must be one of {sorted(PROFILE_VARIANTS)}")
     if "view_proof_audit" in case:
@@ -3177,6 +3185,8 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
         elif "session_busy" in case["call"] and supported:
             reply, busy_actual = session_busy_call(client, case, connection)
             row["session_busy"] = busy_actual
+        elif "conditional_ddl" in case and case["conditional_ddl"]["scenario"] != "pre23_refusal":
+            reply = impact.conditional_ddl_apply(sys.modules[__name__], client, case, row, connection)
         elif case["case_id"] == "w4_impact_cost_interleaved_ids" and supported:
             reply = impact.interleaved_plans(sys.modules[__name__], client, case, transport, lane, binary, env)
         elif "parallel" in case["call"] and supported:
@@ -4485,7 +4495,7 @@ def _run_lane(args, output):
     require(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() == checkout_sha,
             "checkout revision changed while preparing the binary")
     binary_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
-    family_cases = load_cases()
+    family_cases = [case for case in load_cases() if impact.conditional_ddl_on_lane(case, capabilities)]
     release_ids = {case["case_id"]: case["test_id"] for case in json.loads(
         (ROOT / "scripts/e2e/cases/release_0_12.json").read_text())}
     for case in family_cases:

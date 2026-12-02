@@ -15,6 +15,15 @@
       "level": {"enum": ["READ_ONLY", "READ_WRITE", "DDL", "ADMIN"]},
       "profile_variant": {"enum": ["masked", "synthetic_raw", "synthetic_owner", "synthetic_owner_short", "synthetic_owner_rw", "synthetic_cross_rw", "synthetic_cross_rw_no_dictionary", "synthetic_cross_rw_strict", "protected", "capped_rw", "trusted_views", "impact_timeout"]},
       "runtime_timeout_probe": {"const": true},
+      "conditional_ddl": {
+        "type": "object", "additionalProperties": false,
+        "required": ["scenario", "owner", "name", "object_type"],
+        "properties": {
+          "scenario": {"enum": ["create_twice", "create_index", "drop_absent", "drop_present", "pre23_refusal"]},
+          "owner": {"const": "${owner}"}, "name": {"type": "string", "minLength": 1},
+          "object_type": {"enum": ["TABLE", "INDEX"]}
+        }
+      },
       "name_alias_matrix": {"const": true},
       "mask_certificate_audit": {"const": true},
       "catalog_rows_positive": {"const": true},

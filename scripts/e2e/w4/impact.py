@@ -28,6 +28,90 @@ def check(ok, message):
         raise ValueError(message)
 
 
+def conditional_ddl_on_lane(case, capabilities):
+    fixture = case.get("conditional_ddl")
+    if fixture is None:
+        return True
+    versions = [int(cap[8:]) for cap in capabilities if re.fullmatch(r"version:[0-9]+", cap)]
+    check(len(versions) == 1, "conditional DDL needs one observed Oracle major version")
+    return (versions[0] < 23) == (fixture["scenario"] == "pre23_refusal")
+
+
+def conditional_object(connection, fixture):
+    rows = connection.cursor().execute(
+        "SELECT object_id, data_object_id, status, last_ddl_time FROM dba_objects "
+        "WHERE owner=:1 AND object_name=:2 AND object_type=:3 AND subobject_name IS NULL",
+        [fixture["owner"], fixture["name"], fixture["object_type"]]).fetchall()
+    check(len(rows) <= 1, "conditional DDL dictionary target is ambiguous")
+    return rows[0] if rows else None
+
+
+def verify_conditional_identity(preview, fixture, existing):
+    field = preview["impact"]["binding"]["decisive"]["objects"]
+    check(field.get("status") == "computed" and len(field["value"]) == 1,
+          "conditional DDL needs one computed target")
+    fact, = field["value"]
+    check(fact["identity"].get("status") == "computed", "conditional target identity unavailable")
+    identity = json.loads(fact["identity"]["value"])
+    owner, name, kind = (fixture[key] for key in ("owner", "name", "object_type"))
+    if existing is None:
+        check(identity == {"owner": owner, "name": name, "object_type": kind, "absent": True}
+              and fact["status"] == {"status": "computed", "value": "ABSENT"}
+              and identity["absent"] is True
+              and fact["source_hash"] == {"status": "not_applicable", "reason": "no_source"},
+              "wrong conditional absence identity")
+    else:
+        check(identity == [owner, name, kind, existing[0]]
+              and fact["status"] == {"status": "computed", "value": existing[2]},
+              "conditional present identity differs from the independent dictionary row")
+    return identity
+
+
+def verify_conditional_transition(phase, before, after):
+    if phase == "create":
+        check(before is None and after is not None and after[0] > 0 and after[2] == "VALID",
+              "conditional CREATE did not create its target")
+    elif phase == "drop":
+        check(before is not None and after is None, "conditional DROP did not remove its target")
+    else:
+        check(before == after, "conditional no-op changed object ID, data object ID, status or LAST_DDL_TIME")
+
+
+def conditional_ddl_apply(driver, client, case, row, connection):
+    fixture, args = case["conditional_ddl"], case["call"]["arguments"]
+    scenario = fixture["scenario"]
+    phases = {"create_twice": ("create", "noop_present"), "create_index": ("create",),
+              "drop_present": ("drop",), "drop_absent": ("noop_absent",)}[scenario]
+    row["conditional_ddl"] = []
+    for phase in phases:
+        before = conditional_object(connection, fixture)
+        check((before is not None) == (phase in {"drop", "noop_present"}), "wrong initial target state")
+        preview = client.rpc("tools/call", {"name": "oracle_preview_sql", "arguments": args})
+        driver.verify_envelope(preview)
+        driver.verify_expect({"json_subset": {"execute_confirmation": {}}}, preview, None)
+        structured = driver.tool_payload(preview)["structuredContent"]
+        identity = verify_conditional_identity(structured, fixture, before)
+        check(conditional_object(connection, fixture) == before, "conditional preview changed the dictionary")
+        token = structured["execute_confirmation"]["confirm"]
+        check(isinstance(token, str) and token, "conditional preview has no confirmation token")
+        reply = client.rpc("tools/call", {"name": "oracle_execute", "arguments": {**args, "confirm": token}})
+        driver.verify_envelope(reply)
+        driver.verify_expect(case["expect"], reply, None)
+        after = conditional_object(connection, fixture)
+        verify_conditional_transition(phase, before, after)
+        if scenario == "create_twice" and phase == "create":
+            owner, name = fixture["owner"], fixture["name"]
+            check(re.fullmatch(r"W4O_W4[0-9]{4}[A-F0-9]{6}", owner) and name == "T_COND_CREATE",
+                  "conditional row marker requires its exact run-owned table")
+            connection.cursor().execute(f'INSERT INTO "{owner}"."{name}" (ID) VALUES (:1)', [17])
+            connection.commit()
+            check(driver.db_rows(connection, f'SELECT ID FROM "{owner}"."{name}"') == [[17]],
+                  "missing committed marker before second CREATE")
+        row["conditional_ddl"].append({"phase": phase, "identity": identity,
+                                       "before_id": before and before[0], "after_id": after and after[0]})
+    return reply
+
+
 def digest(value):
     check(isinstance(value, list) and len(value) == 32
           and all(type(byte) is int and 0 <= byte <= 255 for byte in value)
@@ -704,6 +788,30 @@ def selftest():
         except ValueError:
             return
         raise AssertionError(f"{function.__name__} accepted a contradictory observation")
+    fixture = {"owner": "Fixture", "name": "Café.Index", "object_type": "INDEX"}
+    existing = (41, 43, "VALID", "2026-01-01")
+    fact = {"identity": {"status": "computed", "value": json.dumps(["Fixture", "Café.Index", "INDEX", 41])},
+            "status": {"status": "computed", "value": "VALID"}}
+    preview = {"impact": {"binding": {"decisive": {"objects": {"status": "computed", "value": [fact]}}}}}
+    verify_conditional_identity(preview, fixture, existing)
+    rejects(verify_conditional_identity, preview, {**fixture, "name": "Cafe.Index"}, existing)
+    rejects(verify_conditional_identity, preview, fixture, (45, *existing[1:]))
+    rejects(verify_conditional_identity, preview, fixture, None)
+    fact.update(identity={"status": "computed", "value": json.dumps({**fixture, "absent": True})},
+                status={"status": "computed", "value": "ABSENT"},
+                source_hash={"status": "not_applicable", "reason": "no_source"})
+    verify_conditional_identity(preview, fixture, None)
+    rejects(verify_conditional_identity, preview, fixture, existing)
+    fact["source_hash"] = {"status": "unknown", "reason": "catalog_unavailable"}
+    rejects(verify_conditional_identity, preview, fixture, None)
+    verify_conditional_transition("noop_present", existing, existing)
+    rejects(verify_conditional_transition, "noop_present", existing, (41, 43, "VALID", "2026-01-02"))
+    rejects(verify_conditional_transition, "noop_absent", None, existing)
+    rejects(verify_conditional_transition, "drop", existing, existing)
+    for version in (18, 21, 23, 26):
+        for scenario in ("pre23_refusal", "create_twice", "create_index", "drop_present", "drop_absent"):
+            applies = conditional_ddl_on_lane({"conditional_ddl": {"scenario": scenario}}, {f"version:{version}"})
+            check(applies == ((version < 23) == (scenario == "pre23_refusal")), "conditional DDL scheduled on wrong lane")
     field = {"status": "estimated", "value": {"kind": "snapshot_estimate", "value": 2}}
     compare_rows(field, 2)
     rejects(compare_rows, field, 3)

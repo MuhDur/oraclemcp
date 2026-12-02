@@ -1,0 +1,308 @@
+[
+  {
+    "case_id": "w4_conditional_ddl_create_twice",
+    "tool": "oracle_execute",
+    "level": "DDL",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "conditional_ddl": {
+      "scenario": "create_twice",
+      "owner": "${owner}",
+      "name": "T_COND_CREATE",
+      "object_type": "TABLE"
+    },
+    "setup": [],
+    "call": {
+      "arguments": {
+        "sql": "CREATE TABLE IF NOT EXISTS \"${owner}\".\"T_COND_CREATE\" (ID NUMBER(8) NOT NULL)",
+        "commit": true
+      },
+      "mutation": true
+    },
+    "expect": {
+      "json_subset": {
+        "executed": true,
+        "committed": true
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT COLUMN_NAME, DATA_TYPE, DATA_PRECISION, DATA_SCALE, NULLABLE FROM DBA_TAB_COLUMNS WHERE OWNER='${owner}' AND TABLE_NAME='T_COND_CREATE' ORDER BY COLUMN_ID",
+        "rows": [
+          [
+            "ID",
+            "NUMBER",
+            8,
+            0,
+            "N"
+          ]
+        ]
+      },
+      {
+        "sql": "SELECT ID FROM \"${owner}\".\"T_COND_CREATE\" ORDER BY ID",
+        "rows": [
+          [
+            17
+          ]
+        ]
+      }
+    ],
+    "audit_expect": [
+      {
+        "tool": "oracle_execute",
+        "decision": "ALLOWED",
+        "outcome": "PENDING"
+      },
+      {
+        "tool": "oracle_execute",
+        "decision": "ALLOWED",
+        "outcome": "SUCCEEDED",
+        "rows_affected": 0
+      },
+      {
+        "tool": "oracle_execute",
+        "decision": "ALLOWED",
+        "outcome": "PENDING"
+      },
+      {
+        "tool": "oracle_execute",
+        "decision": "ALLOWED",
+        "outcome": "SUCCEEDED",
+        "rows_affected": 0
+      }
+    ],
+    "on_unsupported": {
+      "error_class": "RUNTIME_STATE_REQUIRED"
+    }
+  },
+  {
+    "case_id": "w4_conditional_ddl_create_index",
+    "tool": "oracle_execute",
+    "level": "DDL",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "conditional_ddl": {
+      "scenario": "create_index",
+      "owner": "${owner}",
+      "name": "Café.Index",
+      "object_type": "INDEX"
+    },
+    "setup": [
+      {
+        "sql": "CREATE TABLE \"${owner}\".\"T_COND_INDEX_BASE\" (N NUMBER)"
+      }
+    ],
+    "call": {
+      "arguments": {
+        "sql": "CREATE UNIQUE INDEX IF NOT EXISTS \"${owner}\".\"Café.Index\" ON \"${owner}\".\"T_COND_INDEX_BASE\" (N)",
+        "commit": true
+      },
+      "mutation": true
+    },
+    "expect": {
+      "json_subset": {
+        "executed": true,
+        "committed": true
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT I.UNIQUENESS,I.TABLE_OWNER,I.TABLE_NAME,C.COLUMN_NAME FROM DBA_INDEXES I JOIN DBA_IND_COLUMNS C ON C.INDEX_OWNER=I.OWNER AND C.INDEX_NAME=I.INDEX_NAME WHERE I.OWNER='${owner}' AND I.INDEX_NAME='Café.Index' ORDER BY C.COLUMN_POSITION",
+        "rows": [
+          [
+            "UNIQUE",
+            "${owner}",
+            "T_COND_INDEX_BASE",
+            "N"
+          ]
+        ]
+      }
+    ],
+    "audit_expect": [
+      {
+        "tool": "oracle_execute",
+        "decision": "ALLOWED",
+        "outcome": "PENDING"
+      },
+      {
+        "tool": "oracle_execute",
+        "decision": "ALLOWED",
+        "outcome": "SUCCEEDED",
+        "rows_affected": 0
+      }
+    ],
+    "on_unsupported": {
+      "error_class": "RUNTIME_STATE_REQUIRED"
+    }
+  },
+  {
+    "case_id": "w4_conditional_ddl_drop_absent",
+    "tool": "oracle_execute",
+    "level": "DDL",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "conditional_ddl": {
+      "scenario": "drop_absent",
+      "owner": "${owner}",
+      "name": "T_COND_DROP_ABSENT",
+      "object_type": "TABLE"
+    },
+    "setup": [],
+    "call": {
+      "arguments": {
+        "sql": "DROP TABLE IF EXISTS \"${owner}\".\"T_COND_DROP_ABSENT\"",
+        "commit": true
+      },
+      "mutation": true
+    },
+    "expect": {
+      "json_subset": {
+        "executed": true,
+        "committed": true
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT COUNT(*) FROM DBA_OBJECTS WHERE OWNER = '${owner}' AND OBJECT_TYPE = 'TABLE' AND OBJECT_NAME = 'T_COND_DROP_ABSENT' AND SUBOBJECT_NAME IS NULL",
+        "rows": [
+          [
+            0
+          ]
+        ]
+      }
+    ],
+    "audit_expect": [
+      {
+        "tool": "oracle_execute",
+        "decision": "ALLOWED",
+        "outcome": "PENDING"
+      },
+      {
+        "tool": "oracle_execute",
+        "decision": "ALLOWED",
+        "outcome": "SUCCEEDED",
+        "rows_affected": 0
+      }
+    ],
+    "on_unsupported": {
+      "error_class": "RUNTIME_STATE_REQUIRED"
+    }
+  },
+  {
+    "case_id": "w4_conditional_ddl_drop_present",
+    "tool": "oracle_execute",
+    "level": "DDL",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "conditional_ddl": {
+      "scenario": "drop_present",
+      "owner": "${owner}",
+      "name": "T_COND_DROP_PRESENT",
+      "object_type": "TABLE"
+    },
+    "setup": [
+      {
+        "sql": "CREATE TABLE \"${owner}\".\"T_COND_DROP_PRESENT\" (ID NUMBER)"
+      }
+    ],
+    "call": {
+      "arguments": {
+        "sql": "DROP TABLE IF EXISTS \"${owner}\".\"T_COND_DROP_PRESENT\"",
+        "commit": true
+      },
+      "mutation": true
+    },
+    "expect": {
+      "json_subset": {
+        "executed": true,
+        "committed": true
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT COUNT(*) FROM DBA_OBJECTS WHERE OWNER = '${owner}' AND OBJECT_TYPE = 'TABLE' AND OBJECT_NAME = 'T_COND_DROP_PRESENT' AND SUBOBJECT_NAME IS NULL",
+        "rows": [
+          [
+            0
+          ]
+        ]
+      }
+    ],
+    "audit_expect": [
+      {
+        "tool": "oracle_execute",
+        "decision": "ALLOWED",
+        "outcome": "PENDING"
+      },
+      {
+        "tool": "oracle_execute",
+        "decision": "ALLOWED",
+        "outcome": "SUCCEEDED",
+        "rows_affected": 0
+      }
+    ],
+    "on_unsupported": {
+      "error_class": "RUNTIME_STATE_REQUIRED"
+    }
+  },
+  {
+    "case_id": "w4_conditional_ddl_pre23_refusal",
+    "tool": "oracle_preview_sql",
+    "level": "DDL",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "conditional_ddl": {
+      "scenario": "pre23_refusal",
+      "owner": "${owner}",
+      "name": "T_COND_PRE23",
+      "object_type": "TABLE"
+    },
+    "setup": [],
+    "call": {
+      "arguments": {
+        "sql": "CREATE TABLE IF NOT EXISTS \"${owner}\".\"T_COND_PRE23\" (ID NUMBER)",
+        "commit": true
+      }
+    },
+    "expect": {
+      "json_subset": {
+        "error_class": "RUNTIME_STATE_REQUIRED",
+        "statement_outcome": "not_started",
+        "structured_reason": {
+          "category": "OTHER",
+          "offending_construct": "conditional_ddl_requires_23ai"
+        }
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT COUNT(*) FROM DBA_OBJECTS WHERE OWNER = '${owner}' AND OBJECT_TYPE = 'TABLE' AND OBJECT_NAME = 'T_COND_PRE23' AND SUBOBJECT_NAME IS NULL",
+        "rows": [
+          [
+            0
+          ]
+        ]
+      }
+    ],
+    "audit_expect": [],
+    "on_unsupported": {
+      "error_class": "RUNTIME_STATE_REQUIRED"
+    },
+    "audit_zero_executions": true
+  }
+]
