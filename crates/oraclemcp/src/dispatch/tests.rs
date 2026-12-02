@@ -20023,6 +20023,69 @@ fn create_absent_target_mints_and_applies_with_bound_identity() {
 }
 
 #[test]
+fn conditional_create_preserves_catalog_identity_and_dispatch_refusal() {
+    let sql = "CREATE TABLE IF /* condition */ NOT EXISTS other.\"Inventory\" (N NUMBER)";
+    let (recorded, dispatcher) = absent_create_dispatcher();
+    let preview = dispatcher
+        .dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}))
+        .unwrap();
+    assert_eq!(preview["gate_decision"], "blocked");
+    assert!(preview["execute_confirmation"].is_null());
+    assert_eq!(
+        preview["impact"]["binding"]["decisive"]["objects"],
+        json!({"status":"unavailable","reason":"not_collected"})
+    );
+    assert!(executed_statements(&recorded).is_empty());
+
+    oraclemcp_core::block_on_lane_bridge(async {
+        let cx = Cx::current().unwrap();
+        let state = dispatcher.state.lock(&cx).await.unwrap();
+        let dispatch_context = DispatchContext::default();
+        let binding = grant_binding_for_context(&state, dispatch_context);
+        let context = impact_grants::FactProbeContext {
+            cx: &cx,
+            conn: state.conn.as_ref(),
+            binding: &binding,
+            generations: impact_grants::impact_generations(&state, dispatch_context),
+            policy: None,
+            policy_provider: None,
+            current_schema: Some("APP"),
+            scoped_grants: &state.scoped_grants,
+            active_profile: state.active_profile.as_deref(),
+            is_preview: true,
+            dependency_budget: DEFAULT_REQUEST_TIMEOUT,
+            require_impact: false,
+            named_target: None,
+            quarantine: &dispatcher.quarantine,
+        };
+        let impact =
+            impact_grants::BoundImpact::capture(context, sql, "envelope", &[], None, None, None)
+                .await
+                .unwrap();
+        let facts = serde_json::to_value(impact.binding.decisive.objects).unwrap();
+        let objects = facts["value"].as_array().unwrap();
+        assert_eq!(objects.len(), 1);
+        let identity: Value =
+            serde_json::from_str(objects[0]["identity"]["value"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            identity,
+            json!({"owner":"OTHER","name":"Inventory","object_type":"TABLE","absent":true})
+        );
+    });
+    let reads = recorded.queried.lock().unwrap();
+    assert!(
+        reads
+            .iter()
+            .any(|q| q == CatalogQueryId::CreateTargetDbaObject.spec().sql)
+    );
+    assert!(
+        !reads
+            .iter()
+            .any(|q| q == CatalogQueryId::CreateTargetUserObject.spec().sql)
+    );
+}
+
+#[test]
 fn create_absent_target_appearing_before_apply_requires_repreview() {
     for sql in [
         "CREATE TABLE APP.NEW_T (N NUMBER)",

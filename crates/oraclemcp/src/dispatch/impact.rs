@@ -498,7 +498,21 @@ pub(super) fn ddl_dependency_target(sql: &str) -> Option<DdlDependencyTarget> {
         oraclemcp_guard::QuoteSemantics::Quoted => part.text,
         oraclemcp_guard::QuoteSemantics::Unquoted => part.text.to_ascii_uppercase(),
     };
-    let first = canonical(cursor.identifier().ok()?);
+    let mut first = cursor.identifier().ok()?;
+    if verb == "CREATE"
+        && first.quoting == oraclemcp_guard::QuoteSemantics::Unquoted
+        && first.text.eq_ignore_ascii_case("IF")
+    {
+        if cursor.consume_word("NOT").ok()? {
+            if !cursor.consume_word("EXISTS").ok()? {
+                return None;
+            }
+            first = cursor.identifier().ok()?;
+        } else if cursor.consume_word("EXISTS").ok()? {
+            return None;
+        }
+    }
+    let first = canonical(first);
     let (owner, name) = if cursor.consume_punct(b'.').ok()? {
         (Some(first), canonical(cursor.identifier().ok()?))
     } else {
@@ -1947,6 +1961,15 @@ mod tests {
             dependency_target_prefix("ALTER TABLE t ADD x NUMBER"),
             Some((None, "T".into(), "TABLE".into()))
         );
+        for sql in [
+            "CREATE TABLE \"IF\" (N NUMBER)",
+            "CREATE TABLE if (N NUMBER)",
+        ] {
+            assert_eq!(
+                dependency_target_prefix(sql),
+                Some((None, "IF".into(), "TABLE".into()))
+            );
+        }
     }
 
     #[test]
@@ -1958,6 +1981,9 @@ mod tests {
             "GRANT SELECT ON app.t TO other",
             "BEGIN NULL; END;",
             "CREATE OR REPLACE PACKAGE \"unterminated AS END;",
+            "CREATE TABLE IF NOT other.inventory (N NUMBER)",
+            "CREATE TABLE IF EXISTS other.inventory (N NUMBER)",
+            "CREATE TABLE IF NOT EXISTS",
         ] {
             assert!(
                 dependency_target_prefix(sql).is_none(),
