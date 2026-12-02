@@ -3265,8 +3265,11 @@ impl OracleConnection for PingFailingMock {
     }
 }
 
+type ImpactCatalogReads = std::collections::BTreeMap<&'static str, Result<Vec<OracleRow>, DbError>>;
+
 struct ExecState {
     impact_schema_epoch: AtomicUsize,
+    impact_catalog_reads: Mutex<ImpactCatalogReads>,
     mutation_catalog_unreadable: AtomicBool,
     impact_count: Mutex<Option<u64>>,
     impact_read_error: Mutex<Option<DbError>>,
@@ -3304,6 +3307,7 @@ impl Default for ExecState {
     fn default() -> Self {
         Self {
             impact_schema_epoch: Default::default(),
+            impact_catalog_reads: Default::default(),
             mutation_catalog_unreadable: Default::default(),
             impact_count: Mutex::new(Some(0)),
             impact_read_error: Default::default(),
@@ -3741,6 +3745,9 @@ impl OracleConnection for ExecRecordingMock {
             .push(sql.to_owned());
         if self.state.wire_lost.load(Ordering::SeqCst) {
             return Err(killed_wire());
+        }
+        if let Some(result) = self.state.impact_catalog_reads.lock().unwrap().get(sql) {
+            return result.clone();
         }
         if sql == CatalogQueryId::SessionContext.spec().sql
             && self.state.impact_schema_epoch.load(Ordering::SeqCst) != 0
@@ -19898,6 +19905,254 @@ fn anonymous_approval_binds_by_statement_digest_with_no_object_identity() {
             .iter()
             .any(|statement| statement.contains(sql))
     );
+}
+
+fn absent_create_dispatcher() -> (Arc<ExecState>, OracleDispatcher) {
+    let state = Arc::new(ExecState::default());
+    for id in [
+        CatalogQueryId::ClosureMemberObject,
+        CatalogQueryId::CreateTargetUserObject,
+    ] {
+        state
+            .impact_catalog_reads
+            .lock()
+            .unwrap()
+            .insert(id.spec().sql, Ok(vec![]));
+    }
+    let dispatcher = OracleDispatcher::new_with_profile_level(
+        Box::new(ExecRecordingMock::new(Arc::clone(&state))),
+        Some("dev".into()),
+        ddl_level(),
+    );
+    (state, dispatcher)
+}
+
+#[test]
+fn create_absent_target_mints_and_applies_with_bound_identity() {
+    for (sql, owner, name, kind, authority) in [
+        (
+            "CREATE TABLE new_t (N NUMBER)",
+            "APP",
+            "NEW_T",
+            "TABLE",
+            CatalogQueryId::CreateTargetUserObject,
+        ),
+        (
+            "CREATE OR REPLACE VIEW APP.\"New_V\" AS SELECT 1 N FROM SYS.DUAL",
+            "APP",
+            "New_V",
+            "VIEW",
+            CatalogQueryId::CreateTargetUserObject,
+        ),
+        (
+            "CREATE TABLE OTHER.NEW_T (N NUMBER)",
+            "OTHER",
+            "NEW_T",
+            "TABLE",
+            CatalogQueryId::CreateTargetDbaObject,
+        ),
+    ] {
+        let (state, dispatcher) = absent_create_dispatcher();
+        let preview = dispatcher
+            .dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}))
+            .unwrap();
+        let objects = preview["impact"]["binding"]["decisive"]["objects"]["value"]
+            .as_array()
+            .unwrap();
+        assert_eq!(objects.len(), 1);
+        let target = &objects[0];
+        let identity: Value =
+            serde_json::from_str(target["identity"]["value"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            identity,
+            json!({"owner":owner,"name":name,"object_type":kind,"absent":true})
+        );
+        assert_eq!(target["identity"]["status"], "computed");
+        assert_eq!(
+            target["status"],
+            json!({"status":"computed","value":"ABSENT"})
+        );
+        assert_eq!(
+            target["source_hash"],
+            json!({"status":"not_applicable","reason":"no_source"})
+        );
+        let root = oraclemcp_db::DependentObject {
+            owner: owner.into(),
+            name: name.into(),
+            object_type: kind.into(),
+        };
+        assert_eq!(
+            target["dependency_hash"]["value"],
+            json!(impact_grants::digest_json(&(root, Vec::<OracleRow>::new())))
+        );
+        let reads_before = state
+            .queried
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|q| *q == authority.spec().sql)
+            .count();
+        assert!(reads_before > 0);
+        let token = preview["execute_confirmation"]["confirm"].as_str().unwrap();
+        let applied = dispatcher
+            .dispatch(
+                "oracle_execute",
+                json!({"sql":sql,"commit":true,"confirm":token}),
+            )
+            .unwrap();
+        assert_eq!(applied["committed"], true);
+        assert!(
+            state
+                .queried
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|q| *q == authority.spec().sql)
+                .count()
+                > reads_before
+        );
+        assert_eq!(
+            executed_statements(&state)
+                .iter()
+                .filter(|sent| sent.contains(sql))
+                .count(),
+            1
+        );
+        assert_eq!(state.commits.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn create_absent_target_appearing_before_apply_requires_repreview() {
+    for sql in [
+        "CREATE TABLE APP.NEW_T (N NUMBER)",
+        "CREATE OR REPLACE VIEW APP.NEW_V AS SELECT 1 N FROM SYS.DUAL",
+    ] {
+        let (state, dispatcher) = absent_create_dispatcher();
+        let preview = dispatcher
+            .dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}))
+            .unwrap();
+        // The usual catalog fixture now returns an existing object with an Oracle ID.
+        state.impact_catalog_reads.lock().unwrap().clear();
+        let error = dispatcher
+            .dispatch(
+                "oracle_execute",
+                json!({"sql":sql,"commit":true,
+            "confirm":preview["execute_confirmation"]["confirm"]}),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.error_class,
+            ErrorClass::RepreviewRequired,
+            "{error:?}"
+        );
+        assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+        assert!(
+            !executed_statements(&state)
+                .iter()
+                .any(|sent| sent.contains(sql))
+        );
+        assert_eq!(state.commits.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn create_absent_target_requires_unambiguous_authoritative_lookup() {
+    for (sql, catalog) in [
+        (
+            "CREATE TABLE OTHER.NEW_T (N NUMBER)",
+            CatalogQueryId::ClosureMemberObject,
+        ),
+        (
+            "CREATE TABLE APP.NEW_T (N NUMBER)",
+            CatalogQueryId::CreateTargetUserObject,
+        ),
+        (
+            "CREATE OR REPLACE VIEW OTHER.NEW_V AS SELECT 1 N FROM SYS.DUAL",
+            CatalogQueryId::CreateTargetDbaObject,
+        ),
+        (
+            "CREATE TABLE NEW_T (N NUMBER)",
+            CatalogQueryId::CreateTargetDbaObject,
+        ),
+    ] {
+        for result in [
+            Err(DbError::ServerQuery(
+                "ORA-01031: fixture lookup denied".into(),
+            )),
+            Ok(vec![OracleRow::default(); 2]),
+        ] {
+            let (state, dispatcher) = absent_create_dispatcher();
+            // An unqualified target in another CURRENT_SCHEMA still needs DBA
+            // evidence. USER_OBJECTS continues to describe the login's schema.
+            if sql == "CREATE TABLE NEW_T (N NUMBER)" {
+                state.impact_schema_epoch.store(1, Ordering::SeqCst);
+            }
+            state
+                .impact_catalog_reads
+                .lock()
+                .unwrap()
+                .insert(catalog.spec().sql, result);
+            let error = dispatcher
+                .dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}))
+                .unwrap_err();
+            assert_eq!(
+                error.error_class,
+                ErrorClass::ImpactDecisiveUnavailable,
+                "{error:?}"
+            );
+            assert_eq!(error.impact_decisive.unwrap().field, "object_identities");
+            assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+            assert!(
+                !executed_statements(&state)
+                    .iter()
+                    .any(|sent| sent.contains(sql))
+            );
+            assert_eq!(state.commits.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[test]
+fn create_absent_target_names_unreadable_trigger_catalog_only_when_the_read_failed() {
+    let sql = "CREATE TABLE NEW_T (N NUMBER)";
+    for (result, unreadable) in [
+        (
+            Err(DbError::ServerQuery(
+                "ORA-00942: fixture trigger catalog unavailable".into(),
+            )),
+            true,
+        ),
+        (Ok(vec![OracleRow::default()]), false),
+    ] {
+        let (state, dispatcher) = absent_create_dispatcher();
+        state
+            .impact_catalog_reads
+            .lock()
+            .unwrap()
+            .insert(CatalogQueryId::DdlTriggers.spec().sql, result);
+        let error = dispatcher
+            .dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}))
+            .unwrap_err();
+        let detail = error.impact_decisive.unwrap();
+        assert_eq!(error.error_class, ErrorClass::ImpactDecisiveUnavailable);
+        assert_eq!(detail.field, "ddl_effect_closure");
+        assert_eq!(detail.reason, "catalog_unavailable");
+        assert_eq!(error.message.contains("SYS.DBA_TRIGGERS"), unreadable);
+        assert_eq!(
+            error
+                .next_steps
+                .iter()
+                .any(|step| step.contains("SELECT ANY DICTIONARY")),
+            unreadable
+        );
+        assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+        assert!(
+            executed_statements(&state)
+                .iter()
+                .all(|sent| !sent.contains(sql))
+        );
+    }
 }
 
 #[test]

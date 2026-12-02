@@ -420,6 +420,20 @@ fn preview_dependency_root(response: &Value) -> Option<DependentObject> {
 }
 
 pub(super) fn dependency_target_prefix(sql: &str) -> Option<(Option<String>, String, String)> {
+    let root = ddl_dependency_target(sql)?.root;
+    Some((
+        (!root.owner.is_empty()).then_some(root.owner),
+        root.name,
+        root.object_type,
+    ))
+}
+
+pub(super) struct DdlDependencyTarget {
+    pub(super) root: DependentObject,
+    pub(super) creates_object: bool,
+}
+
+pub(super) fn ddl_dependency_target(sql: &str) -> Option<DdlDependencyTarget> {
     use sqlparser::{
         dialect::OracleDialect,
         tokenizer::{Token, Tokenizer},
@@ -493,7 +507,14 @@ pub(super) fn dependency_target_prefix(sql: &str) -> Option<(Option<String>, Str
     if cursor.consume_punct(b'.').ok()? || cursor.consume_punct(b'@').ok()? {
         return None;
     }
-    Some((owner, name, kind))
+    Some(DdlDependencyTarget {
+        root: DependentObject {
+            owner: owner.unwrap_or_default(),
+            name,
+            object_type: kind,
+        },
+        creates_object: verb == "CREATE",
+    })
 }
 
 pub(super) async fn compute_dependents_impact(

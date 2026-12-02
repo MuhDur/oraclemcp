@@ -1817,6 +1817,13 @@ pub(super) fn mock_plain_table_dictionary(
     {
         return Some(Vec::new());
     }
+    if sql == CatalogQueryId::CreateTargetUserObject.spec().sql {
+        return Some(vec![semantic_row(&[
+            ("OBJECT_ID", Some("42")),
+            ("STATUS", Some("VALID")),
+            ("LAST_DDL_TIME", Some("2026-10-31T00:00:00")),
+        ])]);
+    }
     if sql == CatalogQueryId::MutationTarget.spec().sql
         || sql == CatalogQueryId::ClosureMemberObject.spec().sql
     {

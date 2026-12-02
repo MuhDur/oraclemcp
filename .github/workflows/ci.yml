@@ -919,13 +919,13 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - name: Grant DBMS_FLASHBACK to the 23ai app user for SCN capture
+      - name: Grant the FREE23 ladder its snapshot and dictionary reads
         # The governed read path captures the snapshot SCN via
         # DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER (V$DATABASE only as a fallback).
         # The gvenzl app user has neither by default, so every governed read on
-        # this lane fails closed (ORA-00904 then ORA-00942). Grant the capability
-        # the design expects. Synthetic disposable CI DB; the SYSTEM password is
-        # the committed fixture value in this job's service env.
+        # this lane fails closed (ORA-00904 then ORA-00942). DDL previews also
+        # require the schema and database trigger snapshot in SYS.DBA_TRIGGERS.
+        # Give the disposable CI account the dictionary access in operations §3.1.
         run: |
           set -euo pipefail
           test "$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" = "3.12"
@@ -945,8 +945,9 @@ jobs:
               raise RuntimeError(f"loaded python-oracledb {oracledb.__version__}; expected exactly {expected}")
           c = oracledb.connect(user='sys', password='E2EOracle23', dsn='localhost:1522/FREEPDB1', mode=oracledb.AUTH_MODE_SYSDBA)
           c.cursor().execute('GRANT EXECUTE ON DBMS_FLASHBACK TO E2E_ORACLE')
+          c.cursor().execute('GRANT SELECT ANY DICTIONARY TO E2E_ORACLE')
           c.commit()
-          print('granted EXECUTE ON DBMS_FLASHBACK to E2E_ORACLE')
+          print('granted snapshot and dictionary reads to E2E_ORACLE')
           PY
       - name: 23ai matrix lane, VECTOR_DISTANCE, and PL/SQL round-trip smoke
         id: free23-matrix

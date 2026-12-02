@@ -6110,7 +6110,7 @@ mod tests {
     #[test]
     fn catalog_query_sql_is_const_for_every_variant() {
         let specs = CatalogQueryId::ALL.map(CatalogQueryId::spec);
-        assert_eq!(specs.len(), 200);
+        assert_eq!(specs.len(), 202);
         let mut cases = Vec::new();
         for (id, spec) in CatalogQueryId::ALL.into_iter().zip(specs) {
             let _: &'static str = spec.sql;
@@ -6120,6 +6120,18 @@ mod tests {
             cases.push(serde_json::json!({"case_id": format!("catalog_sql_{id:?}"), "expected": {"is_select": true, "has_format_markers": false, "purpose_present": true}, "actual": {"is_select": spec.sql.starts_with("SELECT "), "has_format_markers": spec.sql.contains("{}"), "purpose_present": !spec.purpose.is_empty()}}));
         }
         write_catalog_test_artifact("catalog_sql", &cases);
+    }
+
+    #[test]
+    fn create_target_lookups_use_bounded_owner_authoritative_catalogs() {
+        let own = CatalogQueryId::CreateTargetUserObject.spec();
+        assert_eq!(own.binds.0.len(), 2);
+        assert!(own.sql.ends_with(
+            "FROM SYS.user_objects WHERE object_name = :1 AND object_type = :2 AND ROWNUM <= 2"
+        ));
+        let other = CatalogQueryId::CreateTargetDbaObject.spec();
+        assert_eq!(other.binds.0.len(), 3);
+        assert!(other.sql.ends_with("FROM SYS.dba_objects WHERE owner = :1 AND object_name = :2 AND object_type = :3 AND ROWNUM <= 2"));
     }
 
     #[test]

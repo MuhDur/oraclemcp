@@ -500,6 +500,10 @@ pub enum CatalogQueryId {
     TrustedViewTextLegacyMetadata,
     /// Exact identity and validity for one closure member.
     ClosureMemberObject,
+    /// Bounded CREATE target lookup in the session user's own schema.
+    CreateTargetUserObject,
+    /// Bounded CREATE target lookup when only the database-wide catalog can prove absence.
+    CreateTargetDbaObject,
     /// AUTHID of one exact standalone routine or package member.
     ClosureRoutineAuthid,
     /// Compiler settings, including conditional compilation flags.
@@ -821,7 +825,7 @@ pub enum ReadQueryProvenance {
 
 impl CatalogQueryId {
     /// Every query ID, used by exhaustive contract tests.
-    pub const ALL: [Self; 200] = [
+    pub const ALL: [Self; 202] = [
         Self::SessionContext,
         Self::SessionRoles,
         Self::PolicyObservationSessionContext,
@@ -1001,6 +1005,8 @@ impl CatalogQueryId {
         Self::TrustedViewText,
         Self::TrustedViewTextLegacyMetadata,
         Self::ClosureMemberObject,
+        Self::CreateTargetUserObject,
+        Self::CreateTargetDbaObject,
         Self::ClosureRoutineAuthid,
         Self::ClosureCompilerSettings,
         Self::ClosureDependencies,
@@ -2787,6 +2793,22 @@ order by owner, name, referenced_owner, referenced_name"#
                          ORDER BY object_id) WHERE ROWNUM <= :4",
                 TTTI,
                 "read one bounded exact closure member identity",
+                DictionaryMetadata,
+                Diagnostic,
+            ),
+            Self::CreateTargetUserObject => (
+                "SELECT object_id, TO_CHAR(last_ddl_time,'YYYY-MM-DD\"T\"HH24:MI:SS') AS last_ddl_time, status \
+                   FROM SYS.user_objects WHERE object_name = :1 AND object_type = :2 AND ROWNUM <= 2",
+                TT,
+                "prove exact CREATE target presence or absence in the session user's schema",
+                DictionaryMetadata,
+                Diagnostic,
+            ),
+            Self::CreateTargetDbaObject => (
+                "SELECT object_id, TO_CHAR(last_ddl_time,'YYYY-MM-DD\"T\"HH24:MI:SS') AS last_ddl_time, status \
+                   FROM SYS.dba_objects WHERE owner = :1 AND object_name = :2 AND object_type = :3 AND ROWNUM <= 2",
+                TTT,
+                "prove exact CREATE target presence or absence in another schema",
                 DictionaryMetadata,
                 Diagnostic,
             ),

@@ -4,6 +4,7 @@ use super::*;
 use oraclemcp_guard::impact_binding::{
     DecisiveField, DecisiveFieldMatrixV1, DecisiveMatrixContext, DecisiveRefusal, check_decisive,
 };
+use oraclemcp_guard::mutation_closure::MutationUnavailableReason;
 use oraclemcp_guard::{GrantMaterial, ImpactBindingV1};
 
 /// Facts admitted by the one matrix before the token store can mint authority.
@@ -357,6 +358,7 @@ pub(super) struct FactProbeContext<'a> {
 struct DecisiveFactProbe {
     root: Option<DependentObject>,
     ddl: bool,
+    creates_object: bool,
     no_schema_object: bool,
 }
 
@@ -539,36 +541,33 @@ impl DecisiveFactProbe {
     }
 
     fn for_sql(sql: &str) -> Self {
-        let ddl_target = impact::dependency_target_prefix(sql);
+        let ddl_target = impact::ddl_dependency_target(sql);
+        let creates_object = ddl_target
+            .as_ref()
+            .is_some_and(|target| target.creates_object);
         let ddl =
             ddl_target.is_some() || sql.trim_start().to_ascii_uppercase().starts_with("ALTER ");
-        let root = ddl_target
-            .map(|(owner, name, object_type)| DependentObject {
-                owner: owner.unwrap_or_default(),
-                name,
-                object_type,
-            })
-            .or_else(|| {
-                let raw = impact::mutation_target_name(sql).ok()?;
-                let names = raw
-                    .parts
-                    .into_iter()
-                    .map(|part| match part.quoting {
-                        oraclemcp_guard::QuoteSemantics::Quoted => part.text,
-                        oraclemcp_guard::QuoteSemantics::Unquoted => part.text.to_ascii_uppercase(),
-                    })
-                    .collect::<Vec<_>>();
-                let (owner, name) = match names.as_slice() {
-                    [name] => (String::new(), name.clone()),
-                    [owner, name] => (owner.clone(), name.clone()),
-                    _ => return None,
-                };
-                Some(DependentObject {
-                    owner,
-                    name,
-                    object_type: "TABLE".into(),
+        let root = ddl_target.map(|target| target.root).or_else(|| {
+            let raw = impact::mutation_target_name(sql).ok()?;
+            let names = raw
+                .parts
+                .into_iter()
+                .map(|part| match part.quoting {
+                    oraclemcp_guard::QuoteSemantics::Quoted => part.text,
+                    oraclemcp_guard::QuoteSemantics::Unquoted => part.text.to_ascii_uppercase(),
                 })
-            });
+                .collect::<Vec<_>>();
+            let (owner, name) = match names.as_slice() {
+                [name] => (String::new(), name.clone()),
+                [owner, name] => (owner.clone(), name.clone()),
+                _ => return None,
+            };
+            Some(DependentObject {
+                owner,
+                name,
+                object_type: "TABLE".into(),
+            })
+        });
         let statement_scoped = is_allowed_alter_session(sql)
             || matches!(
                 sql.trim_start()
@@ -586,6 +585,7 @@ impl DecisiveFactProbe {
         Self {
             root,
             ddl,
+            creates_object,
             no_schema_object: statement_scoped,
         }
     }
@@ -618,11 +618,13 @@ impl DecisiveFactProbe {
     ) -> Result<Option<usize>, ErrorEnvelope> {
         let mut queries = 0;
         let mut exact_count = true;
+        let mut session_user = None;
         if let Some(rows) = self
             .read(context, CatalogQueryId::SessionContext, &[], &mut queries)
             .await?
             && let [row] = rows.as_slice()
         {
+            session_user = row.text("session_user").map(str::to_owned);
             decisive.current_schema = row
                 .text("current_schema")
                 .map_or_else(unknown, |value| computed(value.to_owned()));
@@ -666,14 +668,26 @@ impl DecisiveFactProbe {
             OracleBind::String(root.object_type.clone()),
             OracleBind::I64(2),
         ];
-        let metadata = self
-            .read(
-                context,
-                CatalogQueryId::ClosureMemberObject,
-                &object_binds,
-                &mut queries,
-            )
-            .await?;
+        let own_create =
+            self.creates_object && session_user.as_deref() == Some(root.owner.as_str());
+        let (catalog, binds) = if own_create {
+            (CatalogQueryId::CreateTargetUserObject, &object_binds[1..3])
+        } else {
+            (CatalogQueryId::ClosureMemberObject, &object_binds[..])
+        };
+        let mut metadata = self.read(context, catalog, binds, &mut queries).await?;
+        // ALL_OBJECTS can establish presence in another schema, but only
+        // DBA_OBJECTS can establish absence there in the current edition.
+        if self.creates_object && !own_create && metadata.as_deref() == Some(&[]) {
+            metadata = self
+                .read(
+                    context,
+                    CatalogQueryId::CreateTargetDbaObject,
+                    &object_binds[..3],
+                    &mut queries,
+                )
+                .await?;
+        }
         // Row changes cannot invalidate stored dependent code. Bind the exact
         // target metadata (including LAST_DDL_TIME), and still re-read all row
         // trigger facts below. A missing target also has no visible source to
@@ -684,9 +698,13 @@ impl DecisiveFactProbe {
             [row] => Some(row),
             _ => None,
         });
-        let root_fact = ObjectFact {
-            identity: row
-                .and_then(|row| row.text("object_id"))
+        let absent = self.creates_object && metadata.as_deref() == Some(&[]);
+        let identity = if absent {
+            computed(json!({
+                "owner": root.owner, "name": root.name, "object_type": root.object_type, "absent": true
+            }).to_string())
+        } else {
+            row.and_then(|row| row.text("object_id"))
                 .and_then(|id| id.parse::<u64>().ok())
                 .filter(|id| *id > 0)
                 .map_or_else(unknown, |id| {
@@ -694,11 +712,23 @@ impl DecisiveFactProbe {
                         serde_json::to_string(&(&root.owner, &root.name, &root.object_type, id))
                             .expect("object identity serialization"),
                     )
-                }),
-            status: row
-                .and_then(|row| row.text("status"))
-                .map_or_else(unknown, |status| computed(status.to_owned())),
-            source_hash: if root.object_type == "TABLE" && row.is_some() {
+                })
+        };
+        // Dependency traversal cannot supply a missing or ambiguous exact
+        // CREATE target identity. Leave that decisive field unavailable.
+        if self.creates_object && !matches!(&identity, FieldStatus::Computed { .. }) {
+            decisive.objects = unknown();
+            return Ok(Some(queries));
+        }
+        let root_fact = ObjectFact {
+            identity,
+            status: if absent {
+                computed("ABSENT".to_owned())
+            } else {
+                row.and_then(|row| row.text("status"))
+                    .map_or_else(unknown, |status| computed(status.to_owned()))
+            },
+            source_hash: if absent || root.object_type == "TABLE" && row.is_some() {
                 FieldStatus::NotApplicable {
                     reason: oraclemcp_guard::NotApplicableReason::NoSource,
                 }
@@ -821,8 +851,6 @@ impl DecisiveFactProbe {
                     }
                 }
             }
-        } else {
-            objects.push(root_fact.clone());
         }
         if objects.is_empty()
             || !objects.iter().any(|object| match &object.identity {
@@ -1013,6 +1041,7 @@ impl BoundImpact {
         mode: ApprovalMode,
     ) -> Result<Self, ErrorEnvelope> {
         let mut display = self.display.take().unwrap_or_default();
+        let mut ddl_trigger_catalog_unreadable = false;
         let dml_action = matches!(
             action,
             ActionKind::ExecuteDml | ActionKind::PreviewDmlSandbox
@@ -1172,6 +1201,15 @@ impl BoundImpact {
                                     ))
                                     .await;
                                 if !closure.is_complete() {
+                                    // Context succeeded but the initial DBA_TRIGGERS
+                                    // snapshot failed. A visible but unproven trigger
+                                    // is a different failure and needs no grant hint.
+                                    ddl_trigger_catalog_unreadable =
+                                        closure.current_schema.is_some()
+                                            && !closure.database_triggers_visible
+                                            && closure.unavailable.contains(
+                                                &MutationUnavailableReason::CatalogUnreadable,
+                                            );
                                     unknown()
                                 } else if closure.admit().is_err() {
                                     return Err(ErrorEnvelope::new(ErrorClass::ForbiddenStatement,
@@ -1218,7 +1256,15 @@ impl BoundImpact {
             .map_err(|_| repreview_required())?;
         self.matrix = Some((action, matrix_context));
         self.display = Some(display);
-        self.approval()?;
+        self.approval().map_err(|mut error| {
+            if ddl_trigger_catalog_unreadable
+                && error.impact_decisive.as_ref().is_some_and(|detail| detail.field == "ddl_effect_closure")
+            {
+                error.message = "DDL trigger effects are unavailable because the catalog read of SYS.DBA_TRIGGERS failed".into();
+                return error.with_next_step("Check the served account's SELECT access to SYS.DBA_TRIGGERS or its documented SELECT ANY DICTIONARY grant, then preview again.");
+            }
+            error
+        })?;
         Ok(self)
     }
 
@@ -1246,6 +1292,7 @@ impl BoundImpact {
             probe: DecisiveFactProbe {
                 root: None,
                 ddl: false,
+                creates_object: false,
                 no_schema_object: false,
             },
             query_count: Some(0),
@@ -1298,6 +1345,7 @@ impl BoundImpact {
             |root| DecisiveFactProbe {
                 root: Some(root.clone()),
                 ddl: true,
+                creates_object: false,
                 no_schema_object: false,
             },
         );

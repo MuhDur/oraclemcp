@@ -60,6 +60,7 @@ impl OracleConnection for FactConnection {
         self.queries.fetch_add(1, Ordering::Relaxed);
         if sql == CatalogQueryId::SessionContext.spec().sql {
             return Ok(vec![row(&[
+                ("SESSION_USER", "APP0".into()),
                 (
                     "CURRENT_SCHEMA",
                     format!("APP{}", self.schema_epoch.load(Ordering::Relaxed)),
@@ -108,10 +109,14 @@ impl OracleConnection for FactConnection {
                 ),
             ])]);
         }
-        if sql == CatalogQueryId::ClosureMemberObject.spec().sql {
-            if let Some(OracleBind::String(owner)) = binds.first() {
-                *self.dependency_owner.lock().unwrap() = Some(owner.clone());
-            }
+        if sql == CatalogQueryId::ClosureMemberObject.spec().sql
+            && let Some(OracleBind::String(owner)) = binds.first()
+        {
+            *self.dependency_owner.lock().unwrap() = Some(owner.clone());
+        }
+        if sql == CatalogQueryId::ClosureMemberObject.spec().sql
+            || sql == CatalogQueryId::CreateTargetUserObject.spec().sql
+        {
             return Ok(if self.object_absent.load(Ordering::Relaxed) {
                 Vec::new()
             } else {
