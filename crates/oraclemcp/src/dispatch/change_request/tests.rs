@@ -114,3 +114,38 @@ fn change_request_arguments_admit_only_implemented_agent_actions() {
     );
     assert!(lifecycle_names("BASE", "base").is_err());
 }
+
+#[test]
+fn change_request_status_rejects_malformed_ids_before_store_lookup() {
+    let status =
+        |id: &str| parse_args::<Request>(TOOL, json!({"action":"status","change_request_id":id}));
+    for id in ["", "  ", "bad/id", ".."] {
+        let error = status(id).err().expect("invalid request ID");
+        assert_eq!(error.error_class, ErrorClass::InvalidArguments, "{id:?}");
+    }
+    assert!(matches!(
+        status("edition-unknown"),
+        Ok(Request::Status { .. })
+    ));
+}
+
+#[test]
+fn change_request_open_requires_each_argument_to_be_one_edition_name() {
+    for (base, child) in [
+        ("BASE;", "CHILD"),
+        ("BASE", "CHILD;"),
+        ("BASE /*note*/", "CHILD"),
+        ("BASE", "CHILD /*note*/"),
+        ("\"Base Name\";", "CHILD"),
+    ] {
+        assert_eq!(
+            lifecycle_names(base, child).unwrap_err().error_class,
+            ErrorClass::InvalidArguments
+        );
+    }
+    let (parent, child, _) = lifecycle_names(" \"Base; Name\" ", "child_v2").unwrap();
+    assert_eq!(
+        (parent.as_str(), child.as_str()),
+        ("Base; Name", "CHILD_V2")
+    );
+}

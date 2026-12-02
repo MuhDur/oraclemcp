@@ -410,6 +410,62 @@ fn initialize_completes_and_advertises_the_server() {
 }
 
 #[test]
+fn change_request_distinguishes_invalid_arguments_from_an_unknown_proposal() {
+    let temp = tempfile::tempdir().unwrap();
+    let owner = oraclemcp_core::FileStore::open(temp.path())
+        .unwrap()
+        .acquire_service_owner("edition-arguments")
+        .unwrap();
+    let config = oraclemcp_config::OracleMcpConfig::from_toml_str(
+        "[[profiles]]\nname='test_profile'\nconnect_string='offline:1521/dev'\nmax_level='DDL'\nedition_change_requests=true",
+    ).unwrap();
+    let dispatcher = OracleDispatcher::new_with_profile_level(
+        Box::new(FailingMock),
+        Some("test_profile".into()),
+        elevated_ddl_level(),
+    )
+    .with_profile_drain_state(oraclemcp::dispatch::ProfileDrainState::from_config(config))
+    .with_edition_owner(Some(owner));
+    let call = |id, args: Value| {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "oracle_change_request", "arguments": args}
+        })
+    };
+    let replies = run_session(
+        server_over_with_dispatch(Arc::new(dispatcher)),
+        vec![
+            call(
+                2,
+                json!({"action":"status","change_request_id":"edition-unknown"}),
+            ),
+            call(3, json!({"action":"status","change_request_id":""})),
+            call(
+                4,
+                json!({"action":"open","base_edition":"BASE;","child_edition":"CHILD","confirm":"unknown-token"}),
+            ),
+            call(
+                5,
+                json!({"action":"open","base_edition":"BASE","child_edition":"CHILD;","confirm":"unknown-token"}),
+            ),
+        ],
+    );
+    for (id, expected) in [
+        (2, "OBJECT_NOT_FOUND"),
+        (3, "INVALID_ARGUMENTS"),
+        (4, "INVALID_ARGUMENTS"),
+        (5, "INVALID_ARGUMENTS"),
+    ] {
+        let reply = replies.iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(
+            reply["result"]["structuredContent"]["error_class"], expected,
+            "{reply}"
+        );
+    }
+}
+
+#[test]
 fn change_request_discovery_follows_profile_opt_in_at_read_only_and_ddl() {
     for enabled in [false, true] {
         for elevated in [false, true] {

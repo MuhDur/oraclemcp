@@ -39,8 +39,17 @@ pub(super) enum Request {
         confirm: Option<String>,
     },
     Status {
-        change_request_id: String,
+        #[serde(deserialize_with = "request_id")]
+        change_request_id: oraclemcp_core::StoreId,
     },
+}
+
+fn request_id<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<oraclemcp_core::StoreId, D::Error> {
+    let value = String::deserialize(input)?;
+    oraclemcp_core::StoreId::from_safe_segment(value.trim())
+        .map_err(|_| serde::de::Error::custom("change_request_id must be one valid request ID"))
 }
 
 fn refused(category: ReasonCategory) -> ErrorEnvelope {
@@ -191,7 +200,7 @@ pub(super) async fn handle(
     match request {
         Request::Status { change_request_id } => {
             let proposal = store
-                .edition_proposal(&change_request_id)
+                .edition_proposal(change_request_id.as_str())
                 .map_err(store_error)?;
             if proposal.profile != profile.name || proposal.opened_on.is_none() {
                 return Err(store_error(ChangeProposalError::UnknownEditionProposal));
@@ -222,28 +231,35 @@ pub(super) async fn handle(
     }
 }
 
-fn lifecycle_names(base: &str, child: &str) -> Result<(String, String, String), ErrorEnvelope> {
-    let EditionLifecycleParse::Parsed(EditionLifecycleSql::CreateChild { child, parent }) =
-        parse_edition_lifecycle_sql(&format!("CREATE EDITION {child} AS CHILD OF {base}"))
-    else {
-        return Err(invalid_args(
-            "base_edition and child_edition must be distinct Oracle edition identifiers",
-        ));
-    };
-    let valid = |v: &str| {
-        !v.is_empty() && v.len() <= 128 && !v.contains('"') && !v.chars().any(char::is_control)
-    };
-    if !valid(parent.as_str()) || !valid(child.as_str()) || parent == child {
-        return Err(invalid_args(
-            "invalid or identical parent and child edition identifiers",
-        ));
+fn edition_argument(input: &str, field: &str) -> Result<String, ErrorEnvelope> {
+    let input = input.trim();
+    let name = normalize_dictionary_identifier(input, field)?;
+    if name.len() > 128 || name.contains('"') || name.chars().any(char::is_control) {
+        return Err(invalid_args(format!(
+            "{field} is not a valid edition identifier"
+        )));
     }
-    let sql = format!(
-        "CREATE EDITION \"{}\" AS CHILD OF \"{}\"",
-        child.as_str(),
-        parent.as_str()
-    );
-    Ok((parent.as_str().to_owned(), child.as_str().to_owned(), sql))
+    if !input.starts_with('"') {
+        let mut chars = name.chars();
+        if !chars.next().is_some_and(char::is_alphabetic)
+            || !chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '#'))
+        {
+            return Err(invalid_args(format!(
+                "{field} must be one Oracle identifier"
+            )));
+        }
+    }
+    Ok(name)
+}
+
+fn lifecycle_names(base: &str, child: &str) -> Result<(String, String, String), ErrorEnvelope> {
+    let parent = edition_argument(base, "base_edition")?;
+    let child = edition_argument(child, "child_edition")?;
+    if parent == child {
+        return Err(invalid_args("parent and child editions must be distinct"));
+    }
+    let sql = format!("CREATE EDITION \"{child}\" AS CHILD OF \"{parent}\"");
+    Ok((parent, child, sql))
 }
 
 async fn observe_branch(
