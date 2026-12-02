@@ -1563,14 +1563,14 @@ fn live_cross_backend_tstz_instants_and_official_utc_representation() {
             (
                 "2020-03-08 01:59:00",
                 "America/New_York",
-                "2020-03-08T01:59:00-05:00",
+                "2020-03-08T06:59:00Z",
                 "2020-03-08T06:59:00Z",
             ),
             (
-                "2020-03-08 03:01:00",
+                "2020-03-08 03:01:00.123456789",
                 "America/New_York",
-                "2020-03-08T03:01:00-04:00",
-                "2020-03-08T07:01:00Z",
+                "2020-03-08T07:01:00.123456789Z",
+                "2020-03-08T07:01:00.123456789Z",
             ),
             (
                 "2026-09-16 07:04:56.123456789",
@@ -1588,41 +1588,9 @@ fn live_cross_backend_tstz_instants_and_official_utc_representation() {
             let expression = format!(
                 "TO_TIMESTAMP_TZ('{wall} {zone}', 'YYYY-MM-DD HH24:MI:SS{fraction} {zone_format}')"
             );
-            let mut sql = format!("SELECT {expression} AS V FROM SYS.DUAL");
-            if zone == "America/New_York" {
-                // driver-cx deliberately refuses native region IDs. Pin that
-                // boundary; compare DST instants after an explicit Oracle
-                // projection to a supported numeric offset. The official
-                // backend must also decode the unprojected region as UTC.
-                // Classic framing may quarantine a session whose decoder
-                // refuses a region ID. Keep the negative probe's custody
-                // separate from the supported-value comparisons.
-                let region_probe = RustOracleConnection::connect(&cx, local_lab_options())
-                    .await
-                    .expect("named-region refusal probe");
-                let refusal = region_probe
-                    .query_rows(&cx, &sql, &[])
-                    .await
-                    .expect_err("native region remains unsupported by driver-cx");
-                assert!(
-                    matches!(refusal, DbError::Query(message) if message.contains("named TIMESTAMP WITH TIME ZONE region"))
-                );
-                drop(region_probe);
-                let direct = serialized_single_row(
-                    official
-                        .query_rows(&cx, &sql, &[])
-                        .await
-                        .expect("official named-region TSTZ"),
-                    "official named-region TSTZ",
-                );
-                assert_eq!(direct["V"], expected_utc);
-                let offset = if expected_driver.ends_with("-05:00") {
-                    "-05:00"
-                } else {
-                    "-04:00"
-                };
-                sql = format!("SELECT ({expression} AT TIME ZONE '{offset}') AS V FROM SYS.DUAL");
-            }
+            let sql = format!(
+                "SELECT v, SYS_EXTRACT_UTC(v) AS utc_value FROM (SELECT {expression} AS v FROM SYS.DUAL)"
+            );
             let driver_row = serialized_single_row(
                 driver
                     .query_rows(&cx, &sql, &[])
@@ -1637,6 +1605,10 @@ fn live_cross_backend_tstz_instants_and_official_utc_representation() {
                     .expect("official TSTZ"),
                 "official TSTZ",
             );
+            // SYS_EXTRACT_UTC returns a plain TIMESTAMP with UTC fields.
+            let expected_fields = expected_utc.strip_suffix('Z').unwrap();
+            assert_eq!(driver_row["UTC_VALUE"], expected_fields);
+            assert_eq!(official_row["UTC_VALUE"], expected_fields);
             assert_tstz_representations(
                 &driver_row["V"],
                 &official_row["V"],
@@ -1657,7 +1629,7 @@ fn assert_tstz_representations(
 ) {
     assert_eq!(
         driver, expected_driver,
-        "driver-cx retains its exact wall clock/offset"
+        "driver-cx timestamp representation"
     );
     assert_eq!(
         official, expected_utc,

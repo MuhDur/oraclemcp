@@ -4619,6 +4619,21 @@ mod driver {
                     })?,
                 ),
             ),
+            Some(QueryValue::TimestampTzRegion {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                nanosecond,
+                ..
+            }) => OracleCell::new(
+                oracle_type,
+                Some(format_region_utc(
+                    year, month, day, hour, minute, second, nanosecond,
+                )?),
+            ),
             Some(QueryValue::IntervalDS {
                 days,
                 hours,
@@ -4804,93 +4819,19 @@ mod driver {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OracleCell, DbError>> + 'a>>
     {
         Box::pin(async move {
-            let oracle_type = oracle_type_name(meta);
-            let cell = match value {
-                None => OracleCell::new(oracle_type, None),
-                Some(
-                    QueryValue::Text(value)
-                    | QueryValue::Rowid(value)
-                    | QueryValue::BinaryDouble(value),
-                ) => OracleCell::new(oracle_type, Some(value)),
-                Some(QueryValue::TextRaw { bytes, .. } | QueryValue::Raw(bytes)) => {
-                    OracleCell::binary(oracle_type, bytes)
-                }
-                Some(QueryValue::Number(value)) => {
-                    OracleCell::new(oracle_type, Some(value.to_canonical_string()))
-                }
-                Some(QueryValue::Boolean(value)) => OracleCell::new(
-                    oracle_type,
-                    Some(if value { "true" } else { "false" }.to_owned()),
-                ),
-                Some(QueryValue::DateTime {
-                    year,
-                    month,
-                    day,
-                    hour,
-                    minute,
-                    second,
-                    nanosecond,
-                }) => OracleCell::new(
-                    oracle_type,
-                    Some(format_datetime(
-                        year, month, day, hour, minute, second, nanosecond,
-                    )),
-                ),
-                Some(QueryValue::TimestampTz {
-                    year,
-                    month,
-                    day,
-                    hour,
-                    minute,
-                    second,
-                    nanosecond,
-                    offset_minutes,
-                }) => OracleCell::new(
-                    oracle_type,
-                    Some(
-                        format_timestamp_tz(
-                            year,
-                            month,
-                            day,
-                            hour,
-                            minute,
-                            second,
-                            nanosecond,
-                            offset_minutes,
-                        )
-                        .ok_or_else(|| {
-                            DbError::Query("invalid TIMESTAMP WITH TIME ZONE value".to_owned())
-                        })?,
-                    ),
-                ),
-                Some(QueryValue::IntervalDS {
-                    days,
-                    hours,
-                    minutes,
-                    seconds,
-                    fseconds,
-                }) => OracleCell::new(
-                    oracle_type,
-                    format_interval_ds(days, hours, minutes, seconds, fseconds),
-                ),
-                Some(QueryValue::IntervalYM { years, months }) => {
-                    OracleCell::new(oracle_type, Some(format!("{years}-{months}")))
-                }
+            match value {
                 Some(QueryValue::Cursor(cursor)) => {
-                    return materialize_cursor_cell(
+                    materialize_cursor_cell(
                         cx,
                         inner,
-                        oracle_type,
+                        oracle_type_name(meta),
                         &cursor,
                         opts,
                         serialize_opts,
                         limits,
                         depth,
                     )
-                    .await;
-                }
-                Some(QueryValue::Object(value)) => {
-                    OracleCell::structured(oracle_type, structured_object_marker(&value))
+                    .await
                 }
                 Some(QueryValue::Lob(value)) => {
                     let lob_limits = LobReadLimits::from(serialize_opts);
@@ -4926,31 +4867,10 @@ mod driver {
                             data: Some(prefetched.clone()),
                         })
                     };
-                    return materialize_lob_cell(oracle_type, &value, lob_limits, &mut read_lob);
+                    materialize_lob_cell(oracle_type_name(meta), &value, lob_limits, &mut read_lob)
                 }
-                Some(QueryValue::Vector(value)) => OracleCell::structured(
-                    oracle_type,
-                    structured_vector_with_caps(&value, serialize_opts.structured_decode_caps),
-                ),
-                Some(QueryValue::Json(value)) => OracleCell::structured(
-                    oracle_type,
-                    structured_json_value(&value, serialize_opts.structured_decode_caps),
-                ),
-                Some(QueryValue::Array(values)) => OracleCell::structured(
-                    oracle_type,
-                    structured_array_with_caps(&values, serialize_opts.structured_decode_caps),
-                ),
-                // `QueryValue` is `#[non_exhaustive]` as of driver 0.5.x. Every wire
-                // value kind that exists today is handled explicitly above; this arm
-                // fails SAFE on any future kind with a clearly-marked, non-silent
-                // placeholder — never a silent wrong value (cf. the NUMBER→string
-                // invariant). Unreachable against the current driver.
-                Some(value) => OracleCell::structured(
-                    oracle_type,
-                    structured_query_value_with_caps(&value, serialize_opts.structured_decode_caps),
-                ),
-            };
-            Ok(cell)
+                scalar => owned_value_to_cell(meta, scalar, serialize_opts),
+            }
         })
     }
 
@@ -5291,6 +5211,35 @@ mod driver {
                         "offset_minutes": offset_minutes
                     }),
                 )
+            }
+            QueryValue::TimestampTzRegion {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                nanosecond,
+                ..
+            } => {
+                if let Err(marker) = budget.enter("TimestampTzRegion", depth) {
+                    return marker;
+                }
+                let value = match format_region_utc(
+                    *year,
+                    *month,
+                    *day,
+                    *hour,
+                    *minute,
+                    *second,
+                    *nanosecond,
+                ) {
+                    Ok(utc) => json!({ "kind": "timestamp_tz", "value": utc }),
+                    Err(_) => json!({ "kind": "unsupported", "unsupported": "oracle_value",
+                        "oracle_value_kind": "TimestampTzRegion", "value": null,
+                        "warning": "invalid TIMESTAMP WITH TIME ZONE components" }),
+                };
+                budget.check_bytes("TimestampTzRegion", value)
             }
             QueryValue::Vector(vector) => structured_vector_with_budget(vector, budget, depth),
             QueryValue::Json(value) => {
@@ -7560,6 +7509,43 @@ mod driver {
         }
 
         #[test]
+        fn named_region_tstz_preserves_utc_in_scalar_and_nested_values() {
+            use oraclemcp_driver_cx::protocol::thin::OracleTimeZoneRegion;
+            let value = QueryValue::TimestampTzRegion {
+                year: 2020,
+                month: 3,
+                day: 8,
+                hour: 7,
+                minute: 1,
+                second: 0,
+                nanosecond: 123_000_000,
+                region: OracleTimeZoneRegion::from_id(100).unwrap(),
+            };
+            let options = SerializeOptions::default();
+            let cell = owned_value_to_cell(
+                &ColumnMetadata::new("V", ORA_TYPE_NUM_TIMESTAMP_TZ),
+                Some(value.clone()),
+                &options,
+            )
+            .unwrap();
+            let utc = "2020-03-08T07:01:00.123000000Z";
+            assert_eq!(cell.text(), Some(utc));
+            assert_eq!(
+                structured_query_value_with_caps(&value, options.structured_decode_caps),
+                json!({ "kind": "timestamp_tz", "value": utc })
+            );
+        }
+
+        #[test]
+        fn named_region_tstz_unknown_id_returns_typed_refusal() {
+            use oraclemcp_driver_cx::protocol::thin::OracleTimeZoneRegion;
+            let error = OracleTimeZoneRegion::from_id(8191).unwrap_err();
+            let error = driver_query_error(error.into(), &OracleConnectOptions::default(), None);
+            assert!(matches!(error, DbError::UnsupportedFeature(detail)
+                if detail == "unknown TIMESTAMP WITH TIME ZONE region ID"));
+        }
+
+        #[test]
         fn timestamp_tz_projection_converts_utc_fields_to_display_wall_clock() {
             // Every input is a UTC wire instant. Expected wall clocks were
             // calculated independently, including the two America/New_York
@@ -7648,6 +7634,27 @@ mod driver {
                 "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{nanosecond:09}"
             )
         }
+    }
+
+    // Named-region values carry UTC fields. The driver validates the region ID
+    // but does not resolve its local offset for this instant.
+    fn format_region_utc(
+        year: i32,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+        nanosecond: u32,
+    ) -> Result<String, DbError> {
+        let utc = timestamp_tz_wall_clock(year, month, day, hour, minute, second, nanosecond, 0)
+            .ok_or_else(|| DbError::Query("invalid TIMESTAMP WITH TIME ZONE value".into()))?;
+        let precision = if nanosecond == 0 {
+            chrono::SecondsFormat::Secs
+        } else {
+            chrono::SecondsFormat::Nanos
+        };
+        Ok(utc.and_utc().to_rfc3339_opts(precision, true))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7895,6 +7902,15 @@ mod driver {
         // The pinned driver reports several malformed TTC/TNS replies as
         // reusable; discard the session so recovery can use a fresh socket.
         let lost = err.is_connection_lost() || is_protocol_desync(&err);
+        if !lost
+            && let oraclemcp_driver_cx::Error::Protocol(
+                oraclemcp_driver_cx::protocol::ProtocolError::UnsupportedFeature(
+                    feature @ "unknown TIMESTAMP WITH TIME ZONE region ID",
+                ),
+            ) = &err
+        {
+            return DbError::UnsupportedFeature((*feature).into());
+        }
         let detail = sanitize_driver_error(err, opts);
         let message = match context {
             Some(context) => format!("{context}: {detail}"),
