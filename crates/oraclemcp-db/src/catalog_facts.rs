@@ -389,15 +389,33 @@ fn verified_closure_source_text(
     Ok(source)
 }
 
+/// Read each exact, VALID local target (owner, name and object ID) of a private
+/// synonym, in resolution order. The last target must be an unambiguous TABLE.
+pub async fn private_table_synonym_chain(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    owner: &str,
+    name: &str,
+    object_id: u64,
+) -> Result<Vec<(String, String, i64)>, Revalidation> {
+    synonym_chain(cx, conn, owner, name, Some(object_id)).await
+}
+
 async fn synonym_chain(
     cx: &Cx,
     conn: &dyn OracleConnection,
     owner: &str,
     name: &str,
+    mut private_synonym_id: Option<u64>,
 ) -> Result<Vec<(String, String, i64)>, Revalidation> {
     let (mut owner, mut name) = (owner.to_owned(), name.to_owned());
     let mut chain = Vec::new();
     loop {
+        if private_synonym_id.is_some() && owner == "PUBLIC" {
+            return Err(Revalidation::Unknown(
+                "public synonym in private table chain".into(),
+            ));
+        }
         if chain.len() >= 16 {
             return Err(Revalidation::Unknown("synonym chain cap exhausted".into()));
         }
@@ -409,6 +427,14 @@ async fn synonym_chain(
         )
         .await?;
         let row = exactly_one(&rows, "synonym binding")?;
+        if let Some(expected) = private_synonym_id
+            && (expected == 0
+                || row.parse_i64("OBJECT_ID").and_then(|id| id.try_into().ok()) != Some(expected))
+        {
+            return Err(Revalidation::Unknown(
+                "private synonym object identity changed".into(),
+            ));
+        }
         if row.text("OWNER") != Some(&owner)
             || row.text("SYNONYM_NAME") != Some(&name)
             || row.text("STATUS") != Some("VALID")
@@ -466,8 +492,16 @@ async fn synonym_chain(
         }
         chain.push((owner.clone(), name.clone(), id));
         if object.text("OBJECT_TYPE") != Some("SYNONYM") {
+            if private_synonym_id.is_some()
+                && (owner == "PUBLIC" || object.text("OBJECT_TYPE") != Some("TABLE"))
+            {
+                return Err(Revalidation::Unknown(
+                    "private synonym target is not a local table".into(),
+                ));
+            }
             return Ok(chain);
         }
+        private_synonym_id = private_synonym_id.map(|_| id as u64);
     }
 }
 
@@ -664,6 +698,7 @@ pub async fn extract_closure_facts(
                     conn,
                     &required_text(&row, "REFERENCED_OWNER", "synonym")?,
                     &required_text(&row, "REFERENCED_NAME", "synonym")?,
+                    None,
                 )
                 .await?
             } else {

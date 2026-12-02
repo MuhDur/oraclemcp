@@ -1,6 +1,68 @@
 use super::*;
 
 #[test]
+fn custom_tool_write_through_private_synonym_checks_the_physical_table() {
+    let source = |kind: &str, text: &str| MutationRoutineSource {
+        use_context: MutationRoutineUse::CustomToolCall,
+        owner: "APP".into(),
+        name: "PKG".into(),
+        object_type: kind.into(),
+        member: (kind == "PACKAGE BODY").then(|| "W".into()),
+        subprogram_id: (kind == "PACKAGE BODY").then_some(1),
+        object_id: if kind == "PACKAGE BODY" { 2 } else { 1 },
+        last_ddl_time: "2026-01-01T00:00:00".into(),
+        compiler_settings: Default::default(),
+        expression_columns: Default::default(),
+        expression_storage_type: None,
+        source: text.into(),
+        source_sha256: digest(text.as_bytes()),
+        source_line_count: 1,
+    };
+    let body = source(
+        "PACKAGE BODY",
+        "PACKAGE BODY PKG IS PROCEDURE W IS BEGIN UPDATE APP.NICK SET ID=1; END W; END PKG;",
+    );
+    let spec = source(
+        "PACKAGE",
+        "PACKAGE PKG AUTHID DEFINER IS PROCEDURE W; END PKG;",
+    );
+    let dependency = |name: &str, kind: &str, id| Dependency {
+        from_owner: "APP".into(),
+        from_name: "PKG".into(),
+        from_type: "PACKAGE BODY".into(),
+        owner: "APP".into(),
+        name: name.into(),
+        object_type: kind.into(),
+        object_id: id,
+        last_ddl_time: "2026-01-01T00:00:00".into(),
+        dependency_type: "HARD".into(),
+        synonym_chain: Vec::new(),
+    };
+    let mut alias = dependency("NICK", "SYNONYM", 77);
+    alias.synonym_chain.push(("APP".into(), "FIRST".into(), 78));
+    let sources = Sources {
+        root: body.clone(),
+        members: vec![body, spec],
+        dependencies: vec![alias, dependency("FIRST", "TABLE", 78)],
+        sql_columns: Default::default(),
+        bodyless_specs: Vec::new(),
+        synthetic: false,
+    };
+    let analysis = analyze_for_call(&sources, Some(&[])).unwrap();
+    let writes = mutations(&sources, &analysis.run, &analysis.closure).unwrap();
+    assert_eq!(writes.len(), 1);
+    let target = &writes[0].target;
+    assert_eq!(
+        (
+            target.owner.as_str(),
+            target.name.as_str(),
+            target.identity.object_id
+        ),
+        ("APP", "FIRST", 78)
+    );
+}
+
+#[test]
 fn generated_expression_identity_reaches_the_engine_effect_proof() {
     let text = r#""ID" + 1"#;
     let expression = MutationRoutineSource {

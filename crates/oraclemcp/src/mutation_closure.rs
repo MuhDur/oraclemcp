@@ -107,6 +107,8 @@ struct Dependency {
     object_id: u64,
     last_ddl_time: String,
     dependency_type: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    synonym_chain: Vec<(String, String, i64)>,
 }
 
 struct Sources {
@@ -251,6 +253,7 @@ async fn dependencies(
                 .ok_or(Unknown::CatalogIncomplete)?,
             last_ddl_time: required(row, "TARGET_LAST_DDL_TIME")?.into(),
             dependency_type: required(row, "DEPENDENCY_TYPE")?.into(),
+            synonym_chain: Vec::new(),
         });
     }
     Ok(result)
@@ -398,7 +401,21 @@ async fn load_sources(
         if rows > 16_384 {
             return Err(Unknown::ClosureCapExhausted);
         }
-        for dependency in current {
+        // Only a separate, validated TABLE row from this very unit (including
+        // spec vs body) can vouch for a synonym's physical effect target.
+        let mut direct_tables = BTreeMap::new();
+        if current.iter().any(|dep| dep.object_type == "SYNONYM") {
+            if input.use_context != MutationRoutineUse::CustomToolCall {
+                return Err(Unknown::UnsupportedMechanism);
+            }
+            for table in current.iter().filter(|dep| dep.object_type == "TABLE") {
+                direct_tables
+                    .entry((table.owner.clone(), table.name.clone()))
+                    .and_modify(|id| *id = None)
+                    .or_insert(Some(table.object_id));
+            }
+        }
+        for mut dependency in current {
             if !simple(&dependency.owner) || !simple(&dependency.name) {
                 return Err(Unknown::UnsupportedMechanism);
             }
@@ -423,6 +440,28 @@ async fn load_sources(
                 }
                 "PACKAGE" | "PACKAGE BODY" => Some("PACKAGE BODY"),
                 "TABLE" | "VIEW" | "SEQUENCE" => None,
+                "SYNONYM" => {
+                    let chain = oraclemcp_db::catalog_facts::private_table_synonym_chain(
+                        cx,
+                        conn,
+                        &dependency.owner,
+                        &dependency.name,
+                        dependency.object_id,
+                    )
+                    .await
+                    .map_err(|_| Unknown::CatalogIncomplete)?;
+                    let (owner, name, id) = chain.last().ok_or(Unknown::CatalogIncomplete)?;
+                    let id = u64::try_from(*id).map_err(|_| Unknown::CatalogIncomplete)?;
+                    if direct_tables.get(&(owner.clone(), name.clone())) != Some(&Some(id)) {
+                        return Err(Unknown::IdentityMismatch);
+                    }
+                    rows += chain.len();
+                    if rows > MAX_MUTATION_TOTAL_ROWS {
+                        return Err(Unknown::ClosureCapExhausted);
+                    }
+                    dependency.synonym_chain = chain;
+                    None
+                }
                 _ => return Err(Unknown::UnsupportedMechanism),
             };
             if let Some(kind) = source_kind
@@ -686,6 +725,22 @@ fn catalog(sources: &Sources) -> Result<plsql_catalog::CatalogSnapshot, Unknown>
         builder
             .apply_row(CatalogRowSet::Dependencies, &row)
             .map_err(|_| Unknown::CatalogIncomplete)?;
+        let mut alias = (&dependency.owner, &dependency.name);
+        for (owner, name, _) in &dependency.synonym_chain {
+            let mut row = plsql_catalog::OracleRow::default();
+            for (column, value) in [
+                ("OWNER", alias.0),
+                ("SYNONYM_NAME", alias.1),
+                ("TABLE_OWNER", owner),
+                ("TABLE_NAME", name),
+            ] {
+                row.insert(column, "VARCHAR2", Some(value.clone()));
+            }
+            builder
+                .apply_row(CatalogRowSet::Synonyms, &row)
+                .map_err(|_| Unknown::CatalogIncomplete)?;
+            alias = (owner, name);
+        }
     }
     builder.finish().map_err(|_| Unknown::CatalogIncomplete)
 }
@@ -1320,11 +1375,14 @@ fn mutations(
             .split('.')
             .next()
             .ok_or(Unknown::IdentityMismatch)?;
-        let candidates: Vec<_> = sources
+        let mut candidates: Vec<_> = sources
             .dependencies
             .iter()
             .filter(|dependency| {
-                if !matches!(dependency.object_type.as_str(), "TABLE" | "VIEW") {
+                if !matches!(
+                    dependency.object_type.as_str(),
+                    "TABLE" | "VIEW" | "SYNONYM"
+                ) {
                     return false;
                 }
                 if target.contains('.') {
@@ -1334,24 +1392,62 @@ fn mutations(
                 }
             })
             .collect();
-        let preferred: Vec<_> = candidates
-            .iter()
-            .copied()
-            .filter(|dependency| dependency.owner == caller_owner)
-            .collect();
-        let candidate_set = if preferred.is_empty() {
-            &candidates
-        } else {
-            &preferred
-        };
-        let identities: BTreeSet<_> = candidate_set
-            .iter()
-            .map(|dependency| (&dependency.owner, &dependency.name, dependency.object_id))
-            .collect();
+        let qualified = target.contains('.');
+        if candidates.iter().any(|dep| dep.object_type == "SYNONYM") {
+            // Package member IDs omit their schema. analyze_for_call requires
+            // every loaded member to have the same owner for these calls.
+            let caller = from.logical_id.as_str();
+            let unit = run
+                .invocation_index
+                .units
+                .get(caller)
+                .ok_or(Unknown::EffectProofUnavailable)?;
+            let caller = caller.split_once('#').map_or(caller, |(name, _)| name);
+            candidates.retain(|dep| {
+                let same_unit = match unit.package.as_deref() {
+                    Some(package) => {
+                        dep.from_owner == sources.root.owner
+                            && dep.from_type == "PACKAGE BODY"
+                            && dep.from_name == package
+                    }
+                    None => caller == format!("{}.{}", dep.from_owner, dep.from_name),
+                };
+                same_unit && (qualified || dep.owner == dep.from_owner)
+            });
+        } else if candidates.iter().any(|dep| dep.owner == caller_owner) {
+            candidates.retain(|dep| dep.owner == caller_owner);
+        }
+        let mut identities = BTreeMap::new();
+        for candidate in candidates {
+            // Feed the physical table to the existing mutation/callback proof.
+            let physical = match candidate.synonym_chain.last() {
+                None => candidate,
+                Some((owner, name, id)) => sources
+                    .dependencies
+                    .iter()
+                    .find(|table| {
+                        table.from_owner == candidate.from_owner
+                            && table.from_name == candidate.from_name
+                            && table.from_type == candidate.from_type
+                            && table.object_type == "TABLE"
+                            && table.owner == *owner
+                            && table.name == *name
+                            && Some(table.object_id) == u64::try_from(*id).ok()
+                    })
+                    .ok_or(Unknown::IdentityMismatch)?,
+            };
+            identities.insert(
+                (&physical.owner, &physical.name, physical.object_id),
+                physical,
+            );
+        }
         if identities.len() != 1 {
             return Err(Unknown::EffectProofUnavailable);
         }
-        let dependency = candidate_set[0];
+        let dependency = identities
+            .into_values()
+            .next()
+            .ok_or(Unknown::EffectProofUnavailable)?;
         if dependency.object_type != "TABLE" {
             return Err(Unknown::UnsupportedMechanism);
         }

@@ -14,6 +14,38 @@ enum Change {
     Denied,
     Synonym,
     Repoint,
+    NewHop,
+    RemoteSynonym,
+    PublicSynonym,
+    PublicHop,
+    AmbiguousTarget,
+    MissingTable,
+    OtherUnitTable,
+    WrongTableId,
+    WrongTargetType,
+    Cycle,
+}
+
+impl Change {
+    fn has_synonym(self) -> bool {
+        !matches!(
+            self,
+            Self::None | Self::Invalid | Self::Source | Self::Denied
+        )
+    }
+}
+
+fn dependency(owner: &str, name: &str, kind: &str, id: &str) -> OracleRow {
+    row(&[
+        ("REFERENCED_OWNER", Some(owner)),
+        ("REFERENCED_NAME", Some(name)),
+        ("REFERENCED_TYPE", Some(kind)),
+        ("REFERENCED_LINK_NAME", None),
+        ("DEPENDENCY_TYPE", Some("HARD")),
+        ("TARGET_OBJECT_ID", Some(id)),
+        ("TARGET_LAST_DDL_TIME", Some("2026-01-01T00:00:00")),
+        ("TARGET_STATUS", Some("VALID")),
+    ])
 }
 
 #[derive(Default)]
@@ -132,6 +164,8 @@ impl OracleConnection for Wire {
             CatalogQueryId::ClosureSource => {
                 let body = if change == Change::Source {
                     "PACKAGE BODY PKG IS FUNCTION INC(PX NUMBER) RETURN NUMBER IS BEGIN RETURN PX+2; END; END;"
+                } else if change.has_synonym() {
+                    "PACKAGE BODY PKG IS FUNCTION INC(PX NUMBER) RETURN NUMBER IS v NICK.ID%TYPE; BEGIN v := PX; RETURN v+1; END; END;"
                 } else {
                     "PACKAGE BODY PKG IS FUNCTION INC(PX NUMBER) RETURN NUMBER IS BEGIN RETURN PX+1; END; END;"
                 };
@@ -163,48 +197,105 @@ impl OracleConnection for Wire {
                 })
                 .collect(),
             CatalogQueryId::ClosureDependencies
-                if matches!(change, Change::Synonym | Change::Repoint)
-                    && bind(2) == "PACKAGE BODY" =>
+                if change.has_synonym() && bind(2) == "PACKAGE BODY" =>
             {
-                vec![row(&[
-                    ("REFERENCED_OWNER", Some("APP")),
-                    ("REFERENCED_NAME", Some("NICK")),
-                    ("REFERENCED_TYPE", Some("SYNONYM")),
-                    ("REFERENCED_LINK_NAME", None),
-                    ("DEPENDENCY_TYPE", Some("HARD")),
-                    ("TARGET_OBJECT_ID", Some("77")),
-                    ("TARGET_LAST_DDL_TIME", Some("2026-01-01T00:00:00")),
-                    ("TARGET_STATUS", Some("VALID")),
-                ])]
+                let owner = if change == Change::PublicSynonym {
+                    "PUBLIC"
+                } else {
+                    "APP"
+                };
+                let mut deps = vec![
+                    dependency(owner, "NICK", "SYNONYM", "77"),
+                    dependency("APP", "SECOND", "TABLE", "79"),
+                ];
+                if !matches!(change, Change::MissingTable | Change::OtherUnitTable) {
+                    deps.push(dependency(
+                        "APP",
+                        "FIRST",
+                        "TABLE",
+                        if change == Change::WrongTableId {
+                            "80"
+                        } else {
+                            "78"
+                        },
+                    ));
+                }
+                deps
             }
-            CatalogQueryId::Synonyms if bind(0) == "APP" && bind(1) == "NICK" => vec![row(&[
-                ("OWNER", Some("APP")),
-                ("SYNONYM_NAME", Some("NICK")),
-                ("TABLE_OWNER", Some("APP")),
-                (
-                    "TABLE_NAME",
-                    Some(if change == Change::Repoint {
-                        "SECOND"
-                    } else {
-                        "FIRST"
-                    }),
-                ),
-                ("DB_LINK", None),
-                ("STATUS", Some("VALID")),
-            ])],
-            CatalogQueryId::Objects
-                if bind(0) == "APP" && ["FIRST", "SECOND"].contains(&bind(1)) =>
+            CatalogQueryId::ClosureDependencies
+                if change == Change::OtherUnitTable && bind(2) == "PACKAGE" =>
+            {
+                vec![dependency("APP", "FIRST", "TABLE", "78")]
+            }
+            CatalogQueryId::Synonyms
+                if change.has_synonym() && ["NICK", "HOP"].contains(&bind(1)) =>
             {
                 vec![row(&[
-                    ("OWNER", Some("APP")),
-                    ("OBJECT_NAME", Some(bind(1))),
-                    ("OBJECT_TYPE", Some("TABLE")),
+                    ("OWNER", Some(bind(0))),
+                    ("SYNONYM_NAME", Some(bind(1))),
                     (
                         "OBJECT_ID",
-                        Some(if bind(1) == "FIRST" { "78" } else { "79" }),
+                        Some(if bind(1) == "NICK" {
+                            "77"
+                        } else if change == Change::NewHop {
+                            "81"
+                        } else {
+                            "80"
+                        }),
+                    ),
+                    (
+                        "TABLE_OWNER",
+                        Some(if change == Change::PublicHop && bind(1) == "NICK" {
+                            "PUBLIC"
+                        } else {
+                            "APP"
+                        }),
+                    ),
+                    (
+                        "TABLE_NAME",
+                        Some(match (bind(1), change) {
+                            ("NICK", _) | (_, Change::Cycle) => "HOP",
+                            (_, Change::Repoint) => "SECOND",
+                            _ => "FIRST",
+                        }),
+                    ),
+                    (
+                        "DB_LINK",
+                        (change == Change::RemoteSynonym && bind(1) == "HOP").then_some("REMOTE"),
                     ),
                     ("STATUS", Some("VALID")),
                 ])]
+            }
+            CatalogQueryId::Objects
+                if change.has_synonym() && ["FIRST", "SECOND", "HOP"].contains(&bind(1)) =>
+            {
+                let object = row(&[
+                    ("OWNER", Some(bind(0))),
+                    ("OBJECT_NAME", Some(bind(1))),
+                    (
+                        "OBJECT_TYPE",
+                        Some(match bind(1) {
+                            "HOP" => "SYNONYM",
+                            "FIRST" if change == Change::WrongTargetType => "VIEW",
+                            _ => "TABLE",
+                        }),
+                    ),
+                    (
+                        "OBJECT_ID",
+                        Some(match bind(1) {
+                            "FIRST" => "78",
+                            "SECOND" => "79",
+                            _ if change == Change::NewHop => "81",
+                            _ => "80",
+                        }),
+                    ),
+                    ("STATUS", Some("VALID")),
+                ]);
+                if change == Change::AmbiguousTarget && bind(1) == "FIRST" {
+                    vec![object.clone(), object]
+                } else {
+                    vec![object]
+                }
             }
             _ => Vec::new(),
         })
@@ -249,7 +340,16 @@ impl Activated {
     }
 
     async fn with_declared_level(cx: &Cx, declared_level: Option<OperatingLevel>) -> Self {
+        Self::with_dictionary(cx, declared_level, Change::None).await
+    }
+
+    async fn with_dictionary(
+        cx: &Cx,
+        declared_level: Option<OperatingLevel>,
+        change: Change,
+    ) -> Self {
         let fixture = Arc::new(Fixture::default());
+        *fixture.change.lock().unwrap() = change;
         let wire = Wire(fixture.clone());
         let mut def = signed_definition().definition().clone();
         def.declared_level = declared_level.map(|level| level.as_str().to_owned());
@@ -445,31 +545,12 @@ fn audit_entry_carries_closure_hash() {
 
 async fn check_drift(change: Change, expected: CustomToolQuarantine) {
     let cx = Cx::current().unwrap();
-    let a = Activated::new(&cx).await;
-    if change == Change::Repoint {
-        // Initial engine activation with a synonym belongs to mg1vn. Supply its
-        // activation-time graph snapshot through the same bounded fact reader.
-        *a.fixture.change.lock().unwrap() = Change::Synonym;
-        let mut state = a.dispatcher.state.lock(&cx).await.unwrap();
-        let plan = state
-            .custom_catalog
-            .package_plans
-            .get_mut("app_increment")
-            .unwrap()
-            .as_mut()
-            .unwrap();
-        let (closure, baseline) = plan.catalog_facts.as_mut().unwrap();
-        *baseline =
-            oraclemcp_db::extract_closure_facts(&cx, &Wire(a.fixture.clone()), closure, None)
-                .await
-                .unwrap();
-        assert!(
-            baseline
-                .dependencies
-                .iter()
-                .any(|d| !d.synonym_chain.is_empty())
-        );
-    }
+    let initial = if change == Change::Repoint {
+        Change::Synonym
+    } else {
+        Change::None
+    };
+    let a = Activated::with_dictionary(&cx, None, initial).await;
     *a.fixture.change.lock().unwrap() = change;
     let err = a.call(&cx).await.unwrap_err();
     assert_eq!(err.error_class, ErrorClass::CustomToolQuarantined);
@@ -542,6 +623,239 @@ fn recheck_repointed_synonym_quarantines() {
             component: ClosureComponent::Dependency,
         },
     ));
+}
+
+#[test]
+fn private_table_synonym_runs_and_signs_every_hop() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let active = Activated::with_dictionary(&cx, None, Change::Synonym).await;
+        assert_eq!(active.call(&cx).await.unwrap()["rows"][0]["result"], "42");
+        assert_eq!(active.fixture.calls.load(Ordering::SeqCst), 1);
+        for change in [Change::NewHop, Change::Repoint] {
+            let changed = Activated::with_dictionary(&cx, None, change).await;
+            assert_ne!(
+                active.hash, changed.hash,
+                "signed chain did not bind {change:?}"
+            );
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires a disposable local Oracle schema with CREATE TABLE, SYNONYM and PROCEDURE"]
+fn native_private_table_synonym_activates_and_repoint_quarantines() {
+    use oraclemcp_audit::MemoryAuditSink;
+    use oraclemcp_db::{OracleConnectOptions, RustOracleConnection};
+    let options = OracleConnectOptions {
+        connect_string: std::env::var("ORACLEMCP_TEST_DSN").unwrap(),
+        username: Some(std::env::var("ORACLEMCP_TEST_USER").unwrap()),
+        password: Some(std::env::var("ORACLEMCP_TEST_PASSWORD").unwrap()),
+        call_timeout: Some(Duration::from_secs(20)),
+        ..Default::default()
+    };
+    assert!(
+        options.connect_string.starts_with("localhost:")
+            || options.connect_string.starts_with("127.0.0.1:")
+    );
+    let reactor = asupersync::runtime::reactor::create_reactor().unwrap();
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .with_reactor(reactor)
+        .build()
+        .unwrap();
+    let case = async move {
+        let cx = Cx::current().unwrap();
+        let setup = RustOracleConnection::connect(&cx, options.clone())
+            .await
+            .unwrap();
+        let owner = setup.describe(&cx).await.unwrap().session_user.unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros();
+        let first = format!("OMCP_SA_{nonce:X}");
+        let second = format!("OMCP_SB_{nonce:X}");
+        let nick = format!("OMCP_SN_{nonce:X}");
+        let pkg = format!("OMCP_SP_{nonce:X}");
+        let mut cleanup = Vec::new();
+        let check = async {
+            for (create, drop) in [
+                (
+                    format!("CREATE TABLE {first}(ID NUMBER)"),
+                    format!("DROP TABLE {first} PURGE"),
+                ),
+                (
+                    format!("CREATE TABLE {second}(ID NUMBER)"),
+                    format!("DROP TABLE {second} PURGE"),
+                ),
+                (
+                    format!("CREATE SYNONYM {nick} FOR {first}"),
+                    format!("DROP SYNONYM {nick}"),
+                ),
+                (
+                    format!(
+                        "CREATE PACKAGE {pkg} AUTHID DEFINER AS FUNCTION F RETURN NUMBER; END;"
+                    ),
+                    format!("DROP PACKAGE {pkg}"),
+                ),
+            ] {
+                setup
+                    .execute(&cx, &create, &[])
+                    .await
+                    .map_err(|e| e.to_string())?;
+                cleanup.push(drop);
+            }
+            let body = format!(
+                "CREATE PACKAGE BODY {pkg} AS FUNCTION F RETURN NUMBER IS \
+                v {nick}.ID%TYPE; a {first}.ID%TYPE; b {second}.ID%TYPE; \
+                BEGIN v := 40; a := 1; b := 1; RETURN v+a+b; END; END;"
+            );
+            setup
+                .execute(&cx, &body, &[])
+                .await
+                .map_err(|e| e.to_string())?;
+            let tool = "local_synonym_probe";
+            let signed =
+                guard_native_signed(&cx, &setup, &owner, &pkg, "F", tool, Some("NUMBER")).await?;
+            let calls = Arc::new(SyncMutex::new(Vec::new()));
+            let conn = ObservedNativeConnection {
+                inner: RustOracleConnection::connect(&cx, options)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                calls: calls.clone(),
+                closes: Default::default(),
+            };
+            let dispatcher = OracleDispatcher::new_with_profile(Box::new(conn), Some("lab".into()))
+                .with_auditor(Arc::new(Auditor::new(
+                    Box::new(MemoryAuditSink::new()),
+                    SigningKey::new("synonym", vec![5; 32]).unwrap(),
+                )));
+            dispatcher.state.lock(&cx).await.unwrap().custom_catalog =
+                ActiveCustomCatalog::new(1, CustomToolCatalog::with_pending(vec![], vec![signed]));
+            let visible = async || {
+                Ok::<_, String>(
+                    dispatcher
+                        .surface_state_with_cx(
+                            &cx,
+                            DispatchContext::default(),
+                            McpSurfaceDetail::LevelOnly,
+                        )
+                        .await
+                        .map_err(|e| e.message)?
+                        .custom_catalog
+                        .tools
+                        .iter()
+                        .any(|d| d.name == tool),
+                )
+            };
+            if !visible().await? {
+                return Err("synonym-dependent package was not activated".into());
+            }
+            {
+                let state = dispatcher.state.lock(&cx).await.unwrap();
+                let (_, facts) = state.custom_catalog.package_plans[tool]
+                    .as_ref()
+                    .map_err(|e| e.message.clone())?
+                    .catalog_facts
+                    .as_ref()
+                    .unwrap();
+                if !facts.dependencies.iter().any(|dep| {
+                    dep.name == nick
+                        && dep
+                            .synonym_chain
+                            .last()
+                            .is_some_and(|(o, n, _)| o == &owner && n == &first)
+                }) {
+                    return Err("activated package has no synonym-to-table fact".into());
+                }
+            }
+            let value = native_dispatch(&dispatcher, &cx, tool, json!({})).await?;
+            if value["rows"][0]["result"] != "42" || calls.lock().unwrap().len() != 1 {
+                return Err(format!("expected one call returning 42: {value}"));
+            }
+            setup
+                .execute(
+                    &cx,
+                    &format!("CREATE OR REPLACE SYNONYM {nick} FOR {second}"),
+                    &[],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let call = ToolDispatch::dispatch(
+                &dispatcher,
+                &cx,
+                DispatchContext::default(),
+                tool,
+                json!({}),
+            )
+            .await;
+            if !matches!(call, Outcome::Err(ref e) if e.error_class == ErrorClass::CustomToolQuarantined && e.statement_outcome == Some(StatementOutcome::NotStarted))
+                || visible().await?
+                || calls.lock().unwrap().len() != 1
+            {
+                return Err(format!(
+                    "repoint failed to quarantine before calling: {call:?}"
+                ));
+            }
+            Ok(())
+        };
+        let result: Result<(), String> = Box::pin(check).await;
+        for drop in cleanup.iter().rev() {
+            setup.execute(&cx, drop, &[]).await.unwrap();
+        }
+        setup.close(&cx).await.unwrap();
+        result.unwrap();
+    };
+    runtime.block_on(Box::pin(case));
+}
+
+#[test]
+fn private_table_synonym_refuses_unproven_activation() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let active = Activated::with_dictionary(&cx, None, Change::Synonym).await;
+        for change in [
+            Change::PublicSynonym,
+            Change::PublicHop,
+            Change::RemoteSynonym,
+            Change::Cycle,
+            Change::AmbiguousTarget,
+            Change::MissingTable,
+            Change::OtherUnitTable,
+            Change::WrongTableId,
+            Change::WrongTargetType,
+        ] {
+            *active.fixture.change.lock().unwrap() = change;
+            let lane = active.new_lane(&cx).await;
+            let surface = lane
+                .surface_state_with_cx(&cx, DispatchContext::default(), McpSurfaceDetail::LevelOnly)
+                .await
+                .unwrap();
+            assert!(
+                !surface
+                    .custom_catalog
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == "app_increment"),
+                "{change:?}"
+            );
+            let state = lane.state.lock(&cx).await.unwrap();
+            let error = state.custom_catalog.package_plans["app_increment"]
+                .as_ref()
+                .unwrap_err();
+            assert_eq!(
+                error.error_class,
+                ErrorClass::ForbiddenStatement,
+                "{change:?}"
+            );
+            assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+            assert!(
+                error.message.starts_with("CUSTOM_TOOL_CLOSURE_UNPROVEN:"),
+                "{change:?}: {error:?}"
+            );
+        }
+        assert_eq!(active.fixture.calls.load(Ordering::SeqCst), 0);
+    });
 }
 
 #[test]
