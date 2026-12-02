@@ -1853,6 +1853,37 @@ require_security_feature_evidence = true
     return audience
 
 
+def edition_registry_tools(binary, transport, env, lane, dsn, fixture_id, normal):
+    """Read the gated descriptor without changing the profile or state of the case client."""
+    tool = "oracle_change_request"
+    require(tool not in normal, f"{tool} advertised by the opt-out profile")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        config = root / "profiles.toml"
+        port = pick_port()
+        audience = write_lab_config(config, lane, dsn, port)
+        profile = lane + "_edition_registry"
+        with config.open("a") as out:
+            out.write(f'\n[[profiles]]\nname = "{profile}"\nbase = "{lane}"\n'
+                      'max_level = "DDL"\nedition_change_requests = true\n')
+            if fixture_id:
+                out.write(f'username = "W4O_{fixture_id}"\ncredential_ref = "env:W4_OWNER_PASSWORD"\n')
+        scoped_env = {**env, "ORACLEMCP_CONFIG": str(config), "XDG_STATE_HOME": str(root / "state")}
+        probe = None
+        try:
+            probe = (StdioClient(binary, profile, scoped_env) if transport == "stdio"
+                     else HttpClient(binary, profile, scoped_env, port, env["W4_OAUTH_SECRET"], audience))
+            initialize(probe)
+            enabled = list_tools(probe)
+            require(tool in enabled, f"{tool} absent from the edition-enabled profile")
+            return {**normal, tool: enabled[tool]}
+        except DriverError as error:
+            raise DriverError(f"{tool} registry preflight: {error}") from error
+        finally:
+            if probe is not None:
+                probe.close()
+
+
 def probe_capabilities(lane, settings, config):
     try:
         import oracledb
@@ -4630,7 +4661,9 @@ def _run_lane(args, output):
                 if check_coverage or (fixture_id and not args.contract_only):
                     document = json.loads(subprocess.check_output(
                         [str(binary), "--json", "robot-docs", "tools"], text=True))
-                    index = aliases.registry_index(sys.modules[__name__], discovered, document)
+                    documented = edition_registry_tools(
+                        binary, transport, client_env, args.lane, settings["dsn"], fixture_id, discovered)
+                    index = aliases.registry_index(sys.modules[__name__], documented, document)
                     if check_coverage:
                         verify_coverage({name: index.get(name, {}) for name in discovered}, family_cases,
                                         base / "coverage.json" if args.coverage_report else None)
@@ -6265,6 +6298,9 @@ def selftest():
          "transports": ["stdio"],
          "call": {"arguments": {"sql": "SELECT 1 FROM dual"},
                   "kill_served_session_user": "SYSTEM"}}, "selftest"))
+    rejected("edition_tool_advertised_on_opt_out_profile", lambda: edition_registry_tools(
+        None, "stdio", {}, "free23", "", None, {"oracle_change_request": {}}))
+
     rejected("foreign_killed_session_dml_target", lambda: validate_case(
         {**rejected_marker,
          "tool": "oracle_execute",
