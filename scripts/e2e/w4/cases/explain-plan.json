@@ -110,7 +110,7 @@
       {"tool": "oracle_set_session_level", "arguments": {"action": "drop"}, "expect": {"json_subset": {"session": {"current_level": "READ_ONLY"}}}},
       {"tool": "oracle_set_session_level", "arguments": {"level": "READ_WRITE"}, "expect": {"json_subset": {"confirmation": {}}}, "capture": {"elevation": "/confirmation/confirm"}},
       {"tool": "oracle_set_session_level", "arguments": {"level": "READ_WRITE", "execute": true, "confirm": "${cap:elevation}"}, "expect": {"json_subset": {"session": {"current_level": "READ_WRITE"}}}},
-      {"tool": "oracle_preview_sql", "arguments": {"sql": "UPDATE ${owner}.T_TYPES_${run_id} SET N_VAL = N_VAL WHERE ${owner}.FN_ODCI_${run_id}(ID) = 1"}, "expect": {"json_subset": {"impact": {"cost": {"status": "unavailable", "reason": "hard_parse_callbacks"}}}}},
+      {"tool": "oracle_preview_sql", "arguments": {"sql": "UPDATE ${owner}.T_TYPES_${run_id} SET N_VAL = N_VAL WHERE ${owner}.FN_ODCI_${run_id}(ID) = 1"}, "expect": {"json_subset": {"error_class": "IMPACT_DECISIVE_UNAVAILABLE", "statement_outcome": "not_started", "impact_decisive": {"field": "rows", "reason": "hard_parse_callbacks"}}}},
       {"tool": "oracle_explain_plan", "arguments": {"sql": "SELECT ID FROM ${owner}.T_TYPES_${run_id} WHERE ${owner}.FN_ODCI_${run_id}(ID) = 1", "allow_plan_table_write": true}, "expect": {"error_class": "FORBIDDEN_STATEMENT", "reason_code": "odci_stats_callback"}}
     ],
     "call": {"arguments": {"sql": "SELECT ID FROM ${owner}.T_TYPES_${run_id} WHERE ${owner}.FN_ODCI_${run_id}(ID) = 1", "max_query_cost": 1, "allow_plan_table_write": true}},

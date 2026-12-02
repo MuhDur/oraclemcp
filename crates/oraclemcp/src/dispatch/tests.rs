@@ -19621,6 +19621,90 @@ fn execute_returns_observed_rows() {
 }
 
 #[test]
+fn guarded_count_callback_predicate_refuses_preview_without_oracle_io() {
+    let state = Arc::new(ExecState::default());
+    let dispatcher = workspace_dispatcher(&state);
+    let error = dispatcher
+        .dispatch(
+            "oracle_preview_sql",
+            json!({
+                "sql":"UPDATE APP.T SET C=1 WHERE APP.SCORE(ID)=1"
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(error.error_class, ErrorClass::ImpactDecisiveUnavailable);
+    assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+    let detail = error.impact_decisive.unwrap();
+    assert_eq!(
+        (detail.field.as_str(), detail.reason.as_str()),
+        ("rows", "hard_parse_callbacks")
+    );
+    assert!(state.queried.lock().unwrap().is_empty());
+    assert!(state.executed.lock().unwrap().is_empty());
+    assert_eq!(state.describe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(state.commits.load(Ordering::SeqCst), 0);
+    assert_eq!(state.rollbacks.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn guarded_count_rechecks_optimizer_metadata_before_preview_and_apply() {
+    let state = Arc::new(ExecState::default());
+    let dispatcher = workspace_dispatcher(&state);
+    let sql = "DELETE FROM APP.T WHERE ID=1";
+    let preview = dispatcher
+        .dispatch("oracle_preview_sql", json!({"sql":sql}))
+        .unwrap();
+    let token = preview["execute_confirmation"]["confirm"].as_str().unwrap();
+    assert!(
+        state
+            .queried
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|q| q.contains("impact_probe") && q.contains("SELECT COUNT(*)"))
+    );
+    let associations = CatalogQueryId::HardParseAssociations.spec().sql;
+    for (tool, args, catalog) in [
+        (
+            "oracle_preview_sql",
+            json!({"sql":sql}),
+            Err(DbError::Query("ORA-01031: catalog unavailable".into())),
+        ),
+        (
+            "oracle_execute",
+            json!({"sql":sql,"confirm":token}),
+            Ok(vec![semantic_row(&[
+                ("STATSTYPE_SCHEMA", Some("APP")),
+                ("STATSTYPE_NAME", Some("STATS")),
+            ])]),
+        ),
+    ] {
+        state
+            .impact_catalog_reads
+            .lock()
+            .unwrap()
+            .insert(associations, catalog);
+        state.queried.lock().unwrap().clear();
+        let err = dispatcher.dispatch(tool, args).unwrap_err();
+        assert_eq!(err.error_class, ErrorClass::ImpactDecisiveUnavailable);
+        assert_eq!(err.statement_outcome, Some(StatementOutcome::NotStarted));
+        let detail = err.impact_decisive.unwrap();
+        assert_eq!(
+            (detail.field.as_str(), detail.reason.as_str()),
+            ("rows", "hard_parse_callbacks")
+        );
+        let queries = state.queried.lock().unwrap();
+        assert!(queries.iter().any(|q| q == associations));
+        assert!(
+            !queries
+                .iter()
+                .any(|q| q.contains("impact_probe") && q.contains("SELECT COUNT(*)"))
+        );
+        assert!(!executed_statements(&state).iter().any(|s| s.contains(sql)));
+    }
+}
+
+#[test]
 fn decisive_snapshot_rows_display_estimated_but_mint_and_drift_are_checked() {
     let state = Arc::new(ExecState::default());
     *state.impact_count.lock().unwrap() = Some(7);

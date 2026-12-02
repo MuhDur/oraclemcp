@@ -103,6 +103,52 @@ fn one_dml_statement(sql: &str) -> Result<sqlparser::ast::Statement, Unavailable
     Ok(statements.remove(0))
 }
 
+/// A user routine in the selection needs live name and statistics evidence.
+/// A guarded COUNT cannot use that routine as a probe of its own safety.
+fn count_predicate_needs_live_proof(statement: &sqlparser::ast::Statement) -> bool {
+    use sqlparser::ast::Statement;
+    let predicate = match statement {
+        Statement::Update(update) => update.selection.as_ref(),
+        Statement::Delete(delete) => delete.selection.as_ref(),
+        _ => None,
+    };
+    predicate.is_some_and(|expr| {
+        !matches!(oraclemcp_guard::hard_parse_user_calls(&expr.to_string()), Ok(calls) if calls.is_empty())
+    })
+}
+
+pub(super) fn preflight_count_predicate(sql: &str) -> Result<(), oraclemcp_error::ErrorEnvelope> {
+    use oraclemcp_guard::impact_binding::{DecisiveField, DecisiveRefusal, DecisiveRefusalReason};
+    let count_candidate = SqlPrefix::new(sql)
+        .word()
+        .ok()
+        .flatten()
+        .is_some_and(|verb| {
+            verb.eq_ignore_ascii_case("UPDATE") || verb.eq_ignore_ascii_case("DELETE")
+        });
+    if !count_candidate || sql.len() > MAX_IMPACT_SQL_BYTES {
+        return Ok(());
+    }
+    // Use the guard's parser work budget before parsing caller text. A shape
+    // its Oracle parser cannot read cannot produce a DmlImpactShapeV1 either.
+    let unproven = match oraclemcp_guard::classifier::hard_parse_sql_routine_calls(sql) {
+        Ok(calls) if calls.is_empty() => false,
+        Ok(_) => one_dml_statement(sql).is_ok_and(|stmt| count_predicate_needs_live_proof(&stmt)),
+        Err(oraclemcp_guard::PlanMismatch::ParserWorkBudgetExceeded) => true,
+        Err(_) => false,
+    };
+    if unproven {
+        return Err(DecisiveRefusal {
+            field: DecisiveField::Rows,
+            reason: DecisiveRefusalReason::Unavailable {
+                reason: UnavailableReason::HardParseCallbacks,
+            },
+        }
+        .into_envelope());
+    }
+    Ok(())
+}
+
 pub(super) fn mutation_is_reversible(
     closure: &oraclemcp_guard::mutation_closure::MutationEffectClosureV1,
     level: OperatingLevel,
@@ -241,6 +287,11 @@ pub(super) async fn compute_dml_approval_facts(
         let Ok(statement) = one_dml_statement(sql) else {
             return unavailable(UnavailableReason::UnsupportedDmlShape);
         };
+        // The effective predicate can also contain policy-injected expressions.
+        if count_predicate_needs_live_proof(&statement) {
+            rows_supported = true;
+            return unavailable(UnavailableReason::HardParseCallbacks);
+        }
         if ctx.level.effective_level() == OperatingLevel::ReadOnly
             && match &statement {
                 sqlparser::ast::Statement::Update(update) => update.selection.is_none(),
@@ -331,6 +382,25 @@ pub(super) async fn compute_dml_approval_facts(
         }
         let use_as_of = ctx.level.effective_level() == OperatingLevel::ReadOnly
             && !ctx.state.checkpoints.is_open();
+        // Prove the exact generated SELECT, including relations in subqueries.
+        // Missing dictionary privileges are insufficient for a decisive count.
+        let Ok(count_relations) = super::read_executor::resolve_hard_parse_relations(
+            cx,
+            &guarded_conn,
+            &ctx.state.catalog_cache,
+            &count_sql,
+        )
+        .await
+        else {
+            return unavailable(UnavailableReason::HardParseCallbacks);
+        };
+        if count_relations.is_empty()
+            || !prove_hard_parse_effect_closure(cx, &guarded_conn, &count_sql, &count_relations)
+                .await
+                .is_proven()
+        {
+            return unavailable(UnavailableReason::HardParseCallbacks);
+        }
         let scn_before = match rows_current_scn(cx, &guarded_conn, use_as_of).await {
             Ok(scn) => scn,
             Err(reason) => return unavailable(reason),
@@ -2159,6 +2229,25 @@ mod tests {
     use oraclemcp_db::{OracleBackend, OracleConnectionInfo, OracleRow};
     use std::sync::Mutex;
 
+    #[test]
+    fn count_preflight_checks_only_the_selection() {
+        for sql in [
+            "UPDATE APP.T SET C=APP.SCORE(ID) WHERE ID=:1",
+            "DELETE FROM APP.T WHERE ABS(ID)=:1",
+            "UPDATE APP.T SET C=1 WHERE C='APP.SCORE(ID)'",
+        ] {
+            preflight_count_predicate(sql).unwrap();
+        }
+        for sql in [
+            "UPDATE APP.T SET C=1 WHERE APP.SCORE(ID)=:1",
+            "DELETE FROM APP.T WHERE SCORE(ID)=1",
+        ] {
+            let err = preflight_count_predicate(sql).unwrap_err();
+            let detail = err.impact_decisive.unwrap();
+            assert_eq!(detail.field, "rows");
+            assert_eq!(detail.reason, "hard_parse_callbacks");
+        }
+    }
     #[cfg(feature = "live-xe")]
     fn live_test_log(message: std::fmt::Arguments<'_>) {
         use std::io::Write;

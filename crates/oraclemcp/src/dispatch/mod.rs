@@ -7780,6 +7780,9 @@ impl OracleDispatcher {
             route,
         )
         .map_err(write_not_started)?;
+        if request.scoped_grant.is_none() {
+            impact::preflight_count_predicate(&request.sql)?;
+        }
         Ok(Some(request))
     }
 }
@@ -14087,6 +14090,12 @@ impl OracleDispatcher {
             }
         }
         let tool = canonical_tool_name(name);
+        if tool == "oracle_preview_sql"
+            && args.get("scoped_grant").is_none()
+            && let Some(sql) = args.get("sql").and_then(Value::as_str)
+        {
+            impact::preflight_count_predicate(sql)?;
+        }
         if tool == "oracle_switch_profile" {
             {
                 let state = self.state.lock(cx).await.map_err(|_| {
