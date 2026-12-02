@@ -4,7 +4,9 @@ use super::*;
 use oraclemcp_guard::impact_binding::{
     DecisiveField, DecisiveFieldMatrixV1, DecisiveMatrixContext, DecisiveRefusal, check_decisive,
 };
-use oraclemcp_guard::mutation_closure::MutationUnavailableReason;
+use oraclemcp_guard::mutation_closure::{
+    MutationCatalogSource, MutationComputation, MutationEffectClosureV1, MutationUnavailableReason,
+};
 use oraclemcp_guard::{GrantMaterial, ImpactBindingV1};
 
 /// Facts admitted by the one matrix before the token store can mint authority.
@@ -1197,6 +1199,28 @@ pub(super) fn repreview_required() -> ErrorEnvelope {
     .with_statement_outcome(StatementOutcome::NotStarted)
 }
 
+fn unreadable_mutation_catalogs(closure: &MutationEffectClosureV1) -> Vec<&'static str> {
+    let unreadable = |source| {
+        closure.observations.iter().any(|observation| {
+            observation.source == source
+                && matches!(
+                    observation.computation,
+                    MutationComputation::Unavailable {
+                        reason: MutationUnavailableReason::CatalogUnreadable
+                    }
+                )
+        })
+    };
+    let mut catalogs = Vec::new();
+    if unreadable(MutationCatalogSource::IncomingForeignKeys) {
+        catalogs.push("incoming foreign keys (SYS.DBA_CONSTRAINTS, SYS.ALL_CONSTRAINTS, SYS.DBA_CONS_COLUMNS, SYS.ALL_CONS_COLUMNS)");
+    }
+    if unreadable(MutationCatalogSource::FgaPolicies) {
+        catalogs.push("fine-grained audit policies (SYS.ALL_AUDIT_POLICIES)");
+    }
+    catalogs
+}
+
 impl BoundImpact {
     pub(super) async fn prepare_action(
         mut self,
@@ -1436,6 +1460,16 @@ impl BoundImpact {
         self.matrix = Some((action, matrix_context));
         self.display = Some(display);
         self.approval().map_err(|mut error| {
+            if error.impact_decisive.as_ref().is_some_and(|detail|
+                detail.field == "mutation_effect_closure" && detail.reason == "catalog_unavailable")
+                && let Some(closure) = dml.and_then(|proof| proof.mutation.as_ref())
+            {
+                let catalogs = unreadable_mutation_catalogs(closure);
+                if !catalogs.is_empty() {
+                    error.message = format!("Mutation catalog reads failed for {}.", catalogs.join(" and "));
+                    return error.with_next_step("Check the served account's SELECT access to the named views or its documented SELECT ANY DICTIONARY grant, then preview again.");
+                }
+            }
             if ddl_trigger_catalog_unreadable
                 && error.impact_decisive.as_ref().is_some_and(|detail| detail.field == "ddl_effect_closure")
             {

@@ -23,6 +23,61 @@ fn confirm(dispatcher: &OracleDispatcher, args: Value) -> String {
 }
 
 #[test]
+fn mutation_catalog_refusal_names_only_failed_reads() {
+    let fk = CatalogQueryId::MutationForeignKeys;
+    let fga = CatalogQueryId::MutationFgaPolicies;
+    for denied in [
+        vec![fk],
+        vec![fga],
+        vec![fk, fga],
+        vec![CatalogQueryId::MutationMvLogs],
+    ] {
+        let (dispatcher, state) = dispatcher();
+        for id in &denied {
+            state.impact_catalog_reads.lock().unwrap().insert(
+                id.spec().sql,
+                Err(DbError::ServerQuery(
+                    "ORA-00942: table or view does not exist".into(),
+                )),
+            );
+        }
+        let error = dispatcher
+            .dispatch(
+                "oracle_preview_sql",
+                json!({
+                    "sql": UPDATE, "binds": ["new", 1]
+                }),
+            )
+            .expect_err("missing decisive catalog read");
+        assert_eq!(error.error_class, ErrorClass::ImpactDecisiveUnavailable);
+        assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+        let detail = error.impact_decisive.as_ref().unwrap();
+        assert_eq!(detail.field, "mutation_effect_closure");
+        assert_eq!(detail.reason, "catalog_unavailable");
+        assert_eq!(
+            error.message.contains("SYS.DBA_CONSTRAINTS"),
+            denied.contains(&fk)
+        );
+        assert_eq!(
+            error.message.contains("SYS.DBA_CONS_COLUMNS"),
+            denied.contains(&fk)
+        );
+        assert_eq!(
+            error.message.contains("SYS.ALL_AUDIT_POLICIES"),
+            denied.contains(&fga)
+        );
+        assert_eq!(
+            error
+                .next_steps
+                .iter()
+                .any(|s| s.contains("SELECT ANY DICTIONARY")),
+            denied.contains(&fk) || denied.contains(&fga)
+        );
+        assert!(state.executed.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn write_preview_rows_accept_either_scn_source_and_refuse_without_one() {
     let package = CatalogQueryId::CurrentScn.spec().sql;
     let dictionary = CatalogQueryId::DmlRowsCurrentScn.spec().sql;
