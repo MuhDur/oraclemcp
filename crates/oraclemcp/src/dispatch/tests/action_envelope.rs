@@ -22,6 +22,49 @@ fn confirm(dispatcher: &OracleDispatcher, args: Value) -> String {
         .to_owned()
 }
 
+#[cfg(feature = "plsql-intelligence")]
+#[test]
+fn create_routine_preview_confirms_only_one_complete_unit() {
+    let state = Arc::new(ExecState::default());
+    let dispatcher = OracleDispatcher::new_with_profile_level(
+        Box::new(ExecRecordingMock::new(Arc::clone(&state))),
+        Some("routine-preview".to_owned()),
+        admin_level(),
+    );
+    for sql in [
+        "CREATE OR REPLACE PROCEDURE APP.P IS BEGIN NULL; END;",
+        "CREATE OR REPLACE FUNCTION APP.F RETURN NUMBER IS BEGIN RETURN 1; END;",
+    ] {
+        let preview = dispatcher
+            .dispatch("oracle_preview_sql", json!({"sql": sql, "commit": true}))
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert!(
+            preview
+                .pointer("/execute_confirmation/confirm")
+                .and_then(Value::as_str)
+                .is_some_and(|token| !token.is_empty()),
+            "{sql}: {preview}"
+        );
+        let facts = &preview["impact"]["binding"]["decisive"];
+        assert_eq!(facts["compile_parse_closure_digest"]["status"], "computed");
+        assert_eq!(
+            facts["action_fields"]["ddl_effect_closure"]["status"],
+            "computed"
+        );
+    }
+    for sql in [
+        "CREATE OR REPLACE PROCEDURE APP.P IS BEGIN NULL; END IF; END;",
+        "CREATE OR REPLACE PROCEDURE APP.P IS BEGIN NULL; END; SELECT 1 FROM SYS.DUAL",
+    ] {
+        let preview = dispatcher
+            .dispatch("oracle_preview_sql", json!({"sql": sql, "commit": true}))
+            .expect("guarded preview returns its refusal");
+        assert_eq!(preview["gate_decision"], "blocked", "{sql}");
+        assert!(preview["execute_confirmation"].is_null(), "{sql}");
+    }
+    assert!(state.executed.lock().unwrap().is_empty());
+}
+
 #[test]
 fn mutation_catalog_refusal_names_only_failed_reads() {
     let fk = CatalogQueryId::MutationForeignKeys;

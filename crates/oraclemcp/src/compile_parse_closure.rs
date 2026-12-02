@@ -57,6 +57,38 @@ fn unavailable(
 }
 
 #[cfg(feature = "plsql-intelligence")]
+fn single_compile_unit(parsed: &plsql_parser::ParseResult, source: &str) -> bool {
+    use plsql_parser::ast::Spanned;
+
+    let [unit] = parsed.ast.root.declarations.as_slice() else {
+        return false;
+    };
+    // The grammar can parse a script and its AST omits top-level SELECTs.
+    // Require that only trivia and one optional terminator surround the unit.
+    let span = unit.span();
+    let (Some(prefix), Some(suffix)) = (
+        source.get(..span.start.offset as usize),
+        source.get(span.end.offset as usize..),
+    ) else {
+        return false;
+    };
+    let significant = |text: &str| {
+        Tokenizer::new(&OracleDialect {}, text)
+            .tokenize()
+            .ok()
+            .map(|tokens| {
+                tokens
+                    .into_iter()
+                    .filter(|token| !matches!(token, Token::Whitespace(_)))
+            })
+    };
+    significant(prefix).is_some_and(|mut tokens| tokens.next().is_none())
+        && significant(suffix).is_some_and(|mut tokens| {
+            matches!(tokens.next(), None | Some(Token::SemiColon)) && tokens.next().is_none()
+        })
+}
+
+#[cfg(feature = "plsql-intelligence")]
 impl oraclemcp_db::CompileParseEffectOracle for crate::mutation_closure::EngineMutationEffects {
     fn static_sql(&self, source: &str) -> Result<Vec<String>, MutationUnavailableReason> {
         use plsql_parser::ast::StaticSqlProjection;
@@ -75,7 +107,7 @@ impl oraclemcp_db::CompileParseEffectOracle for crate::mutation_closure::EngineM
                     );
                     if !parsed.is_clean()
                         || parsed.was_recovered()
-                        || parsed.ast.root.declarations.is_empty()
+                        || !single_compile_unit(&parsed, source)
                     {
                         return Err(MutationUnavailableReason::SourceUnavailable);
                     }
@@ -882,10 +914,36 @@ mod tests {
         let oracle = crate::mutation_closure::EngineMutationEffects;
         for source in [
             "CREATE OR REPLACE PROCEDURE p AS BEGIN SELECT",
+            "CREATE PROCEDURE p IS BEGIN NULL NULL; END;",
             "CREATE OR REPLACE PROCEDURE p AS BEGIN $IF $$flag $THEN NULL; $END END;",
             "CREATE OR REPLACE PACKAGE BODY p AS PROCEDURE j AS LANGUAGE JAVA NAME 'X.y()'; PROCEDURE q IS BEGIN NULL; END; END;",
         ] {
             assert!(oracle.static_sql(source).is_err(), "{source}");
+        }
+    }
+
+    #[cfg(feature = "plsql-intelligence")]
+    #[test]
+    fn compile_parse_closure_covers_exactly_one_unit_in_the_script() {
+        use oraclemcp_db::CompileParseEffectOracle;
+        let oracle = crate::mutation_closure::EngineMutationEffects;
+        let unit = "CREATE PROCEDURE p AS BEGIN NULL; END;";
+        assert!(
+            oracle
+                .static_sql(&format!("/* ; */ {unit} -- ;\n"))
+                .unwrap()
+                .is_empty()
+        );
+        for script in [
+            format!("{unit} CREATE FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END;"),
+            format!("{unit} SELECT 1 FROM dual"),
+            format!("SELECT 1 FROM dual; {unit}"),
+        ] {
+            assert_eq!(
+                oracle.static_sql(&script),
+                Err(MutationUnavailableReason::SourceUnavailable),
+                "{script}"
+            );
         }
     }
 

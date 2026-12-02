@@ -1720,6 +1720,7 @@ pub type oraclemcp_guard::ddl_closure::DdlTriggerFact::Output = T
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_guard::ddl_closure::DdlTriggerFact where T: ?core::marker::Sized
 impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::ddl_closure::DdlTriggerFact where V: ppv_lite86::types::MultiLane<T>
 pub fn oraclemcp_guard::ddl_closure::DdlTriggerFact::vzip(self) -> V
+pub fn oraclemcp_guard::ddl_closure::ddl_event_for_compiled_statement(&str, &oraclemcp_guard::impact_binding::DecisiveFacts) -> core::result::Result<core::option::Option<oraclemcp_guard::ddl_closure::DdlEvent>, oraclemcp_guard::mutation_closure::MutationUnavailableReason>
 pub fn oraclemcp_guard::ddl_closure::ddl_event_for_statement(&str) -> core::result::Result<core::option::Option<oraclemcp_guard::ddl_closure::DdlEvent>, oraclemcp_guard::mutation_closure::MutationUnavailableReason>
 pub mod oraclemcp_guard::edition_lifecycle
 pub enum oraclemcp_guard::edition_lifecycle::EditionLifecycleParse

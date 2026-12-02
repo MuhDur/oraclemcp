@@ -1367,7 +1367,9 @@ impl BoundImpact {
                         reason: oraclemcp_guard::NotApplicableReason::NoSource,
                     };
                 }
-                use oraclemcp_guard::ddl_closure::{DdlEvent, DdlObject, ddl_event_for_statement};
+                use oraclemcp_guard::ddl_closure::{
+                    DdlEvent, DdlObject, ddl_event_for_compiled_statement, ddl_event_for_statement,
+                };
                 let event = if matches!(action, ActionKind::CompileObject) {
                     Ok(Some(DdlEvent::Alter))
                 } else if matches!(
@@ -1375,6 +1377,8 @@ impl BoundImpact {
                     ActionKind::CreateOrReplace | ActionKind::PatchSource
                 ) {
                     Ok(Some(DdlEvent::Create))
+                } else if matches!(root.object_type.as_str(), "PROCEDURE" | "FUNCTION") {
+                    ddl_event_for_compiled_statement(sql, &self.binding.decisive)
                 } else {
                     ddl_event_for_statement(sql)
                 };

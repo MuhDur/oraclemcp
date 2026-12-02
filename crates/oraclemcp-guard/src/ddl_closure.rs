@@ -10,6 +10,8 @@ use sqlparser::dialect::OracleDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::OperatingLevel;
+use crate::action_envelope::ActionEnvelopeV1;
+use crate::impact_binding::{DecisiveFacts, FieldStatus};
 use crate::mutation_closure::{
     MutationComputation, MutationDatabaseIdentity, MutationUnavailableReason,
 };
@@ -73,6 +75,24 @@ impl DdlEvent {
 /// Oracle documents ALTER DATABASE as not firing ALTER/DDL triggers:
 /// <https://docs.oracle.com/en/database/oracle/oracle-database/21/lnpls/CREATE-TRIGGER-statement.html>
 pub fn ddl_event_for_statement(sql: &str) -> Result<Option<DdlEvent>, MutationUnavailableReason> {
+    ddl_event(sql, false)
+}
+
+/// A computed compile-parse closure covers one complete source unit. Only
+/// evidence bound to these exact bytes can account for its internal semicolons.
+pub fn ddl_event_for_compiled_statement(
+    sql: &str,
+    facts: &DecisiveFacts,
+) -> Result<Option<DdlEvent>, MutationUnavailableReason> {
+    let compiled = matches!(
+        facts.compile_parse_closure_digest,
+        FieldStatus::Computed { .. }
+    ) && matches!(facts.statement_digest, FieldStatus::Computed { value }
+            if value == ActionEnvelopeV1::statement_digest(sql));
+    ddl_event(sql, compiled)
+}
+
+fn ddl_event(sql: &str, compiled: bool) -> Result<Option<DdlEvent>, MutationUnavailableReason> {
     if OperatorStatementClass::from_exact_rendered_sql(sql).is_some() {
         return Ok(None);
     }
@@ -80,11 +100,9 @@ pub fn ddl_event_for_statement(sql: &str) -> Result<Option<DdlEvent>, MutationUn
         .tokenize()
         .map_err(|_| MutationUnavailableReason::InvalidInput)?;
     tokens.retain(|token| !matches!(token, Token::Whitespace(_)));
-    if matches!(tokens.last(), Some(Token::SemiColon)) {
+    let terminated = matches!(tokens.last(), Some(Token::SemiColon));
+    if terminated {
         tokens.pop();
-    }
-    if tokens.iter().any(|token| matches!(token, Token::SemiColon)) {
-        return Err(MutationUnavailableReason::InvalidInput);
     }
     let word = |i| match tokens.get(i) {
         Some(Token::Word(word)) if word.quote_style.is_none() => {
@@ -93,6 +111,9 @@ pub fn ddl_event_for_statement(sql: &str) -> Result<Option<DdlEvent>, MutationUn
         _ => None,
     };
     let first = word(0).ok_or(MutationUnavailableReason::InvalidInput)?;
+    if tokens.contains(&Token::SemiColon) && !(compiled && terminated && first == "CREATE") {
+        return Err(MutationUnavailableReason::InvalidInput);
+    }
     if tokens.len() < 2
         || (matches!(first.as_str(), "ALTER" | "CREATE")
             && matches!(word(1).as_deref(), Some("DATABASE" | "CONTROLFILE")))
@@ -459,6 +480,30 @@ mod tests {
         ] {
             assert!(ddl_event_for_statement(sql).is_err(), "{sql}");
         }
+    }
+
+    #[test]
+    fn routine_event_requires_the_compile_proof_for_the_exact_statement() {
+        let sql = "CREATE PROCEDURE app.p IS BEGIN NULL; END;";
+        let mut facts = DecisiveFacts {
+            statement_digest: FieldStatus::Computed {
+                value: ActionEnvelopeV1::statement_digest(sql),
+            },
+            ..Default::default()
+        };
+        assert!(ddl_event_for_compiled_statement(sql, &facts).is_err());
+        facts.compile_parse_closure_digest = FieldStatus::Computed { value: [1; 32] };
+        assert_eq!(
+            ddl_event_for_compiled_statement(sql, &facts),
+            Ok(Some(DdlEvent::Create))
+        );
+        assert!(ddl_event_for_compiled_statement(&sql.replace("app.p", "app.q"), &facts).is_err());
+        assert!(ddl_event_for_statement(sql).is_err());
+        let incomplete = sql.trim_end_matches(';');
+        facts.statement_digest = FieldStatus::Computed {
+            value: ActionEnvelopeV1::statement_digest(incomplete),
+        };
+        assert!(ddl_event_for_compiled_statement(incomplete, &facts).is_err());
     }
 
     fn complete(effects: RoutineEffectsV1) -> DdlEffectClosureV1 {
