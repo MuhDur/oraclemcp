@@ -24,11 +24,67 @@
 //! is a single entry point that lets trybuild discover the fixtures and compare
 //! their stderr against the checked-in expectations.
 
+use std::{fs, path::Path};
+
 #[test]
 fn capability_narrowing_is_compile_time_enforced() {
+    // trybuild requires the expected stderr next to its input. Stage the 1.100
+    // rendering under Cargo's test target so concurrent runs share no files.
+    let staged = rustversion::cfg!(since(1.100))
+        .then(|| tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap());
     let t = trybuild::TestCases::new();
-    t.compile_fail("tests/ui/read_handler_cannot_spawn_or_remote.rs");
-    t.compile_fail("tests/ui/widen_narrowed_cx_rejected.rs");
-    t.compile_fail("tests/ui/lane_context_cannot_spawn_or_remote.rs");
-    t.compile_fail("tests/ui/lane_context_cannot_widen.rs");
+    for case in [
+        "tests/ui/read_handler_cannot_spawn_or_remote.rs",
+        "tests/ui/widen_narrowed_cx_rejected.rs",
+        "tests/ui/lane_context_cannot_spawn_or_remote.rs",
+        "tests/ui/lane_context_cannot_widen.rs",
+    ] {
+        if let Some(dir) = &staged {
+            let source = Path::new(case);
+            let input = dir.path().join(source.file_name().unwrap());
+            fs::copy(source, &input).unwrap();
+            let expected = fs::read_to_string(source.with_extension("stderr")).unwrap();
+            let expected = rust_1_100_notes(&expected.replace("\r\n", "\n"))
+                .replace(case, &input.to_string_lossy().replace('\\', "/"));
+            fs::write(input.with_extension("stderr"), expected).unwrap();
+            t.compile_fail(input);
+        } else {
+            t.compile_fail(case);
+        }
+    }
+}
+
+// rustc 1.100 shows the enclosing impl in these two method-definition notes
+// and omits the secondary underline of the function name in all three notes.
+// Keep the E0277s, primary spans, bound declarations and bound labels verbatim.
+fn rust_1_100_notes(expected: &str) -> String {
+    let mut rendered = expected.to_owned();
+    for (signature, underline, method) in [
+        (
+            "   | pub fn requires_privileged_effect<Caps>(_cx: &Cx<Caps>)",
+            "   |        -------------------------- required by a bound in this function",
+            false,
+        ),
+        (
+            "   |     pub fn remote(&self) -> Option<&RemoteCap>",
+            "   |            ------ required by a bound in this associated function",
+            true,
+        ),
+        (
+            "   |     pub fn restrict<NewCaps>(&self) -> Cx<NewCaps>",
+            "   |            -------- required by a bound in this associated function",
+            true,
+        ),
+    ] {
+        let context = if method {
+            "   | impl<Caps> Cx<Caps> {\n...\n"
+        } else {
+            ""
+        };
+        rendered = rendered.replace(
+            &format!("{signature}\n{underline}\n"),
+            &format!("{context}{signature}\n"),
+        );
+    }
+    rendered
 }

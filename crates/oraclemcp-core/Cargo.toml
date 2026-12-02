@@ -75,6 +75,7 @@ regex = "1"
 # test-only `for_testing` constructor (gated behind `test-internals`) lets the
 # fixtures build a full-authority Cx to narrow from.
 trybuild = "1.0"
+rustversion = "1"
 asupersync = { workspace = true, features = ["test-internals"] }
 
 # Loom model checks for the admission permit/promotion accounting
