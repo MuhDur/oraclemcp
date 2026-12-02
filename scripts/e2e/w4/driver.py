@@ -30,7 +30,7 @@ import time
 import tempfile
 import tomllib
 
-from fixture import (admin_password, connect_admin, kill_session_sql, load_lane, new_run_id,
+from fixture import (admin_password, connect_admin, cross_name, kill_session_sql, load_lane, new_run_id,
                      set_flashback_grant, setup as fixture_setup, teardown as fixture_teardown)
 from scrub import scrub
 import aliases
@@ -54,7 +54,7 @@ OPTIONAL_CASE_FIELDS = {"setup_phase", "setup_ready_sql", "profile_variant", "au
                         "name_alias_matrix", "mask_certificate_audit", "catalog_rows_positive", "view_proof_audit",
                         "runtime_timeout_probe"}
 PROFILE_VARIANTS = {"masked", "synthetic_raw", "synthetic_owner", "synthetic_owner_rw", "synthetic_owner_compile", "synthetic_cross_rw",
-                    "synthetic_cross_rw_strict", "synthetic_cross_security",
+                    "synthetic_cross_rw_no_dictionary", "synthetic_cross_rw_strict", "synthetic_cross_security",
                     "synthetic_cross_security_strict", "protected", "capped_rw", "synthetic_licensed",
                     "trusted_views", "short_admin", "synthetic_owner_short"}
 LEVELS = ("READ_ONLY", "READ_WRITE", "DDL", "ADMIN")
@@ -741,9 +741,9 @@ def validate_case(case, filename):
                     "w4_compile_object_same_owner_trigger_with_error_lists_errors",
                     "w4_compile_object_cross_owner_synonym_absence_refused"},
                 "same-owner compile identity is restricted to its explicit DDL diagnostics cases")
-    if case.get("profile_variant") in {"synthetic_cross_rw", "synthetic_cross_rw_strict"}:
+    if case.get("profile_variant") in {"synthetic_cross_rw", "synthetic_cross_rw_no_dictionary", "synthetic_cross_rw_strict"}:
         require(case["level"] == "READ_WRITE",
-                "least-privilege cross-schema profile is restricted to explicit READ_WRITE cases")
+                "cross-schema write profiles are restricted to explicit READ_WRITE cases")
     if case.get("profile_variant") in {"synthetic_cross_security", "synthetic_cross_security_strict"}:
         require(case["level"] == "READ_ONLY",
                 "security evidence profiles are pinned to READ_ONLY")
@@ -1700,10 +1700,14 @@ default_level = "READ_ONLY"
     if cross is not None:
         require(re.fullmatch(r"W4X_W4[0-9]{4}[A-F0-9]{6}", cross) is not None,
                 "cross profile must name the exact W4 fixture")
-        content += f'''
+        for suffix, description in (
+            ("cross_rw", "cross-schema reader with the documented dictionary grant"),
+            ("cross_rw_no_dictionary", "cross-schema reader without dictionary privileges"),
+        ):
+            content += f'''
 [[profiles]]
-name = "{lane}_cross_rw"
-description = "synthetic W4 least-privilege cross-schema reader for EXPLAIN evidence tests"
+name = "{lane}_{suffix}"
+description = "synthetic W4 {description}"
 connect_string = "{dsn}"
 username = "{cross}"
 credential_ref = "env:W4_CROSS_PASSWORD"
@@ -2583,6 +2587,20 @@ def killed_session_dml_call(client, case, connection, descriptor, lane):
     return lost, {"baseline": scrub(tool_payload(baseline)), "killed_sessions": len(evidence),
                   "kill_evidence": evidence,
                   "loss": scrub(payload)}
+
+
+@contextlib.contextmanager
+def case_cross_dictionary_grant(case, connection, run_id):
+    if case.get("profile_variant") != "synthetic_cross_rw":
+        yield
+        return
+    cross = cross_name(run_id)
+    with connection.cursor() as cursor:
+        cursor.execute(f"GRANT SELECT ANY DICTIONARY TO {cross}")
+        try:
+            yield
+        finally:
+            cursor.execute(f"REVOKE SELECT ANY DICTIONARY FROM {cross}")
 
 
 @contextlib.contextmanager
@@ -4578,6 +4596,7 @@ def _run_lane(args, output):
                                        else args.lane + "_owner_short" if variant == "synthetic_owner_short"
                                        else args.lane + "_owner_rw" if variant in {"synthetic_owner_rw", "synthetic_owner_compile"}
                                        else args.lane + "_cross_rw" if variant == "synthetic_cross_rw"
+                                       else args.lane + "_cross_rw_no_dictionary" if variant == "synthetic_cross_rw_no_dictionary"
                                        else args.lane + "_cross_rw_strict" if variant == "synthetic_cross_rw_strict"
                                        else args.lane + "_cross_security" if variant == "synthetic_cross_security"
                                        else args.lane + "_cross_security_strict" if variant == "synthetic_cross_security_strict"
@@ -4586,31 +4605,32 @@ def _run_lane(args, output):
                                        else args.lane + "_capped" if variant == "capped_rw"
                                        else args.lane + "_short_admin" if variant == "short_admin"
                                        else args.lane)
-                    if desired_profile != current_profile:
-                        if current_level != "READ_ONLY":
-                            dropped = tool_payload(client.rpc("tools/call", {
-                                "name": "oracle_set_session_level", "arguments": {"action": "drop"}}))
-                            require(dropped.get("structuredContent", {}).get("session", {}).get("current_level") == "READ_ONLY",
-                                    "failed to drop before profile switch")
-                        switched = tool_payload(client.rpc("tools/call", {
-                            "name": "oracle_switch_profile", "arguments": {"profile": desired_profile}}))
-                        require(switched.get("isError") is not True,
-                                f"could not switch to W4 profile {desired_profile}")
-                        current_profile = desired_profile
-                        current_level = "READ_ONLY"
-                    if case["level"] != current_level:
-                        if current_level != "READ_ONLY":
-                            dropped = tool_payload(client.rpc("tools/call", {
-                                "name": "oracle_set_session_level", "arguments": {"action": "drop"}}))
-                            require(dropped.get("structuredContent", {}).get("session", {}).get("current_level") == "READ_ONLY",
-                                    "failed to drop between case levels")
-                        elevate(client, case["level"])
-                        current_level = case["level"]
-                    with case_flashback_grant(case, args.lane, settings,
-                                             "W4O_" + fixture_id if fixture_id else None):
-                        row = run_case(client, case, transport, args.lane, capabilities, connection,
-                                       barriers, binary, audit_path, client_env,
-                                       discovered.get(case["tool"]), timeout_calibrations=timeout_calibrations)
+                    with case_cross_dictionary_grant(case, connection, fixture_id):
+                        if desired_profile != current_profile:
+                            if current_level != "READ_ONLY":
+                                dropped = tool_payload(client.rpc("tools/call", {
+                                    "name": "oracle_set_session_level", "arguments": {"action": "drop"}}))
+                                require(dropped.get("structuredContent", {}).get("session", {}).get("current_level") == "READ_ONLY",
+                                        "failed to drop before profile switch")
+                            switched = tool_payload(client.rpc("tools/call", {
+                                "name": "oracle_switch_profile", "arguments": {"profile": desired_profile}}))
+                            require(switched.get("isError") is not True,
+                                    f"could not switch to W4 profile {desired_profile}")
+                            current_profile = desired_profile
+                            current_level = "READ_ONLY"
+                        if case["level"] != current_level:
+                            if current_level != "READ_ONLY":
+                                dropped = tool_payload(client.rpc("tools/call", {
+                                    "name": "oracle_set_session_level", "arguments": {"action": "drop"}}))
+                                require(dropped.get("structuredContent", {}).get("session", {}).get("current_level") == "READ_ONLY",
+                                        "failed to drop between case levels")
+                            elevate(client, case["level"])
+                            current_level = case["level"]
+                        with case_flashback_grant(case, args.lane, settings,
+                                                 "W4O_" + fixture_id if fixture_id else None):
+                            row = run_case(client, case, transport, args.lane, capabilities, connection,
+                                           barriers, binary, audit_path, client_env,
+                                           discovered.get(case["tool"]), timeout_calibrations=timeout_calibrations)
                     if case.get("flashback_grant_owner"):
                         row["flashback_grant"] = {"scope": "case", "revoked": True}
                     rows.append(row)
@@ -5353,6 +5373,27 @@ def killed_dml_audit_selftest():
     print(compact({"selftest": "killed_dml_exact_audits_bounded_scn_probe_and_no_replay", "verdict": "pass"}))
 
 
+def cross_dictionary_grant_selftest():
+    from unittest.mock import MagicMock, call
+
+    run_id = "W41234ABCDEF"
+    cross = cross_name(run_id)
+    db = MagicMock()
+    execute = db.cursor.return_value.__enter__.return_value.execute
+    with case_cross_dictionary_grant({"profile_variant": "synthetic_cross_rw_no_dictionary"}, db, run_id):
+        require(not db.cursor.called, "limited cross profile touched the grant")
+    try:
+        with case_cross_dictionary_grant({"profile_variant": "synthetic_cross_rw"}, db, run_id):
+            require(execute.call_args_list == [call(f"GRANT SELECT ANY DICTIONARY TO {cross}")],
+                    "supported cross profile lacks its dictionary grant")
+            raise DriverError("injected case failure")
+    except DriverError as exc:
+        require(str(exc) == "injected case failure", "grant failed before the case started")
+    require(execute.call_args_list == [call(f"GRANT SELECT ANY DICTIONARY TO {cross}"),
+                                       call(f"REVOKE SELECT ANY DICTIONARY FROM {cross}")],
+            "case failure leaked the cross-account dictionary grant")
+
+
 def flashback_grant_selftest():
     positive = {"flashback_grant_owner": True}
     owner = "W4O_W41234ABCDEF"
@@ -5897,6 +5938,7 @@ def selftest():
     audit_report_timeline_selftest()
     release_schedule_selftest()
     retention_probe_selftest()
+    cross_dictionary_grant_selftest()
     flashback_grant_selftest()
     awr_environment_selftest()
     awr_attestation_config_selftest()

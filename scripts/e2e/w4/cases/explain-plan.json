@@ -115,7 +115,7 @@
     ],
     "call": {"arguments": {"sql": "SELECT ID FROM ${owner}.T_TYPES_${run_id} WHERE ${owner}.FN_ODCI_${run_id}(ID) = 1", "max_query_cost": 1, "allow_plan_table_write": true}},
     "expect": {"error_class": "FORBIDDEN_STATEMENT", "reason_code": "odci_stats_callback"},
-    "db_reread": [{"sql": "SELECT COUNT(*) FROM ${owner}.T_ODCI_CANARY_${run_id}", "rows": [[0]]}],
+    "db_reread": [{"sql": "SELECT COUNT(*) FROM SYS.DBA_SYS_PRIVS WHERE GRANTEE = '${cross}' AND PRIVILEGE = 'SELECT ANY DICTIONARY'", "rows": [[1]]}, {"sql": "SELECT COUNT(*) FROM ${owner}.T_ODCI_CANARY_${run_id}", "rows": [[0]]}],
     "cleanup": [
       {"sql": "DROP FUNCTION ${owner}.FN_ODCI_${run_id}"},
       {"sql": "DROP TYPE ${owner}.TY_ODCI_${run_id} FORCE"},
@@ -130,7 +130,7 @@
     "level": "READ_WRITE",
     "transports": ["stdio", "http"],
     "requires": [],
-    "profile_variant": "synthetic_cross_rw",
+    "profile_variant": "synthetic_cross_rw_no_dictionary",
     "setup": [],
     "steps": [
       {"tool": "oracle_set_session_level", "arguments": {"action": "drop"}, "expect": {"json_subset": {"session": {"current_level": "READ_ONLY"}}}},
@@ -156,15 +156,16 @@
     "level": "READ_WRITE",
     "transports": ["stdio", "http"],
     "requires": [],
-    "profile_variant": "synthetic_cross_rw",
+    "profile_variant": "synthetic_cross_rw_no_dictionary",
     "setup": [],
     "steps": [
+      {"tool": "oracle_preview_sql", "arguments": {"sql": "UPDATE ${owner}.T_TYPES_${run_id} SET N_VAL = N_VAL WHERE ID = 1"}, "expect": {"json_subset": {"error_class": "IMPACT_DECISIVE_UNAVAILABLE", "statement_outcome": "not_started", "impact_decisive": {"field": "mutation_effect_closure", "reason": "catalog_unavailable"}}}},
       {"tool": "oracle_query", "arguments": {"sql": "SELECT ID FROM ${owner}.T_TYPES_${run_id} WHERE ID = 1", "max_rows": 1, "max_query_cost": 1000, "allow_plan_table_write": true}, "expect": {"json_subset": {"rows": [{"ID": "1"}], "verification_observations": ["hard_parse_evidence_no_privilege"]}}},
       {"audit_record": {"tool": "hard_parse_evidence_unavailable[served_tool=oracle_query;observation=hard_parse_evidence_no_privilege]", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED"}}
     ],
     "call": {"arguments": {"sql": "SELECT ID FROM ${owner}.T_TYPES_${run_id} WHERE ID = 1", "max_rows": 1}},
     "expect": {"json_subset": {"rows": [{"ID": "1"}]}},
-    "db_reread": [],
+    "db_reread": [{"sql": "SELECT COUNT(*) FROM SYS.DBA_SYS_PRIVS WHERE GRANTEE = '${cross}' AND PRIVILEGE = 'SELECT ANY DICTIONARY'", "rows": [[0]]}],
     "audit_expect": [],
     "on_unsupported": {"error_class": "RUNTIME_STATE_REQUIRED"}
   },

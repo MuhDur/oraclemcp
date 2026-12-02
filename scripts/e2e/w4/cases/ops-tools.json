@@ -516,7 +516,7 @@
     "on_unsupported": {
       "error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"
     },
-    "profile_variant": "synthetic_cross_rw",
+    "profile_variant": "synthetic_cross_rw_no_dictionary",
     "setup_phase": "before_server"
   },
   {
