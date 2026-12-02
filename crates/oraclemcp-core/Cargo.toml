@@ -32,8 +32,8 @@ oraclemcp-telemetry = { path = "../oraclemcp-telemetry", version = "0.11.0" }
 oraclemcp-driver-cx-protocol = { workspace = true }
 asupersync.workspace = true
 async-trait.workspace = true
-cap-fs-ext = "4.0.2"
-cap-std = "4.0.2"
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
 # `token_exec` and plugin subprocesses run in OS containment units: POSIX process
 # groups on Unix and Job Objects on Windows. Killing a unit closes
 # descendant-held pipes as well as reaping the direct child, so deadlines are
@@ -59,7 +59,7 @@ wait-timeout = "0.2"
 # the dependency graph transitively; this adds no new package.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 [dev-dependencies]
 async-trait.workspace = true

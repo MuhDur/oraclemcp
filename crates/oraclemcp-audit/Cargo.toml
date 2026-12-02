@@ -19,10 +19,10 @@ thiserror.workspace = true
 # D2 audit shipping: a forward failure is logged + dropped (fail-safe) rather
 # than failing the local durable chain; tracing is the warn/debug channel.
 tracing.workspace = true
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 getrandom = "0.2"
-cap-fs-ext = "4.0.2"
-cap-std = "4.0.2"
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
 
 [dev-dependencies]
 proptest = "1"
