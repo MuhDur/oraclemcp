@@ -467,12 +467,22 @@ impl DecisiveRefusal {
                 format!("unsupported_version:{found}"),
             ),
         };
-        ErrorEnvelope::new(
+        let envelope = ErrorEnvelope::new(
             class,
             "required impact facts are not complete; confirmation refused",
         )
         .with_impact_decisive(name(self.field), reason)
-        .with_statement_outcome(StatementOutcome::NotStarted)
+        .with_statement_outcome(StatementOutcome::NotStarted);
+        if self.field == DecisiveField::Rows
+            && self.reason
+                == (DecisiveRefusalReason::Unavailable {
+                    reason: UnavailableReason::FlashbackCapabilityUnavailable,
+                })
+        {
+            envelope.with_next_step("For the DML row count, ask your DBA for EXECUTE ON SYS.DBMS_FLASHBACK or SELECT ON SYS.V_$DATABASE (also readable with SELECT ANY DICTIONARY), then preview again.")
+        } else {
+            envelope
+        }
     }
 }
 

@@ -397,6 +397,15 @@ dictionary grants, a DBA with authority over the SYS view must also grant
 account using `SELECT policy_name FROM all_audit_policies WHERE ROWNUM <= 1`;
 zero rows proves no handler runs.
 
+At `READ_WRITE`, a DML preview brackets its guarded row count with two SCN
+reads. Each read first tries `SYS.DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER`.
+If the profile lacks that grant, it reads `CURRENT_SCN` from
+`SYS.V_$DATABASE`. Either `EXECUTE ON SYS.DBMS_FLASHBACK` or
+`SELECT ON SYS.V_$DATABASE` suffices for these SCN reads. The dictionary
+privilege above covers the view. If neither source is available, the preview
+refuses confirmation with `rows/flashback_capability_unavailable`.
+Explicit AS-OF replay needs the package grant.
+
 When the account cannot read the view (`ORA-00942` or `ORA-01031`), the guard
 cannot prove that no FGA handler runs, but it has not seen one either (R36).
 By default such a read is **admitted**: the result carries

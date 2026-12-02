@@ -665,6 +665,8 @@ pub enum CatalogQueryId {
     ViewMetadata,
     /// Current read-only transaction SCN from DBMS_FLASHBACK.
     CurrentScn,
+    /// Current database SCN for bracketing a DML impact count.
+    DmlRowsCurrentScn,
     /// Resolve a timestamp to a flashback SCN.
     TimestampToScn,
     /// Bounded compile diagnostics for an optional object name.
@@ -841,7 +843,7 @@ pub enum ReadQueryProvenance {
 
 impl CatalogQueryId {
     /// Every query ID, used by exhaustive contract tests.
-    pub const ALL: [Self; 210] = [
+    pub const ALL: [Self; 211] = [
         Self::SessionContext,
         Self::SessionRoles,
         Self::PolicyObservationSessionContext,
@@ -942,6 +944,7 @@ impl CatalogQueryId {
         Self::TriggerMetadata,
         Self::ViewMetadata,
         Self::CurrentScn,
+        Self::DmlRowsCurrentScn,
         Self::TimestampToScn,
         Self::CompileErrors,
         Self::SearchSource,
@@ -2108,6 +2111,13 @@ impl CatalogQueryId {
                 crate::query::CURRENT_SCN_SQL,
                 EMPTY,
                 "capture the transaction snapshot SCN",
+                SessionContext,
+                Diagnostic,
+            ),
+            Self::DmlRowsCurrentScn => (
+                "SELECT CURRENT_SCN AS OBSERVED_SCN FROM SYS.V_$DATABASE",
+                EMPTY,
+                "observe the database SCN for a DML impact count",
                 SessionContext,
                 Diagnostic,
             ),

@@ -22,6 +22,89 @@ fn confirm(dispatcher: &OracleDispatcher, args: Value) -> String {
         .to_owned()
 }
 
+#[test]
+fn write_preview_rows_accept_either_scn_source_and_refuse_without_one() {
+    let package = CatalogQueryId::CurrentScn.spec().sql;
+    let dictionary = CatalogQueryId::DmlRowsCurrentScn.spec().sql;
+    for (has_package, has_dictionary) in [(true, false), (false, true), (false, false)] {
+        let (dispatcher, state) = dispatcher();
+        let scn = Ok(vec![semantic_row(&[("OBSERVED_SCN", Some("4242"))])]);
+        let mut reads = state.impact_catalog_reads.lock().unwrap();
+        reads.insert(
+            package,
+            if has_package {
+                scn.clone()
+            } else {
+                Err(DbError::Query("ORA-00904: invalid identifier".into()))
+            },
+        );
+        reads.insert(
+            dictionary,
+            if has_dictionary {
+                scn
+            } else {
+                Err(DbError::Query(
+                    "ORA-00942: table or view does not exist".into(),
+                ))
+            },
+        );
+        drop(reads);
+        let preview = dispatcher.dispatch(
+            "oracle_preview_sql",
+            json!({
+                "sql": UPDATE, "binds": ["Ada", 7], "commit": true
+            }),
+        );
+        let queried = state.queried.lock().unwrap();
+        let sources: Vec<_> = queried
+            .iter()
+            .map(String::as_str)
+            .filter(|&sql| sql == package || sql == dictionary)
+            .collect();
+        let counts = queried
+            .iter()
+            .filter(|sql| sql.contains("impact_probe") && sql.contains("COUNT(*)"))
+            .count();
+        if has_package || has_dictionary {
+            let result = preview.unwrap();
+            assert!(result["execute_confirmation"]["confirm"].is_string());
+            assert_eq!(
+                result.pointer("/impact/binding/decisive/action_fields/rows/status"),
+                Some(&json!("computed"))
+            );
+            assert_eq!(counts, 1);
+            assert_eq!(
+                sources,
+                if has_package {
+                    vec![package, package]
+                } else {
+                    vec![package, dictionary, package, dictionary]
+                }
+            );
+        } else {
+            let refusal = preview.unwrap_err();
+            assert_eq!(refusal.error_class, ErrorClass::ImpactDecisiveUnavailable);
+            assert_eq!(
+                refusal.statement_outcome,
+                Some(StatementOutcome::NotStarted)
+            );
+            let detail = refusal.impact_decisive.unwrap();
+            assert_eq!(
+                (detail.field.as_str(), detail.reason.as_str()),
+                ("rows", "flashback_capability_unavailable")
+            );
+            let guidance = refusal.next_steps.join(" ");
+            assert!(
+                guidance.contains("EXECUTE ON SYS.DBMS_FLASHBACK")
+                    && guidance.contains("SELECT ON SYS.V_$DATABASE")
+            );
+            assert_eq!(sources, [package, dictionary]);
+            assert_eq!(counts, 0);
+        }
+        assert!(state.executed.lock().unwrap().is_empty());
+    }
+}
+
 fn assert_repreview(dispatcher: &OracleDispatcher, state: &ExecState, args: Value) {
     let before = state.executed.lock().expect("executed mutex").len();
     let error = dispatcher

@@ -136,18 +136,49 @@ pub(super) fn attach_rows_impact(
     }
 }
 
-async fn rows_current_scn(cx: &Cx, conn: &dyn OracleConnection) -> Result<u64, UnavailableReason> {
+async fn rows_current_scn(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    use_as_of: bool,
+) -> Result<u64, UnavailableReason> {
     use oraclemcp_db::{AsOf, ScnProbeOutcome};
+    use oraclemcp_error::parse_ora_code;
     match AsOf::probe_current_system_change_number(cx, conn).await {
-        Ok(ScnProbeOutcome::Granted(scn)) => Ok(scn),
-        Ok(ScnProbeOutcome::NotGranted(_)) => {
-            Err(UnavailableReason::FlashbackCapabilityUnavailable)
+        Ok(ScnProbeOutcome::Granted(0) | ScnProbeOutcome::Desync) => {
+            return Err(UnavailableReason::CatalogUnavailable);
         }
-        Ok(ScnProbeOutcome::Desync) => Err(UnavailableReason::CatalogUnavailable),
-        Err(error) => Err(UnavailableReason::from_error_class(
-            error.into_envelope().error_class,
-        )),
+        Ok(ScnProbeOutcome::Granted(scn)) => return Ok(scn),
+        Ok(ScnProbeOutcome::NotGranted(_)) if use_as_of => {
+            return Err(UnavailableReason::FlashbackCapabilityUnavailable);
+        }
+        Ok(ScnProbeOutcome::NotGranted(_)) => {}
+        Err(DbError::Query(ref msg) | DbError::ServerQuery(ref msg))
+            if !use_as_of && matches!(parse_ora_code(msg), Some(904 | 1031)) => {}
+        Err(error) => {
+            return Err(UnavailableReason::from_error_class(
+                error.into_envelope().error_class,
+            ));
+        }
     }
+    // At write level the two SCNs bound an ordinary COUNT. This view does
+    // not prove the package capability required by an AS-OF replay.
+    let rows = run_catalog_query(cx, conn, CatalogQueryId::DmlRowsCurrentScn, &[])
+        .await
+        .map_err(|error| match &error {
+            DbError::Query(msg) | DbError::ServerQuery(msg)
+                if matches!(parse_ora_code(msg), Some(942 | 1031)) =>
+            {
+                UnavailableReason::FlashbackCapabilityUnavailable
+            }
+            _ => UnavailableReason::from_error_class(error.into_envelope().error_class),
+        })?;
+    let [row] = rows.as_slice() else {
+        return Err(UnavailableReason::CatalogUnavailable);
+    };
+    row.text("OBSERVED_SCN")
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&value| value > 0)
+        .ok_or(UnavailableReason::CatalogUnavailable)
 }
 
 /// An estimate is advisory and belongs to an SCN window and profile generation.
@@ -320,7 +351,9 @@ pub(super) async fn compute_dml_approval_facts(
                 error.into_envelope().error_class,
             ));
         }
-        let scn_before = match rows_current_scn(cx, &guarded_conn).await {
+        let use_as_of = ctx.level.effective_level() == OperatingLevel::ReadOnly
+            && !ctx.state.checkpoints.is_open();
+        let scn_before = match rows_current_scn(cx, &guarded_conn, use_as_of).await {
             Ok(scn) => scn,
             Err(reason) => return unavailable(reason),
         };
@@ -329,8 +362,6 @@ pub(super) async fn compute_dml_approval_facts(
             .profile_generation
             .as_ref()
             .map_or(0, |lease| lease.generation());
-        let use_as_of = ctx.level.effective_level() == OperatingLevel::ReadOnly
-            && !ctx.state.checkpoints.is_open();
         let mut count_args = json!({"binds":binds, "max_rows":1});
         if use_as_of {
             count_args["as_of"] = json!({"scn":scn_before});
@@ -362,7 +393,7 @@ pub(super) async fn compute_dml_approval_facts(
             quarantine: Some(&ctx.dispatcher.quarantine),
             provenance: oraclemcp_db::ReadQueryProvenance::ServerRead,
         };
-        let scn_after = match rows_current_scn(cx, &guarded_conn).await {
+        let scn_after = match rows_current_scn(cx, &guarded_conn, use_as_of).await {
             Ok(scn) => scn,
             Err(reason) => return unavailable(reason),
         };
@@ -3057,7 +3088,7 @@ with oracledb.connect(user='sys', password=os.environ['OMCP_ROWS_PASSWORD'],
             asupersync::time::timeout(cx.now(), Duration::from_secs(60), async {
                 loop {
                     attempts += 1;
-                    let scn = rows_current_scn(cx, admin)
+                    let scn = rows_current_scn(cx, admin, true)
                         .await
                         .map_err(|reason| format!("readiness SCN probe: {reason:?}"))?;
                     let result = Box::pin(dispatcher.dispatch_with_cx_inner(

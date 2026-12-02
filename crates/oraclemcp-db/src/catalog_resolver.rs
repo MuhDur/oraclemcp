@@ -6172,7 +6172,13 @@ mod tests {
     #[test]
     fn catalog_query_sql_is_const_for_every_variant() {
         let specs = CatalogQueryId::ALL.map(CatalogQueryId::spec);
-        assert_eq!(specs.len(), 210);
+        assert_eq!(specs.len(), 211);
+        let rows_scn = CatalogQueryId::DmlRowsCurrentScn.spec();
+        assert_eq!(
+            rows_scn.sql,
+            "SELECT CURRENT_SCN AS OBSERVED_SCN FROM SYS.V_$DATABASE"
+        );
+        assert!(rows_scn.binds.0.is_empty());
         let stats = CatalogQueryId::MutationColumnGroup.spec();
         assert_eq!(stats.binds.0.len(), 3);
         assert!(stats.sql.contains("e.extension_name=c.column_name"));
