@@ -82,8 +82,7 @@ use oraclemcp_error::{
     ErrorClass, ErrorEnvelope, OptimizerPlanRow, QueryCostRefusal, ReasonCategory, StructuredReason,
 };
 use oraclemcp_guard::scoped_grant::{
-    ScopedGrantLookupError, ScopedGrantStore, SignedGrantRef, WriteAuthRefusal, WriteAuthorization,
-    authorize_level,
+    ScopedGrantLookupError, ScopedGrantStore, SignedGrantRef, WriteAuthRefusal, authorize_level,
 };
 use oraclemcp_guard::{
     ActionEnvelopeV1, ActionKind, BindEnvelope, CanonicalBind, CatalogObjectKind, Classifier,
@@ -516,7 +515,7 @@ struct DispatcherState {
     level: SessionLevelState,
     custom_catalog: ActiveCustomCatalog,
     execute_grants: ExecGrantStore,
-    scoped_grants: ScopedGrantStore,
+    scoped_grants: Arc<ScopedGrantStore>,
     grant_generation: u64,
     /// Server-owned local session identity. Broker sessions have no HTTP
     /// context, but their signed grants must still bind to one client.
@@ -816,7 +815,7 @@ impl OracleDispatcher {
                 level,
                 custom_catalog: ActiveCustomCatalog::new(1, CustomToolCatalog::default()),
                 execute_grants: ExecGrantStore::new(),
-                scoped_grants: ScopedGrantStore::new(),
+                scoped_grants: Arc::new(ScopedGrantStore::new()),
                 grant_generation: 1,
                 default_session_id: None,
                 execute_approved_tokens: HashMap::new(),
@@ -917,7 +916,7 @@ impl OracleDispatcher {
                 level,
                 custom_catalog: ActiveCustomCatalog::new(1, custom_catalog),
                 execute_grants: ExecGrantStore::new(),
-                scoped_grants: ScopedGrantStore::new(),
+                scoped_grants: Arc::new(ScopedGrantStore::new()),
                 grant_generation: 1,
                 default_session_id: None,
                 execute_approved_tokens: HashMap::new(),
@@ -5171,6 +5170,7 @@ pub mod change_request {
 
 mod impact;
 mod impact_grants;
+mod scoped_grant_exec;
 use impact_grants::*;
 use oraclemcp_guard::FieldStatus;
 use oraclemcp_guard::impact_binding::{DecisiveField, DecisiveMatrixContext};
@@ -5251,13 +5251,13 @@ struct ActionEnvelopeInput<'a> {
     scoped_grant: Option<&'a str>,
 }
 
-fn action_envelope_material(input: ActionEnvelopeInput<'_>) -> String {
+fn action_envelope(input: ActionEnvelopeInput<'_>) -> ActionEnvelopeV1 {
     let bind_views = input
         .binds
         .iter()
         .map(canonical_bind_view)
         .collect::<Vec<_>>();
-    let envelope = ActionEnvelopeV1 {
+    ActionEnvelopeV1 {
         version: 1,
         action_kind: input.kind,
         statement_digest: ActionEnvelopeV1::statement_digest(input.sql),
@@ -5279,8 +5279,11 @@ fn action_envelope_material(input: ActionEnvelopeInput<'_>) -> String {
             timeout_seconds: input.timeout_seconds,
         },
         scoped_grant_ref: input.scoped_grant.map(ActionEnvelopeV1::reference_digest),
-    };
-    let digest = envelope.digest();
+    }
+}
+
+fn action_envelope_material(input: ActionEnvelopeInput<'_>) -> String {
+    let digest = action_envelope(input).digest();
     let mut material = String::from("action-envelope/v1:");
     for byte in digest {
         use std::fmt::Write as _;
@@ -7384,14 +7387,13 @@ fn write_auth_error(refusal: WriteAuthRefusal) -> ErrorEnvelope {
         WriteAuthRefusal::GrantTokenKindMismatch | WriteAuthRefusal::GrantMismatch => {
             ErrorClass::InvalidArguments
         }
-        WriteAuthRefusal::GrantEnforcementUnavailable => ErrorClass::RuntimeStateRequired,
         WriteAuthRefusal::SessionGate(_) => ErrorClass::OperatingLevelTooLow,
         _ => ErrorClass::PolicyDenied,
     };
     ErrorEnvelope::new(
         class,
         format!(
-            "{}: write authorization refused before database I/O",
+            "{}: scoped or session write authorization refused",
             refusal.code()
         ),
     )
@@ -7403,13 +7405,20 @@ fn write_not_started(error: ErrorEnvelope) -> ErrorEnvelope {
 }
 
 fn scoped_lookup_refusal(error: ScopedGrantLookupError) -> WriteAuthRefusal {
+    use oraclemcp_guard::scoped_grant::SuspendReason;
     match error {
+        ScopedGrantLookupError::RowLimit => WriteAuthRefusal::GrantRowLimit,
+        ScopedGrantLookupError::StatementLimit => WriteAuthRefusal::GrantStatementLimit,
         ScopedGrantLookupError::Unknown => WriteAuthRefusal::GrantUnknown,
         ScopedGrantLookupError::Expired => WriteAuthRefusal::GrantExpired,
         ScopedGrantLookupError::Revoked | ScopedGrantLookupError::GenerationMismatch { .. } => {
             WriteAuthRefusal::GrantRevoked
         }
-        ScopedGrantLookupError::Suspended { .. } => WriteAuthRefusal::GrantSuspendedDrift,
+        ScopedGrantLookupError::Suspended {
+            reason:
+                SuspendReason::TargetDrift | SuspendReason::ClosureDrift | SuspendReason::DigestMismatch,
+        } => WriteAuthRefusal::GrantSuspendedDrift,
+        ScopedGrantLookupError::Suspended { .. } => WriteAuthRefusal::GrantSuspended,
         ScopedGrantLookupError::SessionMismatch
         | ScopedGrantLookupError::LaneMismatch
         | ScopedGrantLookupError::SubjectMismatch
@@ -8160,6 +8169,7 @@ fn present(value: Option<String>) -> Option<String> {
 
 fn db_evidence_from_connection_info(info: OracleConnectionInfo) -> DbEvidence {
     DbEvidence {
+        grant_use: None,
         custom_tool: None,
         view_proofs: Vec::new(),
         availability: Some("captured".to_owned()),
@@ -9542,9 +9552,7 @@ async fn preview_dml_inner(
         }));
     }
     if args.scoped_grant.is_some() {
-        return Err(write_auth_error(
-            WriteAuthRefusal::GrantEnforcementUnavailable,
-        ));
+        return Err(write_auth_error(WriteAuthRefusal::GrantMismatch));
     }
     let proof = ctx
         .profile_classifier
@@ -9964,7 +9972,7 @@ fn authorize_execute_level(
         .map(lookup)
         .transpose()
         .map_err(write_auth_error)?;
-    let authorization = authorize_level(
+    authorize_level(
         statement_level,
         policy_level_floor,
         session,
@@ -9977,13 +9985,6 @@ fn authorize_execute_level(
         }
         other => write_auth_error(other),
     })?;
-    if matches!(authorization, WriteAuthorization::ScopedGrant(_)) {
-        // T13.5 replaces this terminal seam with matching, bounded rewrite,
-        // reservation and the real guarded execute path.
-        return Err(write_auth_error(
-            WriteAuthRefusal::GrantEnforcementUnavailable,
-        ));
-    }
     Ok(())
 }
 
@@ -10080,6 +10081,9 @@ async fn execute_sql_inner(
     audit_tool: &str,
     args: ExecuteArgs,
 ) -> Result<Value, ErrorEnvelope> {
+    if args.scoped_grant.is_some() {
+        return Err(write_auth_error(WriteAuthRefusal::GrantMismatch));
+    }
     let cx = ctx.cx;
     let conn = ctx.conn;
     let active_profile = ctx.active_profile;
@@ -14535,6 +14539,26 @@ impl OracleDispatcher {
                 }
                 Some(_) => {}
             }
+        }
+        if matches!(tool, "oracle_execute" | "execute_approved")
+            && pending_execute_args
+                .as_ref()
+                .is_some_and(|args| args.scoped_grant.is_some())
+        {
+            let args = pending_execute_args
+                .take()
+                .expect("checked scoped execute arguments");
+            return Box::pin(scoped_grant_exec::execute(
+                cx,
+                self,
+                &mut state,
+                context,
+                request_budget,
+                &request_subject,
+                name,
+                args,
+            ))
+            .await;
         }
         if tool == "oracle_set_session_level" {
             let a: SetSessionLevelArgs = parse_args(name, args)?;

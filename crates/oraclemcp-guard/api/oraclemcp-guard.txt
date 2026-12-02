@@ -2190,6 +2190,7 @@ pub struct oraclemcp_guard::effective_dml_plan::DmlCallerStatementV1
 impl oraclemcp_guard::effective_dml_plan::DmlCallerStatementV1
 pub fn oraclemcp_guard::effective_dml_plan::DmlCallerStatementV1::assignments(&self) -> &alloc::collections::btree::set::BTreeSet<oraclemcp_guard::scoped_grant::ColumnIdent>
 pub fn oraclemcp_guard::effective_dml_plan::DmlCallerStatementV1::parse(&str, oraclemcp_guard::scoped_grant::GrantTargetIdentity, &str, &alloc::collections::btree::set::BTreeSet<oraclemcp_guard::scoped_grant::ColumnIdent>, &oraclemcp_guard::action_envelope::BindEnvelope) -> core::result::Result<Self, oraclemcp_guard::effective_dml_plan::DmlPlanError>
+pub fn oraclemcp_guard::effective_dml_plan::DmlCallerStatementV1::parse_for_grant(&str, oraclemcp_guard::scoped_grant::GrantTargetIdentity, &str, &alloc::collections::btree::set::BTreeSet<oraclemcp_guard::scoped_grant::ColumnIdent>, &oraclemcp_guard::action_envelope::BindEnvelope) -> core::result::Result<Self, oraclemcp_guard::effective_dml_plan::DmlPlanError>
 pub fn oraclemcp_guard::effective_dml_plan::DmlCallerStatementV1::predicate(&self) -> &oraclemcp_guard::effective_dml_plan::DmlCallerPredicateV1
 pub fn oraclemcp_guard::effective_dml_plan::DmlCallerStatementV1::statement(&self) -> &sqlparser::ast::Statement
 pub fn oraclemcp_guard::effective_dml_plan::DmlCallerStatementV1::statement_digest(&self) -> [u8; 32]
@@ -2285,6 +2286,7 @@ pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::effective_sql(&s
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::execution_bind_layout(&self) -> &[oraclemcp_guard::effective_dml_plan::DmlPlanBindV1]
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::from_verified_rewrite(oraclemcp_guard::effective_dml_plan::DmlCallerStatementV1, &oraclemcp_guard::action_envelope::ActionEnvelopeV1, [u8; 32], [u8; 32], alloc::vec::Vec<alloc::string::String>, [u8; 32], core::option::Option<sqlparser::ast::Expr>, &oraclemcp_guard::scoped_grant::ScopedGrant, u64) -> core::result::Result<Self, oraclemcp_guard::effective_dml_plan::DmlPlanError>
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::grant_binds(&self) -> &[oraclemcp_guard::scoped_grant::predicate::GrantBind]
+pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::grant_precount(&self) -> core::result::Result<oraclemcp_guard::effective_dml_plan::CountQueryPlan, oraclemcp_guard::effective_dml_plan::DmlPlanError>
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::grant_predicate(&self) -> &oraclemcp_guard::scoped_grant::GrantPredicateV1
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::grant_scope_digest(&self) -> [u8; 32]
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::impact_bind_layout(&self) -> &[oraclemcp_guard::effective_dml_plan::DmlPlanBindV1]
@@ -2293,6 +2295,7 @@ pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::matched_rule_ids
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::policy_predicate(&self) -> core::option::Option<&sqlparser::ast::Expr>
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::policy_ruleset_digest(&self) -> [u8; 32]
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::policy_schema_digest(&self) -> [u8; 32]
+pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::reserved_execution_sql(&self, &oraclemcp_guard::scoped_grant::GrantReservation<'_>) -> core::result::Result<alloc::string::String, oraclemcp_guard::effective_dml_plan::DmlPlanError>
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::rewrite(&self) -> &oraclemcp_guard::scoped_grant::rewrite::GrantRewriteV1
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::row_cap(&self) -> u64
 impl core::fmt::Debug for oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1
@@ -6388,6 +6391,7 @@ pub oraclemcp_guard::policy::PolicyNarrowing::required_level: oraclemcp_guard::l
 impl oraclemcp_guard::policy::PolicyNarrowing
 pub fn oraclemcp_guard::policy::PolicyNarrowing::identity(oraclemcp_guard::levels::OperatingLevel) -> Self
 pub fn oraclemcp_guard::policy::PolicyNarrowing::is_identity(&self) -> bool
+pub fn oraclemcp_guard::policy::PolicyNarrowing::predicate_expression(&self) -> core::result::Result<core::option::Option<sqlparser::ast::Expr>, oraclemcp_guard::policy::PolicyRewriteDenialReason>
 impl core::clone::Clone for oraclemcp_guard::policy::PolicyNarrowing
 pub fn oraclemcp_guard::policy::PolicyNarrowing::clone(&self) -> oraclemcp_guard::policy::PolicyNarrowing
 impl core::cmp::Eq for oraclemcp_guard::policy::PolicyNarrowing
@@ -11903,7 +11907,9 @@ pub oraclemcp_guard::scoped_grant::ScopedGrantLookupError::GenerationMismatch::g
 pub oraclemcp_guard::scoped_grant::ScopedGrantLookupError::GenerationMismatch::presented: u64
 pub oraclemcp_guard::scoped_grant::ScopedGrantLookupError::LaneMismatch
 pub oraclemcp_guard::scoped_grant::ScopedGrantLookupError::Revoked
+pub oraclemcp_guard::scoped_grant::ScopedGrantLookupError::RowLimit
 pub oraclemcp_guard::scoped_grant::ScopedGrantLookupError::SessionMismatch
+pub oraclemcp_guard::scoped_grant::ScopedGrantLookupError::StatementLimit
 pub oraclemcp_guard::scoped_grant::ScopedGrantLookupError::StoreFull
 pub oraclemcp_guard::scoped_grant::ScopedGrantLookupError::SubjectMismatch
 pub oraclemcp_guard::scoped_grant::ScopedGrantLookupError::Suspended
@@ -12022,8 +12028,10 @@ impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusi
 impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::scoped_grant::matcher::SetExpressionKind where V: ppv_lite86::types::MultiLane<T>
 pub fn oraclemcp_guard::scoped_grant::matcher::SetExpressionKind::vzip(self) -> V
 #[non_exhaustive] pub enum oraclemcp_guard::scoped_grant::SuspendReason
+pub oraclemcp_guard::scoped_grant::SuspendReason::AttemptedBreach
 pub oraclemcp_guard::scoped_grant::SuspendReason::ClosureDrift
 pub oraclemcp_guard::scoped_grant::SuspendReason::DigestMismatch
+pub oraclemcp_guard::scoped_grant::SuspendReason::ExecutionUncertain
 pub oraclemcp_guard::scoped_grant::SuspendReason::Operator
 pub oraclemcp_guard::scoped_grant::SuspendReason::TargetDrift
 impl core::clone::Clone for oraclemcp_guard::scoped_grant::SuspendReason
@@ -12078,15 +12086,19 @@ impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::scoped_grant::Suspend
 pub fn oraclemcp_guard::scoped_grant::SuspendReason::vzip(self) -> V
 pub enum oraclemcp_guard::scoped_grant::WriteAuthRefusal
 pub oraclemcp_guard::scoped_grant::WriteAuthRefusal::GrantAboveCeiling
-pub oraclemcp_guard::scoped_grant::WriteAuthRefusal::GrantEnforcementUnavailable
 pub oraclemcp_guard::scoped_grant::WriteAuthRefusal::GrantExpired
 pub oraclemcp_guard::scoped_grant::WriteAuthRefusal::GrantLevelNotGrantable
 pub oraclemcp_guard::scoped_grant::WriteAuthRefusal::GrantMismatch
 pub oraclemcp_guard::scoped_grant::WriteAuthRefusal::GrantPolicyFloorUnmet
 pub oraclemcp_guard::scoped_grant::WriteAuthRefusal::GrantRevoked
+pub oraclemcp_guard::scoped_grant::WriteAuthRefusal::GrantRowLimit
+pub oraclemcp_guard::scoped_grant::WriteAuthRefusal::GrantScopeViolation
+pub oraclemcp_guard::scoped_grant::WriteAuthRefusal::GrantStatementLimit
+pub oraclemcp_guard::scoped_grant::WriteAuthRefusal::GrantSuspended
 pub oraclemcp_guard::scoped_grant::WriteAuthRefusal::GrantSuspendedDrift
 pub oraclemcp_guard::scoped_grant::WriteAuthRefusal::GrantTokenKindMismatch
 pub oraclemcp_guard::scoped_grant::WriteAuthRefusal::GrantUnknown
+pub oraclemcp_guard::scoped_grant::WriteAuthRefusal::GrantWorkspaceNotEmpty
 pub oraclemcp_guard::scoped_grant::WriteAuthRefusal::SessionGate(oraclemcp_guard::levels::LevelDecision)
 impl oraclemcp_guard::scoped_grant::WriteAuthRefusal
 pub fn oraclemcp_guard::scoped_grant::WriteAuthRefusal::code(&self) -> &'static str
@@ -12802,6 +12814,47 @@ pub type oraclemcp_guard::scoped_grant::GrantPredicateV1::Output = T
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_guard::scoped_grant::GrantPredicateV1 where T: ?core::marker::Sized
 impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::scoped_grant::GrantPredicateV1 where V: ppv_lite86::types::MultiLane<T>
 pub fn oraclemcp_guard::scoped_grant::GrantPredicateV1::vzip(self) -> V
+pub struct oraclemcp_guard::scoped_grant::GrantReservation<'a>
+impl<'a> oraclemcp_guard::scoped_grant::GrantReservation<'a>
+pub fn oraclemcp_guard::scoped_grant::GrantReservation<'a>::rows(&self) -> u64
+pub fn oraclemcp_guard::scoped_grant::GrantReservation<'a>::scope_digest(&self) -> [u8; 32]
+pub fn oraclemcp_guard::scoped_grant::GrantReservation<'a>::start(self) -> core::result::Result<oraclemcp_guard::scoped_grant::RunningGrantUse<'a>, oraclemcp_guard::ScopedGrantLookupError>
+impl core::ops::drop::Drop for oraclemcp_guard::scoped_grant::GrantReservation<'_>
+pub fn oraclemcp_guard::scoped_grant::GrantReservation<'_>::drop(&mut self)
+impl<'a> core::marker::Freeze for oraclemcp_guard::scoped_grant::GrantReservation<'a>
+impl<'a> core::marker::Send for oraclemcp_guard::scoped_grant::GrantReservation<'a>
+impl<'a> core::marker::Sync for oraclemcp_guard::scoped_grant::GrantReservation<'a>
+impl<'a> core::marker::Unpin for oraclemcp_guard::scoped_grant::GrantReservation<'a>
+impl<'a> core::marker::UnsafeUnpin for oraclemcp_guard::scoped_grant::GrantReservation<'a>
+impl<'a> !core::panic::unwind_safe::RefUnwindSafe for oraclemcp_guard::scoped_grant::GrantReservation<'a>
+impl<'a> !core::panic::unwind_safe::UnwindSafe for oraclemcp_guard::scoped_grant::GrantReservation<'a>
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for oraclemcp_guard::scoped_grant::GrantReservation<'a> where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for oraclemcp_guard::scoped_grant::GrantReservation<'a> where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<T, U> core::convert::Into<U> for oraclemcp_guard::scoped_grant::GrantReservation<'a> where U: core::convert::From<T>
+pub fn oraclemcp_guard::scoped_grant::GrantReservation<'a>::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for oraclemcp_guard::scoped_grant::GrantReservation<'a> where U: core::convert::Into<T>
+pub type oraclemcp_guard::scoped_grant::GrantReservation<'a>::Error = core::convert::Infallible
+pub fn oraclemcp_guard::scoped_grant::GrantReservation<'a>::try_from(U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for oraclemcp_guard::scoped_grant::GrantReservation<'a> where U: core::convert::TryFrom<T>
+pub type oraclemcp_guard::scoped_grant::GrantReservation<'a>::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn oraclemcp_guard::scoped_grant::GrantReservation<'a>::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> asupersync::tracing_compat::Instrument for oraclemcp_guard::scoped_grant::GrantReservation<'a>
+impl<T> core::any::Any for oraclemcp_guard::scoped_grant::GrantReservation<'a> where T: 'static + ?core::marker::Sized
+pub fn oraclemcp_guard::scoped_grant::GrantReservation<'a>::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for oraclemcp_guard::scoped_grant::GrantReservation<'a> where T: ?core::marker::Sized
+pub fn oraclemcp_guard::scoped_grant::GrantReservation<'a>::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for oraclemcp_guard::scoped_grant::GrantReservation<'a> where T: ?core::marker::Sized
+pub fn oraclemcp_guard::scoped_grant::GrantReservation<'a>::borrow_mut(&mut self) -> &mut T
+impl<T> core::convert::From<T> for oraclemcp_guard::scoped_grant::GrantReservation<'a>
+pub fn oraclemcp_guard::scoped_grant::GrantReservation<'a>::from(T) -> T
+impl<T> opentelemetry::context::future_ext::FutureExt for oraclemcp_guard::scoped_grant::GrantReservation<'a>
+impl<T> tracing::instrument::Instrument for oraclemcp_guard::scoped_grant::GrantReservation<'a>
+impl<T> tracing::instrument::WithSubscriber for oraclemcp_guard::scoped_grant::GrantReservation<'a>
+impl<T> typenum::type_operators::Same for oraclemcp_guard::scoped_grant::GrantReservation<'a>
+pub type oraclemcp_guard::scoped_grant::GrantReservation<'a>::Output = T
+impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_guard::scoped_grant::GrantReservation<'a> where T: ?core::marker::Sized
+impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::scoped_grant::GrantReservation<'a> where V: ppv_lite86::types::MultiLane<T>
+pub fn oraclemcp_guard::scoped_grant::GrantReservation<'a>::vzip(self) -> V
 pub struct oraclemcp_guard::scoped_grant::GrantRewriteParts
 impl oraclemcp_guard::scoped_grant::rewrite::GrantRewriteParts
 pub fn oraclemcp_guard::scoped_grant::rewrite::GrantRewriteParts::assignments(&self) -> &[sqlparser::ast::Assignment]
@@ -13317,6 +13370,44 @@ pub type oraclemcp_guard::scoped_grant::matcher::ResolvedDmlTarget::Output = T
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_guard::scoped_grant::matcher::ResolvedDmlTarget where T: ?core::marker::Sized
 impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::scoped_grant::matcher::ResolvedDmlTarget where V: ppv_lite86::types::MultiLane<T>
 pub fn oraclemcp_guard::scoped_grant::matcher::ResolvedDmlTarget::vzip(self) -> V
+pub struct oraclemcp_guard::scoped_grant::RunningGrantUse<'a>(_)
+impl oraclemcp_guard::scoped_grant::RunningGrantUse<'_>
+pub fn oraclemcp_guard::scoped_grant::RunningGrantUse<'_>::check_affected_rows(&self, u64) -> core::result::Result<(), oraclemcp_guard::ScopedGrantLookupError>
+pub fn oraclemcp_guard::scoped_grant::RunningGrantUse<'_>::finalize(self, u64) -> core::result::Result<(), oraclemcp_guard::ScopedGrantLookupError>
+impl<'a> core::marker::Freeze for oraclemcp_guard::scoped_grant::RunningGrantUse<'a>
+impl<'a> core::marker::Send for oraclemcp_guard::scoped_grant::RunningGrantUse<'a>
+impl<'a> core::marker::Sync for oraclemcp_guard::scoped_grant::RunningGrantUse<'a>
+impl<'a> core::marker::Unpin for oraclemcp_guard::scoped_grant::RunningGrantUse<'a>
+impl<'a> core::marker::UnsafeUnpin for oraclemcp_guard::scoped_grant::RunningGrantUse<'a>
+impl<'a> !core::panic::unwind_safe::RefUnwindSafe for oraclemcp_guard::scoped_grant::RunningGrantUse<'a>
+impl<'a> !core::panic::unwind_safe::UnwindSafe for oraclemcp_guard::scoped_grant::RunningGrantUse<'a>
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for oraclemcp_guard::scoped_grant::RunningGrantUse<'a> where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for oraclemcp_guard::scoped_grant::RunningGrantUse<'a> where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<T, U> core::convert::Into<U> for oraclemcp_guard::scoped_grant::RunningGrantUse<'a> where U: core::convert::From<T>
+pub fn oraclemcp_guard::scoped_grant::RunningGrantUse<'a>::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for oraclemcp_guard::scoped_grant::RunningGrantUse<'a> where U: core::convert::Into<T>
+pub type oraclemcp_guard::scoped_grant::RunningGrantUse<'a>::Error = core::convert::Infallible
+pub fn oraclemcp_guard::scoped_grant::RunningGrantUse<'a>::try_from(U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for oraclemcp_guard::scoped_grant::RunningGrantUse<'a> where U: core::convert::TryFrom<T>
+pub type oraclemcp_guard::scoped_grant::RunningGrantUse<'a>::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn oraclemcp_guard::scoped_grant::RunningGrantUse<'a>::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> asupersync::tracing_compat::Instrument for oraclemcp_guard::scoped_grant::RunningGrantUse<'a>
+impl<T> core::any::Any for oraclemcp_guard::scoped_grant::RunningGrantUse<'a> where T: 'static + ?core::marker::Sized
+pub fn oraclemcp_guard::scoped_grant::RunningGrantUse<'a>::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for oraclemcp_guard::scoped_grant::RunningGrantUse<'a> where T: ?core::marker::Sized
+pub fn oraclemcp_guard::scoped_grant::RunningGrantUse<'a>::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for oraclemcp_guard::scoped_grant::RunningGrantUse<'a> where T: ?core::marker::Sized
+pub fn oraclemcp_guard::scoped_grant::RunningGrantUse<'a>::borrow_mut(&mut self) -> &mut T
+impl<T> core::convert::From<T> for oraclemcp_guard::scoped_grant::RunningGrantUse<'a>
+pub fn oraclemcp_guard::scoped_grant::RunningGrantUse<'a>::from(T) -> T
+impl<T> opentelemetry::context::future_ext::FutureExt for oraclemcp_guard::scoped_grant::RunningGrantUse<'a>
+impl<T> tracing::instrument::Instrument for oraclemcp_guard::scoped_grant::RunningGrantUse<'a>
+impl<T> tracing::instrument::WithSubscriber for oraclemcp_guard::scoped_grant::RunningGrantUse<'a>
+impl<T> typenum::type_operators::Same for oraclemcp_guard::scoped_grant::RunningGrantUse<'a>
+pub type oraclemcp_guard::scoped_grant::RunningGrantUse<'a>::Output = T
+impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_guard::scoped_grant::RunningGrantUse<'a> where T: ?core::marker::Sized
+impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::scoped_grant::RunningGrantUse<'a> where V: ppv_lite86::types::MultiLane<T>
+pub fn oraclemcp_guard::scoped_grant::RunningGrantUse<'a>::vzip(self) -> V
 pub struct oraclemcp_guard::scoped_grant::ScopeDigests
 pub oraclemcp_guard::scoped_grant::ScopeDigests::binding: [u8; 32]
 pub oraclemcp_guard::scoped_grant::ScopeDigests::shape: [u8; 32]
@@ -13621,13 +13712,14 @@ impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::scoped_grant::ScopedG
 pub fn oraclemcp_guard::scoped_grant::ScopedGrantStatus::vzip(self) -> V
 pub struct oraclemcp_guard::scoped_grant::ScopedGrantStore
 impl oraclemcp_guard::ScopedGrantStore
-pub fn oraclemcp_guard::ScopedGrantStore::drop_grant(&self, &str, &oraclemcp_guard::exec_grant::ExecGrantBinding) -> core::result::Result<(), oraclemcp_guard::ScopedGrantLookupError>
+pub async fn oraclemcp_guard::ScopedGrantStore::drop_grant(&self, &str, &oraclemcp_guard::exec_grant::ExecGrantBinding) -> core::result::Result<(), oraclemcp_guard::ScopedGrantLookupError>
 pub fn oraclemcp_guard::ScopedGrantStore::get(&self, &str, &oraclemcp_guard::exec_grant::ExecGrantBinding) -> core::result::Result<alloc::sync::Arc<oraclemcp_guard::scoped_grant::ScopedGrant>, oraclemcp_guard::ScopedGrantLookupError>
 pub fn oraclemcp_guard::ScopedGrantStore::invalidate_generation(&self, &str, &str, u64) -> usize
 pub fn oraclemcp_guard::ScopedGrantStore::issue(&self, oraclemcp_guard::scoped_grant::ScopedGrant) -> core::result::Result<alloc::string::String, oraclemcp_guard::ScopedGrantLookupError>
 pub fn oraclemcp_guard::ScopedGrantStore::list_for_binding(&self, &oraclemcp_guard::exec_grant::ExecGrantBinding) -> alloc::vec::Vec<oraclemcp_guard::scoped_grant::ScopedGrantSummary>
 pub fn oraclemcp_guard::ScopedGrantStore::new() -> Self
 pub fn oraclemcp_guard::ScopedGrantStore::purge_expired(&self) -> usize
+pub fn oraclemcp_guard::ScopedGrantStore::reserve<'a>(&'a self, &str, &oraclemcp_guard::exec_grant::ExecGrantBinding, u64) -> core::result::Result<oraclemcp_guard::scoped_grant::GrantReservation<'a>, oraclemcp_guard::ScopedGrantLookupError>
 pub fn oraclemcp_guard::ScopedGrantStore::revoke_all(&self) -> usize
 pub fn oraclemcp_guard::ScopedGrantStore::suspend(&self, &str, oraclemcp_guard::scoped_grant::SuspendReason) -> core::result::Result<(), oraclemcp_guard::ScopedGrantLookupError>
 impl core::default::Default for oraclemcp_guard::ScopedGrantStore
@@ -13637,7 +13729,7 @@ impl core::marker::Send for oraclemcp_guard::ScopedGrantStore
 impl core::marker::Sync for oraclemcp_guard::ScopedGrantStore
 impl core::marker::Unpin for oraclemcp_guard::ScopedGrantStore
 impl core::marker::UnsafeUnpin for oraclemcp_guard::ScopedGrantStore
-impl core::panic::unwind_safe::RefUnwindSafe for oraclemcp_guard::ScopedGrantStore
+impl !core::panic::unwind_safe::RefUnwindSafe for oraclemcp_guard::ScopedGrantStore
 impl core::panic::unwind_safe::UnwindSafe for oraclemcp_guard::ScopedGrantStore
 impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for oraclemcp_guard::ScopedGrantStore where ST: ?core::marker::Sized, DT: ?core::marker::Sized
 impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for oraclemcp_guard::ScopedGrantStore where ST: ?core::marker::Sized, DT: ?core::marker::Sized
@@ -18089,7 +18181,9 @@ pub oraclemcp_guard::ScopedGrantLookupError::GenerationMismatch::granted: u64
 pub oraclemcp_guard::ScopedGrantLookupError::GenerationMismatch::presented: u64
 pub oraclemcp_guard::ScopedGrantLookupError::LaneMismatch
 pub oraclemcp_guard::ScopedGrantLookupError::Revoked
+pub oraclemcp_guard::ScopedGrantLookupError::RowLimit
 pub oraclemcp_guard::ScopedGrantLookupError::SessionMismatch
+pub oraclemcp_guard::ScopedGrantLookupError::StatementLimit
 pub oraclemcp_guard::ScopedGrantLookupError::StoreFull
 pub oraclemcp_guard::ScopedGrantLookupError::SubjectMismatch
 pub oraclemcp_guard::ScopedGrantLookupError::Suspended
@@ -19655,6 +19749,7 @@ pub struct oraclemcp_guard::DmlCallerStatementV1
 impl oraclemcp_guard::effective_dml_plan::DmlCallerStatementV1
 pub fn oraclemcp_guard::effective_dml_plan::DmlCallerStatementV1::assignments(&self) -> &alloc::collections::btree::set::BTreeSet<oraclemcp_guard::scoped_grant::ColumnIdent>
 pub fn oraclemcp_guard::effective_dml_plan::DmlCallerStatementV1::parse(&str, oraclemcp_guard::scoped_grant::GrantTargetIdentity, &str, &alloc::collections::btree::set::BTreeSet<oraclemcp_guard::scoped_grant::ColumnIdent>, &oraclemcp_guard::action_envelope::BindEnvelope) -> core::result::Result<Self, oraclemcp_guard::effective_dml_plan::DmlPlanError>
+pub fn oraclemcp_guard::effective_dml_plan::DmlCallerStatementV1::parse_for_grant(&str, oraclemcp_guard::scoped_grant::GrantTargetIdentity, &str, &alloc::collections::btree::set::BTreeSet<oraclemcp_guard::scoped_grant::ColumnIdent>, &oraclemcp_guard::action_envelope::BindEnvelope) -> core::result::Result<Self, oraclemcp_guard::effective_dml_plan::DmlPlanError>
 pub fn oraclemcp_guard::effective_dml_plan::DmlCallerStatementV1::predicate(&self) -> &oraclemcp_guard::effective_dml_plan::DmlCallerPredicateV1
 pub fn oraclemcp_guard::effective_dml_plan::DmlCallerStatementV1::statement(&self) -> &sqlparser::ast::Statement
 pub fn oraclemcp_guard::effective_dml_plan::DmlCallerStatementV1::statement_digest(&self) -> [u8; 32]
@@ -19824,6 +19919,7 @@ pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::effective_sql(&s
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::execution_bind_layout(&self) -> &[oraclemcp_guard::effective_dml_plan::DmlPlanBindV1]
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::from_verified_rewrite(oraclemcp_guard::effective_dml_plan::DmlCallerStatementV1, &oraclemcp_guard::action_envelope::ActionEnvelopeV1, [u8; 32], [u8; 32], alloc::vec::Vec<alloc::string::String>, [u8; 32], core::option::Option<sqlparser::ast::Expr>, &oraclemcp_guard::scoped_grant::ScopedGrant, u64) -> core::result::Result<Self, oraclemcp_guard::effective_dml_plan::DmlPlanError>
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::grant_binds(&self) -> &[oraclemcp_guard::scoped_grant::predicate::GrantBind]
+pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::grant_precount(&self) -> core::result::Result<oraclemcp_guard::effective_dml_plan::CountQueryPlan, oraclemcp_guard::effective_dml_plan::DmlPlanError>
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::grant_predicate(&self) -> &oraclemcp_guard::scoped_grant::GrantPredicateV1
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::grant_scope_digest(&self) -> [u8; 32]
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::impact_bind_layout(&self) -> &[oraclemcp_guard::effective_dml_plan::DmlPlanBindV1]
@@ -19832,6 +19928,7 @@ pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::matched_rule_ids
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::policy_predicate(&self) -> core::option::Option<&sqlparser::ast::Expr>
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::policy_ruleset_digest(&self) -> [u8; 32]
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::policy_schema_digest(&self) -> [u8; 32]
+pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::reserved_execution_sql(&self, &oraclemcp_guard::scoped_grant::GrantReservation<'_>) -> core::result::Result<alloc::string::String, oraclemcp_guard::effective_dml_plan::DmlPlanError>
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::rewrite(&self) -> &oraclemcp_guard::scoped_grant::rewrite::GrantRewriteV1
 pub fn oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1::row_cap(&self) -> u64
 impl core::fmt::Debug for oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1
@@ -22885,13 +22982,14 @@ impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::scoped_grant::ScopedG
 pub fn oraclemcp_guard::scoped_grant::ScopedGrantStatus::vzip(self) -> V
 pub struct oraclemcp_guard::ScopedGrantStore
 impl oraclemcp_guard::ScopedGrantStore
-pub fn oraclemcp_guard::ScopedGrantStore::drop_grant(&self, &str, &oraclemcp_guard::exec_grant::ExecGrantBinding) -> core::result::Result<(), oraclemcp_guard::ScopedGrantLookupError>
+pub async fn oraclemcp_guard::ScopedGrantStore::drop_grant(&self, &str, &oraclemcp_guard::exec_grant::ExecGrantBinding) -> core::result::Result<(), oraclemcp_guard::ScopedGrantLookupError>
 pub fn oraclemcp_guard::ScopedGrantStore::get(&self, &str, &oraclemcp_guard::exec_grant::ExecGrantBinding) -> core::result::Result<alloc::sync::Arc<oraclemcp_guard::scoped_grant::ScopedGrant>, oraclemcp_guard::ScopedGrantLookupError>
 pub fn oraclemcp_guard::ScopedGrantStore::invalidate_generation(&self, &str, &str, u64) -> usize
 pub fn oraclemcp_guard::ScopedGrantStore::issue(&self, oraclemcp_guard::scoped_grant::ScopedGrant) -> core::result::Result<alloc::string::String, oraclemcp_guard::ScopedGrantLookupError>
 pub fn oraclemcp_guard::ScopedGrantStore::list_for_binding(&self, &oraclemcp_guard::exec_grant::ExecGrantBinding) -> alloc::vec::Vec<oraclemcp_guard::scoped_grant::ScopedGrantSummary>
 pub fn oraclemcp_guard::ScopedGrantStore::new() -> Self
 pub fn oraclemcp_guard::ScopedGrantStore::purge_expired(&self) -> usize
+pub fn oraclemcp_guard::ScopedGrantStore::reserve<'a>(&'a self, &str, &oraclemcp_guard::exec_grant::ExecGrantBinding, u64) -> core::result::Result<oraclemcp_guard::scoped_grant::GrantReservation<'a>, oraclemcp_guard::ScopedGrantLookupError>
 pub fn oraclemcp_guard::ScopedGrantStore::revoke_all(&self) -> usize
 pub fn oraclemcp_guard::ScopedGrantStore::suspend(&self, &str, oraclemcp_guard::scoped_grant::SuspendReason) -> core::result::Result<(), oraclemcp_guard::ScopedGrantLookupError>
 impl core::default::Default for oraclemcp_guard::ScopedGrantStore
@@ -22901,7 +22999,7 @@ impl core::marker::Send for oraclemcp_guard::ScopedGrantStore
 impl core::marker::Sync for oraclemcp_guard::ScopedGrantStore
 impl core::marker::Unpin for oraclemcp_guard::ScopedGrantStore
 impl core::marker::UnsafeUnpin for oraclemcp_guard::ScopedGrantStore
-impl core::panic::unwind_safe::RefUnwindSafe for oraclemcp_guard::ScopedGrantStore
+impl !core::panic::unwind_safe::RefUnwindSafe for oraclemcp_guard::ScopedGrantStore
 impl core::panic::unwind_safe::UnwindSafe for oraclemcp_guard::ScopedGrantStore
 impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for oraclemcp_guard::ScopedGrantStore where ST: ?core::marker::Sized, DT: ?core::marker::Sized
 impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for oraclemcp_guard::ScopedGrantStore where ST: ?core::marker::Sized, DT: ?core::marker::Sized

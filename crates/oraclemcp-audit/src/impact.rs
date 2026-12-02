@@ -80,6 +80,7 @@ impl AuditRecord {
             self.revalidated_at,
         );
         self.entry_hash = bind_custom_tool_v15(&self.entry_hash, self.db_evidence.as_ref());
+        self.entry_hash = bind_grant_use_v16(&self.entry_hash, self.db_evidence.as_ref());
         self.signature = Some(key.sign(&self.entry_hash));
         self
     }

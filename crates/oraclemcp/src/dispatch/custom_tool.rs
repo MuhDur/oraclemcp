@@ -648,9 +648,7 @@ fn package_call_args(
         .cloned()
         .ok_or_else(|| invalid_args("package arguments must be an object"))?;
     if object.contains_key("scoped_grant") {
-        return Err(write_auth_error(
-            WriteAuthRefusal::GrantEnforcementUnavailable,
-        ));
+        return Err(write_auth_error(WriteAuthRefusal::GrantLevelNotGrantable));
     }
     let commit = consume_custom_tool_control_bool(&mut object, &def.name, &["commit"])?;
     let confirm = consume_custom_tool_control_string(
@@ -662,9 +660,7 @@ fn package_call_args(
         .as_deref()
         .is_some_and(|token| token.starts_with("sgr1."))
     {
-        return Err(write_auth_error(
-            WriteAuthRefusal::GrantEnforcementUnavailable,
-        ));
+        return Err(write_auth_error(WriteAuthRefusal::GrantTokenKindMismatch));
     }
     let values: HashMap<_, _> = bind_params(def, &Value::Object(object))?
         .into_iter()

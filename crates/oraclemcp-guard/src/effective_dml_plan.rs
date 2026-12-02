@@ -31,7 +31,7 @@ use crate::scoped_grant::{
 
 const PLAN_DOMAIN: &[u8] = b"omcp/effective-dml-plan/v1";
 /// Every change to the W13 SQL template must change this version.
-pub const DML_REWRITE_ALGORITHM_VERSION: u16 = 2;
+pub const DML_REWRITE_ALGORITHM_VERSION: u16 = 3;
 const MAX_CONJUNCTS: usize = 64;
 const MAX_PREDICATE_DEPTH: usize = 32;
 
@@ -159,6 +159,77 @@ impl DmlCallerStatementV1 {
             .map_err(|_| DmlPlanError::Parse)?
             .try_into()
             .map_err(|_| DmlPlanError::UnsupportedStatement)?;
+        Self::from_statement(sql, statement, target, current_schema, columns, binds)
+    }
+
+    /// Bind unique Oracle placeholder names to the positional argument array
+    /// for scoped execution. The envelope retains the original statement digest.
+    pub fn parse_for_grant(
+        sql: &str,
+        target: GrantTargetIdentity,
+        current_schema: &str,
+        columns: &BTreeSet<ColumnIdent>,
+        binds: &BindEnvelope,
+    ) -> Result<Self, DmlPlanError> {
+        use std::ops::ControlFlow;
+        if binds.arity != binds.types.len() {
+            return Err(DmlPlanError::BindCountMismatch);
+        }
+        let [mut statement]: [Statement; 1] = Parser::parse_sql(&OracleDialect {}, sql)
+            .map_err(|_| DmlPlanError::Parse)?
+            .try_into()
+            .map_err(|_| DmlPlanError::UnsupportedStatement)?;
+        let mut names = BTreeSet::new();
+        let mut numbered = false;
+        let result = sqlparser::ast::visit_expressions_mut(&mut statement, |expr| {
+            let Expr::Value(value) = expr else {
+                return ControlFlow::Continue(());
+            };
+            let Value::Placeholder(raw) = &value.value else {
+                return ControlFlow::Continue(());
+            };
+            let Some(name) = raw.strip_prefix(':') else {
+                return ControlFlow::Break(DmlPlanError::InvalidBind);
+            };
+            if name.is_empty() {
+                return ControlFlow::Break(DmlPlanError::InvalidBind);
+            }
+            if name.bytes().all(|b| b.is_ascii_digit()) {
+                numbered = true;
+                return ControlFlow::Continue(());
+            }
+            let name = name.to_ascii_uppercase();
+            if name.starts_with("OMCP_G") {
+                return ControlFlow::Break(DmlPlanError::ReservedBindName);
+            }
+            if !name.as_bytes()[0].is_ascii_alphabetic()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'#'))
+                || !names.insert(name)
+            {
+                return ControlFlow::Break(DmlPlanError::InvalidBind);
+            }
+            value.value = Value::Placeholder(format!(":{}", names.len()));
+            ControlFlow::Continue(())
+        });
+        if let ControlFlow::Break(error) = result {
+            return Err(error);
+        }
+        if numbered && !names.is_empty() {
+            return Err(DmlPlanError::InvalidBind);
+        }
+        Self::from_statement(sql, statement, target, current_schema, columns, binds)
+    }
+
+    fn from_statement(
+        sql: &str,
+        statement: Statement,
+        target: GrantTargetIdentity,
+        current_schema: &str,
+        columns: &BTreeSet<ColumnIdent>,
+        binds: &BindEnvelope,
+    ) -> Result<Self, DmlPlanError> {
         let mut bind_positions = BTreeSet::new();
         let mut predicate_binds = BTreeSet::new();
         let mut predicate_columns = BTreeSet::new();
@@ -309,6 +380,20 @@ fn check_target(
     target: &GrantTargetIdentity,
     current_schema: &str,
 ) -> Result<(), DmlPlanError> {
+    if let Some(synonym) = &target.resolved_via {
+        // A public synonym is named without a schema. Catalog resolution at
+        // use time must still prove its object id and the final table identity.
+        if synonym.owner == "PUBLIC" {
+            let TableFactor::Table { name, .. } = relation else {
+                return Err(DmlPlanError::TargetMismatch);
+            };
+            if name.0.len() != 1 {
+                return Err(DmlPlanError::TargetMismatch);
+            }
+            return check_table_target(relation, current_schema, &synonym.name, current_schema);
+        }
+        return check_table_target(relation, &synonym.owner, &synonym.name, current_schema);
+    }
     check_table_target(relation, &target.owner, &target.object_name, current_schema)
 }
 
@@ -794,6 +879,33 @@ impl EffectiveDmlPlanV1 {
         &self.impact_count_template
     }
 
+    /// Count the full authorized selection before reserving credits. The
+    /// preview count retains its display cap; this limit check must see excess rows.
+    pub fn grant_precount(&self) -> Result<CountQueryPlan, DmlPlanError> {
+        let sql = impact_count_template(
+            self.rewrite.parts().target(),
+            self.rewrite.uncapped_selection(),
+        )?;
+        let binds = bind_layout(&sql, self.caller.binds.arity, self.grant_binds())?;
+        Ok(CountQueryPlan { sql, binds })
+    }
+
+    /// Render a single breach-detection row above the acquired reservation.
+    /// The caller must roll back and suspend on that row before any commit.
+    pub fn reserved_execution_sql(
+        &self,
+        reservation: &crate::scoped_grant::GrantReservation<'_>,
+    ) -> Result<String, DmlPlanError> {
+        if reservation.scope_digest() != self.grant_scope_digest
+            || reservation.rows() > self.row_cap
+        {
+            return Err(DmlPlanError::GrantMismatch);
+        }
+        self.rewrite
+            .render_reserved(reservation.rows() + 1)
+            .map_err(|_| DmlPlanError::InvalidEffectivePlan)
+    }
+
     #[must_use]
     pub fn effective_selection(&self) -> &Expr {
         self.rewrite.effective_selection()
@@ -874,6 +986,10 @@ impl EffectiveDmlPlanV1 {
         bytes.extend_from_slice(&self.row_cap.to_be_bytes());
         put(&mut bytes, self.effective_sql().as_bytes());
         put(&mut bytes, self.impact_count_template.as_bytes());
+        put(
+            &mut bytes,
+            self.rewrite.uncapped_selection().to_string().as_bytes(),
+        );
         for layout in [&self.execution_bind_layout, &self.impact_bind_layout] {
             bytes.extend_from_slice(&(layout.len() as u64).to_be_bytes());
             for slot in layout {

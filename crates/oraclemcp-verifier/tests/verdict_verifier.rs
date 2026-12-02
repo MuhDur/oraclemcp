@@ -119,6 +119,32 @@ fn verifies_pre_quarantine_schema_certificate() {
 }
 
 #[test]
+fn verifies_schema_15_certificate_after_scoped_grant_schema_upgrade() {
+    let sql = "SELECT 1 FROM dual";
+    let (certificate, mut record, key) = evidence_for(sql);
+    // v15 binds the v14 record above and the absent custom-tool evidence.
+    record.schema_version = 15;
+    record.entry_hash =
+        "sha256:175bf6d822786ee9973dbb2f7f5c8039f876aa33f47eed36be05c7c81fb5044a".into();
+    record.signature =
+        Some("hmac-sha256:4d83611d58afa353d6649d71cc589b3b9cf90ca715916b2dbc2515555ba0a9db".into());
+    let certificate = certificate
+        .bind_to_persisted_audit(
+            &record.sql_sha256,
+            record.verdict_certificate_core_hash.as_deref(),
+            &record.entry_hash,
+        )
+        .unwrap();
+    verify_verdict(VerdictEvidence {
+        sql,
+        certificate: &certificate,
+        audit_record: &record,
+        audit_keys: &[key],
+    })
+    .unwrap();
+}
+
+#[test]
 fn externally_rederives_a_live_proven_base_read_without_weakening_admission() {
     let sql = "SELECT id FROM app.orders";
     let certificate = Classifier::default()

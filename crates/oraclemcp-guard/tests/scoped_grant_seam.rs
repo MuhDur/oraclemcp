@@ -28,6 +28,13 @@ fn binding() -> ExecGrantBinding {
     ExecGrantBinding::new("sess-1", "lane-1", "subject-1", 1)
 }
 
+fn run<F: std::future::Future>(future: F) -> F::Output {
+    asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
 fn col(name: &str) -> ColumnIdent {
     ColumnIdent::new(name).unwrap()
 }
@@ -565,7 +572,7 @@ fn scoped_grant_dies_on_generation_change_drop_and_ttl() {
         ),
     ] {
         assert_eq!(store.get(&id, &other).unwrap_err(), expected);
-        assert!(store.drop_grant(&id, &other).is_err());
+        assert!(run(store.drop_grant(&id, &other)).is_err());
     }
     assert!(
         store.get(&id, &b).is_ok(),
@@ -596,13 +603,13 @@ fn scoped_grant_dies_on_generation_change_drop_and_ttl() {
 
     // Explicit drop.
     let id = store.issue(grant(request())).unwrap();
-    store.drop_grant(&id, &b).unwrap();
+    run(store.drop_grant(&id, &b)).unwrap();
     assert_eq!(
         store.get(&id, &b).unwrap_err(),
         ScopedGrantLookupError::Revoked
     );
     assert_eq!(
-        store.drop_grant(&id, &b).unwrap_err(),
+        run(store.drop_grant(&id, &b)).unwrap_err(),
         ScopedGrantLookupError::Revoked
     );
 
@@ -647,6 +654,129 @@ fn scoped_grant_dies_on_generation_change_drop_and_ttl() {
 }
 
 #[test]
+fn grant_store_concurrent_reserve_total_rows_one_wins() {
+    let store = ScopedGrantStore::new();
+    let mut req = request();
+    req.limits.max_total_rows = 5;
+    let id = store.issue(grant(req)).unwrap();
+    let gate = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let attempt = || {
+            gate.wait();
+            store.reserve(&id, &binding(), 5)?.start()?.finalize(5)
+        };
+        let other = scope.spawn(attempt);
+        let results = [attempt(), other.join().unwrap()];
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(results.contains(&Err(ScopedGrantLookupError::RowLimit)));
+    });
+}
+
+#[test]
+fn grant_store_releases_unused_credits_and_charges_attempts() {
+    let mut req = request();
+    req.limits = GrantLimits {
+        max_rows_per_statement: 5,
+        max_total_rows: 5,
+        max_statements: 2,
+    };
+    let store = ScopedGrantStore::new();
+    let id = store.issue(grant(req)).unwrap();
+    let binding = binding();
+    assert!(matches!(
+        store.reserve(&id, &binding, 6),
+        Err(ScopedGrantLookupError::RowLimit)
+    ));
+    drop(store.reserve(&id, &binding, 5).unwrap());
+    store
+        .reserve(&id, &binding, 5)
+        .unwrap()
+        .start()
+        .unwrap()
+        .finalize(2)
+        .unwrap();
+    assert!(matches!(
+        store.reserve(&id, &binding, 4),
+        Err(ScopedGrantLookupError::RowLimit)
+    ));
+    store
+        .reserve(&id, &binding, 3)
+        .unwrap()
+        .start()
+        .unwrap()
+        .finalize(3)
+        .unwrap();
+    assert!(matches!(
+        store.reserve(&id, &binding, 0),
+        Err(ScopedGrantLookupError::StatementLimit)
+    ));
+}
+
+#[test]
+fn grant_store_reserve_vs_revoke_single_outcome() {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+    let store = ScopedGrantStore::new();
+    let binding = binding();
+    let id = store.issue(grant(request())).unwrap();
+    let reserved = store.reserve(&id, &binding, 5).unwrap();
+    run(store.drop_grant(&id, &binding)).unwrap();
+    assert!(matches!(
+        reserved.start(),
+        Err(ScopedGrantLookupError::Revoked)
+    ));
+
+    let id = store.issue(grant(request())).unwrap();
+    let running = store.reserve(&id, &binding, 5).unwrap().start().unwrap();
+    let mut revoke = Box::pin(store.drop_grant(&id, &binding));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(revoke.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        store.reserve(&id, &binding, 1),
+        Err(ScopedGrantLookupError::Revoked)
+    ));
+    running.finalize(3).unwrap();
+    run(revoke).unwrap();
+}
+
+#[test]
+fn grant_store_zero_count_and_uncertain_submission_suspend() {
+    use oraclemcp_guard::scoped_grant::SuspendReason;
+    let store = ScopedGrantStore::new();
+    let b = binding();
+    let id = store.issue(grant(request())).unwrap();
+    let run = store.reserve(&id, &b, 0).unwrap().start().unwrap();
+    assert_eq!(
+        run.check_affected_rows(1),
+        Err(ScopedGrantLookupError::RowLimit)
+    );
+    assert!(matches!(
+        store.reserve(&id, &b, 0),
+        Err(ScopedGrantLookupError::Suspended {
+            reason: SuspendReason::AttemptedBreach
+        })
+    ));
+    assert_eq!(run.finalize(1), Err(ScopedGrantLookupError::RowLimit));
+    assert!(matches!(
+        store.get(&id, &b),
+        Err(ScopedGrantLookupError::Suspended {
+            reason: SuspendReason::AttemptedBreach
+        })
+    ));
+
+    let id = store.issue(grant(request())).unwrap();
+    drop(store.reserve(&id, &b, 3).unwrap().start().unwrap());
+    assert!(matches!(
+        store.get(&id, &b),
+        Err(ScopedGrantLookupError::Suspended {
+            reason: SuspendReason::ExecutionUncertain
+        })
+    ));
+}
+
+#[test]
 fn scoped_grant_store_refuses_when_full_without_evicting_live_grants() {
     let store = ScopedGrantStore::new();
     let template = grant(request());
@@ -659,7 +789,7 @@ fn scoped_grant_store_refuses_when_full_without_evicting_live_grants() {
     );
     assert!(store.get(&ids[0], &binding()).is_ok());
     // A tombstone frees a slot.
-    store.drop_grant(&ids[0], &binding()).unwrap();
+    run(store.drop_grant(&ids[0], &binding())).unwrap();
     assert!(store.issue(template).is_ok());
 }
 

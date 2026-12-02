@@ -43,8 +43,8 @@ pub use hmac::{
 pub use keyring::{AuditKeyring, AuditKeyringError};
 pub use record::{
     AUDIT_SCHEMA_VERSION, AuditCancel, AuditCorrelation, AuditCustomTool, AuditDecision,
-    AuditEntryDraft, AuditFailureCause, AuditFailureCauseError, AuditImpactBinding, AuditOutcome,
-    AuditRecord, AuditResultMaskingAction, AuditResultMaskingCertificate,
+    AuditEntryDraft, AuditFailureCause, AuditFailureCauseError, AuditGrantUse, AuditImpactBinding,
+    AuditOutcome, AuditRecord, AuditResultMaskingAction, AuditResultMaskingCertificate,
     AuditResultMaskingColumnDecision, AuditResultMaskingSource, AuditRevalidationStage,
     AuditSubject, AuditVerdict, AuditVerdictCertificate, AuditVerdictCertificateError,
     AuditVerdictConstruct, AuditVerdictDerivationStep, AuditVerdictOperatingLevel,

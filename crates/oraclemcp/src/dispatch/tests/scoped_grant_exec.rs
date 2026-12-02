@@ -1,0 +1,859 @@
+use super::*;
+use asupersync::runtime::RuntimeBuilder;
+use oraclemcp_audit::{FileAuditSink, SigningKey};
+use oraclemcp_db::{OracleConnectOptions, RustOracleConnection};
+use oraclemcp_guard::scoped_grant::admission::admit_grant_target;
+use oraclemcp_guard::{
+    ClosureFingerprints, EffectiveCeiling, GrantComparison, GrantLimits, GrantOp, GrantOperand,
+    GrantPredicateV1, GrantValue, GrantVerbs, LastDdlTime, ScopedGrantRequest,
+};
+
+fn run<F: Future<Output = ()>>(future: F) {
+    let reactor = asupersync::runtime::reactor::create_reactor().unwrap();
+    RuntimeBuilder::current_thread()
+        .with_reactor(reactor)
+        .build()
+        .unwrap()
+        .block_on(future);
+}
+
+struct AuditFile {
+    _dir: tempfile::TempDir,
+    log: PathBuf,
+    auditor: Arc<Auditor>,
+}
+impl AuditFile {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("audit.jsonl");
+        let auditor = Arc::new(Auditor::new(
+            Box::new(FileAuditSink::open(&log).unwrap()),
+            SigningKey::new("grant_test", vec![4; 32]).unwrap(),
+        ));
+        Self {
+            _dir: dir,
+            log,
+            auditor,
+        }
+    }
+    fn usages(&self) -> Vec<AuditGrantUse> {
+        std::fs::read_to_string(&self.log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<oraclemcp_audit::AuditRecord>(line).unwrap())
+            .filter_map(|record| {
+                assert!(record.hash_is_valid());
+                record.db_evidence?.grant_use
+            })
+            .collect()
+    }
+}
+
+fn tenant_predicate() -> GrantPredicateV1 {
+    GrantPredicateV1::new(vec![GrantComparison {
+        column: ColumnIdent::new("TENANT_ID").unwrap(),
+        op: GrantOp::Eq,
+        operand: GrantOperand::Single(GrantValue::number("7").unwrap()),
+    }])
+}
+
+fn scoped(
+    binding: ExecGrantBinding,
+    target: GrantTargetIdentity,
+    closure: ClosureFingerprints,
+    ddl: LastDdlTime,
+    allow_commit: bool,
+    row_predicate: GrantPredicateV1,
+) -> ScopedGrant {
+    ScopedGrant::new(
+        ScopedGrantRequest {
+            profile: "dev".into(),
+            binding,
+            verbs: vec!["UPDATE".into()],
+            target,
+            columns: BTreeSet::from([ColumnIdent::new("STATUS").unwrap()]),
+            row_predicate,
+            limits: GrantLimits {
+                max_rows_per_statement: 5,
+                max_statements: 10,
+                max_total_rows: 5,
+            },
+            ttl: Duration::from_secs(300),
+            commit_allowed: allow_commit,
+            closure,
+            last_ddl_time: ddl,
+        },
+        EffectiveCeiling {
+            profile_max_level: OperatingLevel::ReadWrite,
+            oauth_ceiling: None,
+        },
+        false,
+        &SCOPED_GRANT_KEY,
+    )
+    .unwrap()
+}
+
+fn dispatcher(conn: Box<dyn OracleConnection>, audit: &AuditFile) -> OracleDispatcher {
+    OracleDispatcher::new_with_profile_level(
+        conn,
+        Some("dev".into()),
+        SessionLevelState::new(OperatingLevel::ReadWrite, false),
+    )
+    .with_auditor(audit.auditor.clone())
+    .with_request_timeout(Some(Duration::from_secs(90)))
+}
+
+async fn call(cx: &Cx, dispatcher: &OracleDispatcher, args: Value) -> Result<Value, ErrorEnvelope> {
+    dispatcher
+        .dispatch_with_cx_inner(
+            cx,
+            DispatchContext::default(),
+            "oracle_execute",
+            args,
+            &std::cell::Cell::new(false),
+        )
+        .await
+}
+
+fn reference(state: &DispatcherState, grant: ScopedGrant) -> (String, String) {
+    let digest = grant.scope_digest();
+    let binding = grant.binding().clone();
+    let id = state.scoped_grants.issue(grant).unwrap();
+    let reference = SignedGrantRef::sign(&SCOPED_GRANT_KEY, &id, &binding, &digest);
+    (id, reference.as_str().to_owned())
+}
+
+fn fake_target() -> GrantTargetIdentity {
+    GrantTargetIdentity {
+        owner: "APP".into(),
+        object_name: "ORDERS".into(),
+        object_id: 88,
+        data_object_id: Some(88),
+        container: GrantContainer {
+            con_id: 3,
+            con_uid: 23,
+        },
+        edition: None,
+        catalog_generation: oraclemcp_guard::CatalogGeneration(1),
+        resolved_via: None,
+    }
+}
+
+#[derive(Default)]
+struct Calls {
+    events: SyncMutex<Vec<String>>,
+    fail_clear: std::sync::atomic::AtomicBool,
+    affected: u64,
+}
+
+#[derive(Clone)]
+struct Recording(Arc<Calls>);
+
+#[async_trait::async_trait(?Send)]
+impl OracleConnection for Recording {
+    fn backend(&self) -> OracleBackend {
+        OracleBackend::RustOracle
+    }
+    async fn close(&self, _: &Cx) -> Result<(), DbError> {
+        Ok(())
+    }
+    async fn ping(&self, _: &Cx) -> Result<(), DbError> {
+        Ok(())
+    }
+    async fn describe(&self, _: &Cx) -> Result<OracleConnectionInfo, DbError> {
+        panic!("unexpected describe")
+    }
+    async fn query_rows(
+        &self,
+        _: &Cx,
+        _: &str,
+        _: &[OracleBind],
+    ) -> Result<Vec<OracleRow>, DbError> {
+        panic!("unexpected query")
+    }
+    async fn execute(&self, _: &Cx, sql: &str, _: &[OracleBind]) -> Result<u64, DbError> {
+        self.0.events.lock().unwrap().push(sql.into());
+        Ok(self.0.affected)
+    }
+    async fn commit(&self, _: &Cx) -> Result<(), DbError> {
+        self.0.events.lock().unwrap().push("COMMIT".into());
+        Ok(())
+    }
+    async fn rollback(&self, _: &Cx) -> Result<(), DbError> {
+        self.0.events.lock().unwrap().push("ROLLBACK".into());
+        if self
+            .0
+            .fail_clear
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(DbError::ConnectionLost("test cleanup".into()));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn grant_exec_nonempty_workspace_and_hold_refused_before_any_database_io() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        for held in [false, true] {
+            let audit = AuditFile::new();
+            let calls = Arc::new(Calls::default());
+            let d = dispatcher(Box::new(Recording(calls.clone())), &audit);
+            let mut args = json!({"sql":"UPDATE APP.ORDERS SET STATUS = :1 WHERE TENANT_ID=7","binds":["caller-value-not-for-audit"],"hold":!held});
+            {
+                let state = d.state.lock(&cx).await.unwrap();
+                if held {
+                    state.checkpoints.commit_open("BEFORE");
+                    state.checkpoints.note_held_statement();
+                }
+                let binding = grant_binding_for_context(&state, DispatchContext::default());
+                args["scoped_grant"] = reference(
+                    &state,
+                    scoped(
+                        binding,
+                        fake_target(),
+                        ClosureFingerprints::new(),
+                        LastDdlTime::new("2026-01-01T00:00:00").unwrap(),
+                        false,
+                        tenant_predicate(),
+                    ),
+                )
+                .1
+                .into();
+            }
+            let err = call(&cx, &d, args).await.unwrap_err();
+            assert!(err.message.contains("GRANT_WORKSPACE_NOT_EMPTY"), "{err:?}");
+            assert_eq!(err.statement_outcome, Some(StatementOutcome::NotStarted));
+            assert!(calls.events.lock().unwrap().is_empty());
+            let usages = audit.usages();
+            assert_eq!(usages.len(), 1);
+            assert_eq!(usages[0].rows_affected, Some(0));
+            assert!(
+                !std::fs::read_to_string(&audit.log)
+                    .unwrap()
+                    .contains("caller-value-not-for-audit")
+            );
+        }
+    })
+}
+
+#[test]
+fn grant_exec_backstop_clear_failure_quarantines_and_releases_unstarted_reservation() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let audit = AuditFile::new();
+        let calls = Arc::new(Calls::default());
+        let d = dispatcher(Box::new(Recording(calls.clone())), &audit);
+        let mut state = d.state.lock(&cx).await.unwrap();
+        let binding = grant_binding_for_context(&state, DispatchContext::default());
+        let grant = scoped(
+            binding.clone(),
+            fake_target(),
+            ClosureFingerprints::new(),
+            LastDdlTime::new("2026-01-01T00:00:00").unwrap(),
+            false,
+            tenant_predicate(),
+        );
+        let id = state.scoped_grants.issue(grant).unwrap();
+        let DispatcherState {
+            conn,
+            read_only_backstop,
+            scoped_grants,
+            level,
+            ..
+        } = &mut *state;
+        read_only_backstop
+            .ensure_armed(&cx, conn.as_ref(), level)
+            .await
+            .unwrap();
+        calls.events.lock().unwrap().clear();
+        calls
+            .fail_clear
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let subject = process_audit_subject();
+        let mut attempt = Attempt {
+            auditor: &audit.auditor,
+            subject: &subject,
+            tool: "oracle_execute",
+            usage: AuditGrantUse {
+                scope_digest: digest_text(&[1; 32]),
+                statement_digest: digest_text(&[2; 32]),
+                pre_count: Some(5),
+                reserved_rows: Some(5),
+                rows_affected: Some(0),
+                outcome: StatementOutcome::NotStarted,
+                breach: false,
+            },
+            impact: None,
+            terminal: false,
+        };
+        let args: ExecuteArgs =
+            serde_json::from_value(json!({"sql":"UPDATE APP.ORDERS SET STATUS='ok' WHERE ID=1"}))
+                .unwrap();
+        let mut candidate = Candidate {
+            dispatcher: &d,
+            conn: conn.as_ref(),
+            backstop: read_only_backstop,
+            session: level,
+            policy: None,
+            floor: OperatingLevel::ReadOnly,
+            generation: None,
+            commit_allowed: false,
+            budget: RequestBudget::from_profile(cx.now(), None),
+            sql: args.sql.clone(),
+            binds: vec![],
+        };
+        let e = candidate
+            .execute(
+                &cx,
+                &args,
+                scoped_grants.reserve(&id, &binding, 5).unwrap(),
+                &mut attempt,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.statement_outcome, Some(StatementOutcome::NotStarted));
+        assert_eq!(*calls.events.lock().unwrap(), ["ROLLBACK"]);
+        assert!(d.connection_quarantine().unwrap().is_some());
+        assert_eq!(scoped_grants.reserve(&id, &binding, 5).unwrap().rows(), 5);
+    })
+}
+
+#[test]
+fn grant_exec_number_binds_preserve_decimal_precision_and_oracle_exponents() {
+    assert_eq!(number_bind("0").unwrap(), json!(0));
+    assert_eq!(
+        number_bind("-0.00125").unwrap(),
+        format!("-1.{:0<37}E-03", "25")
+    );
+    let tail = "2345678901234567890123456789012345678";
+    assert_eq!(
+        number_bind(&format!("1{tail}")).unwrap(),
+        format!("+1.{tail}E+37")
+    );
+    assert!(number_bind(&format!("1{tail}9")).is_err());
+    for (zeros, expected) in [(129, "-130"), (124, "-125")] {
+        assert_eq!(
+            number_bind(&format!("0.{}1", "0".repeat(zeros))).unwrap(),
+            format!("+1.{:0<37}E{expected}", "")
+        );
+    }
+    assert!(number_bind(&format!("0.{}1", "0".repeat(130))).is_err());
+    assert!(number_bind(&format!("1{}", "0".repeat(126))).is_err());
+}
+
+struct Live {
+    options: OracleConnectOptions,
+    owner: String,
+}
+
+impl Live {
+    async fn connect(&self, cx: &Cx) -> RustOracleConnection {
+        RustOracleConnection::connect(cx, self.options.clone())
+            .await
+            .expect("run-owned FREE23 session")
+    }
+    fn sql(&self) -> String {
+        format!(
+            "UPDATE {}.ORDERS SET STATUS = :s WHERE ID >= :first_id",
+            self.owner
+        )
+    }
+    fn args(&self, reference: &str, commit: bool) -> Value {
+        json!({"sql":self.sql(),"binds":["changed-private-canary",1],"scoped_grant":reference,"commit":commit})
+    }
+    async fn count(
+        &self,
+        cx: &Cx,
+        conn: &dyn OracleConnection,
+        sql: &str,
+        binds: &[OracleBind],
+    ) -> u64 {
+        let rows = conn.query_rows(cx, sql, binds).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        rows[0].text("N").unwrap().parse().unwrap()
+    }
+    async fn executions(&self, cx: &Cx, observer: &dyn OracleConnection) -> u64 {
+        let physical = format!(
+            "UPDATE (SELECT * FROM \"{}\".\"ORDERS\" WHERE %",
+            self.owner
+        );
+        self.count(cx,observer,"SELECT NVL(SUM(executions),0) AS n FROM SYS.V_$SQL WHERE parsing_schema_name=:1 AND sql_text LIKE :2",&[self.owner.clone().into(),physical.into()]).await
+    }
+    async fn changed(&self, cx: &Cx, observer: &dyn OracleConnection) -> u64 {
+        self.count(
+            cx,
+            observer,
+            "SELECT COUNT(*) AS n FROM ORDERS WHERE STATUS=:1",
+            &["changed-private-canary".into()],
+        )
+        .await
+    }
+    async fn issue(&self, cx: &Cx, d: &OracleDispatcher, commit_allowed: bool) -> (String, String) {
+        self.issue_with_predicate(cx, d, commit_allowed, tenant_predicate())
+            .await
+    }
+
+    async fn issue_with_predicate(
+        &self,
+        cx: &Cx,
+        d: &OracleDispatcher,
+        commit_allowed: bool,
+        predicate: GrantPredicateV1,
+    ) -> (String, String) {
+        let s = d.state.lock(cx).await.unwrap();
+        let target =
+            impact::resolve_dml_relations(cx, s.conn.as_ref(), &s.catalog_cache, &self.sql())
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+        let identity = identity(
+            cx,
+            s.conn.as_ref(),
+            &target,
+            s.catalog_cache.catalog_change_generation(),
+        )
+        .await
+        .unwrap();
+        let verbs = GrantVerbs::parse(&["UPDATE"]).unwrap();
+        let columns = BTreeSet::from([ColumnIdent::new("STATUS").unwrap()]);
+        let (facts, closures) = collect_target(cx, s.conn.as_ref(), &target, &verbs, &columns)
+            .await
+            .unwrap();
+        let admission = admit_grant_target(&facts, &closures, &verbs, &columns).unwrap();
+        let binding = grant_binding_for_context(&s, DispatchContext::default());
+        reference(
+            &s,
+            scoped(
+                binding,
+                identity,
+                admission.closure,
+                admission.last_ddl_time,
+                commit_allowed,
+                predicate,
+            ),
+        )
+    }
+    async fn finish(&self, cx: &Cx, d: &OracleDispatcher) {
+        d.state
+            .lock(cx)
+            .await
+            .unwrap()
+            .conn
+            .close(cx)
+            .await
+            .unwrap();
+    }
+}
+
+fn live_case(rows: u32, case: impl FnOnce(&Live) + std::panic::UnwindSafe) {
+    // Use a fresh account and table for each Oracle case. Never bind a schema
+    // supplied by the test environment into the teardown DDL.
+    let admin_options = OracleConnectOptions {
+        connect_string: std::env::var("ORACLEMCP_TEST_DSN").expect("1523 test DSN"),
+        username: Some(std::env::var("ORACLEMCP_TEST_USER").expect("lab admin user")),
+        password: Some(std::env::var("ORACLEMCP_TEST_PASSWORD").expect("lab admin password")),
+        call_timeout: Some(Duration::from_secs(30)),
+        ..Default::default()
+    };
+    assert!(
+        admin_options.connect_string.starts_with("localhost:1523/"),
+        "requires local FREE23 on 1523"
+    );
+    let mut nonce = [0u8; 16];
+    getrandom::getrandom(&mut nonce).unwrap();
+    let owner = format!(
+        "OMCP_FX_GU_{:016X}",
+        u64::from_be_bytes(nonce[..8].try_into().unwrap())
+    );
+    let password = format!(
+        "G{:016X}a",
+        u64::from_be_bytes(nonce[8..].try_into().unwrap())
+    );
+    let live = Live {
+        owner: owner.clone(),
+        options: OracleConnectOptions {
+            username: Some(owner.clone()),
+            password: Some(password.clone()),
+            ..admin_options.clone()
+        },
+    };
+    run(async {
+        let cx = Cx::current().unwrap();
+        let admin = RustOracleConnection::connect(&cx, admin_options.clone())
+            .await
+            .expect("admin connected");
+        admin.execute(&cx,&format!("CREATE USER {owner} IDENTIFIED BY \"{password}\" DEFAULT TABLESPACE USERS QUOTA 128M ON USERS"),&[]).await.expect("create run-owned account");
+        admin.close(&cx).await.unwrap();
+    });
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let admin = RustOracleConnection::connect(&cx, admin_options.clone())
+                .await
+                .unwrap();
+            admin.execute(&cx,&format!("GRANT CREATE SESSION, CREATE TABLE, CREATE TRIGGER, SELECT ANY DICTIONARY TO {owner}"),&[]).await.unwrap();
+            let conn = live.connect(&cx).await;
+            conn.execute(&cx,"CREATE TABLE ORDERS (ID NUMBER NOT NULL, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(50), PRICE NUMBER, BOOKED DATE, STAMP TIMESTAMP(9))",&[]).await.unwrap();
+            if rows != 0 {
+                conn.execute(&cx,"INSERT INTO ORDERS (ID,TENANT_ID,STATUS) SELECT LEVEL, 7, 'initial' FROM DUAL CONNECT BY LEVEL <= :1",&[i64::from(rows).into()]).await.unwrap();
+                conn.commit(&cx).await.unwrap();
+            }
+            // A second Free23 session's READ ONLY transaction can see
+            // ORA-01466 in the table creation timestamp window. Establish the
+            // post-DDL fixture boundary once, before invoking the dispatcher.
+            conn.execute(
+                &cx,
+                "DECLARE remaining NUMBER; BEGIN \
+                SELECT 2 - (SYSDATE - last_ddl_time) * 86400 INTO remaining \
+                FROM user_objects WHERE object_name = 'ORDERS' AND object_type = 'TABLE'; \
+                IF remaining > 0 THEN SYS.DBMS_SESSION.SLEEP(remaining); END IF; END;",
+                &[],
+            )
+            .await
+            .unwrap();
+            conn.close(&cx).await.unwrap();
+            admin.close(&cx).await.unwrap();
+        });
+        case(&live);
+    }));
+    run(async {
+        let cx = Cx::current().unwrap();
+        let admin = RustOracleConnection::connect(&cx, admin_options)
+            .await
+            .unwrap();
+        admin
+            .execute(&cx, &format!("DROP USER {owner} CASCADE"), &[])
+            .await
+            .expect("remove run-owned account");
+        admin.close(&cx).await.unwrap();
+    });
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[test]
+#[ignore = "uses the serialized 1523 Free23 lab"]
+fn grant_exec_live_million_rows_precount_refused_zero_touched() {
+    live_case(1_000_000, |live| {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let audit = AuditFile::new();
+            let d = dispatcher(Box::new(live.connect(&cx).await), &audit);
+            let observer = live.connect(&cx).await;
+            let (_, reference) = live.issue(&cx, &d, true).await;
+            let result = call(&cx, &d, live.args(&reference, true))
+                .await
+                .unwrap_err();
+            assert!(result.message.contains("GRANT_ROW_LIMIT"), "{result:?}");
+            assert_eq!(result.statement_outcome, Some(StatementOutcome::NotStarted));
+            assert_eq!(live.executions(&cx, &observer).await, 0);
+            assert_eq!(live.changed(&cx, &observer).await, 0);
+            let usages = audit.usages();
+            let record = usages.last().unwrap();
+            assert_eq!(
+                (record.pre_count, record.reserved_rows, record.rows_affected),
+                (Some(1_000_000), None, Some(0))
+            );
+            assert!(!record.breach);
+            live.finish(&cx, &d).await;
+            observer.close(&cx).await.unwrap();
+        })
+    })
+}
+
+#[test]
+#[ignore = "uses the serialized 1523 Free23 lab"]
+fn grant_exec_live_rollback_commit_and_zero_boundaries() {
+    live_case(2, |live| {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let audit = AuditFile::new();
+            let d = dispatcher(Box::new(live.connect(&cx).await), &audit);
+            let observer = live.connect(&cx).await;
+            observer
+                .execute(
+                    &cx,
+                    "INSERT INTO ORDERS (ID,TENANT_ID,STATUS) VALUES (3,8,'initial')",
+                    &[],
+                )
+                .await
+                .unwrap();
+            observer.commit(&cx).await.unwrap();
+            for (allowed, requested, committed) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, false),
+                (true, true, true),
+            ] {
+                let (_, reference) = live.issue(&cx, &d, allowed).await;
+                let response = call(&cx, &d, live.args(&reference, requested))
+                    .await
+                    .expect("scoped update");
+                assert_eq!(response["rows_affected"], 2);
+                assert_eq!(response["committed"], committed);
+                assert_eq!(
+                    live.changed(&cx, &observer).await,
+                    if committed { 2 } else { 0 }
+                );
+                let record = audit.usages().pop().unwrap();
+                assert_eq!(
+                    (record.pre_count, record.reserved_rows, record.rows_affected),
+                    (Some(2), Some(2), Some(2))
+                );
+                assert_eq!(
+                    record.outcome,
+                    if committed {
+                        StatementOutcome::Committed
+                    } else {
+                        StatementOutcome::RolledBack
+                    }
+                );
+                assert!(
+                    d.state
+                        .lock(&cx)
+                        .await
+                        .unwrap()
+                        .read_only_backstop
+                        .is_armed()
+                );
+            }
+            let (_, reference) = live.issue(&cx, &d, true).await;
+            let mut args = live.args(&reference, true);
+            args["binds"][1] = 999.into();
+            let result = call(&cx, &d, args).await.unwrap();
+            assert_eq!(result["rows_affected"], 0);
+            let record = audit.usages().pop().unwrap();
+            assert_eq!(
+                (record.pre_count, record.reserved_rows, record.rows_affected),
+                (Some(0), Some(0), Some(0))
+            );
+            observer.execute(
+                &cx, "INSERT INTO ORDERS (ID,TENANT_ID,STATUS) SELECT LEVEL + 3, 7, 'initial' FROM DUAL CONNECT BY LEVEL <= 4", &[]
+            ).await.unwrap();
+            observer.commit(&cx).await.unwrap();
+            let before = live.executions(&cx, &observer).await;
+            let error = call(&cx, &d, live.args(&reference, true))
+                .await
+                .unwrap_err();
+            assert!(error.message.contains("GRANT_ROW_LIMIT"), "{error:?}");
+            assert_eq!(live.executions(&cx, &observer).await, before);
+            let record = audit.usages().pop().unwrap();
+            assert_eq!(
+                (record.pre_count, record.reserved_rows, record.rows_affected),
+                (Some(6), None, Some(0))
+            );
+            observer.execute(&cx,
+                "UPDATE ORDERS SET PRICE=12345678901234567890.125, BOOKED=DATE '2026-07-12', STAMP=TIMESTAMP '2026-07-12 03:04:05.123456789' WHERE ID=1",
+                &[]).await.unwrap();
+            observer.commit(&cx).await.unwrap();
+            let terms = [
+                (
+                    "PRICE",
+                    GrantValue::number("12345678901234567890.125").unwrap(),
+                ),
+                ("BOOKED", GrantValue::date("2026-07-12T00:00:00").unwrap()),
+                (
+                    "STAMP",
+                    GrantValue::timestamp("2026-07-12T03:04:05.123456789").unwrap(),
+                ),
+            ]
+            .into_iter()
+            .map(|(name, value)| GrantComparison {
+                column: ColumnIdent::new(name).unwrap(),
+                op: GrantOp::Eq,
+                operand: GrantOperand::Single(value),
+            })
+            .collect();
+            let (_, typed) = live
+                .issue_with_predicate(&cx, &d, false, GrantPredicateV1::new(terms))
+                .await;
+            let response = call(&cx, &d, live.args(&typed, false))
+                .await
+                .expect("typed grant");
+            assert_eq!(response["rows_affected"], 1);
+            assert_eq!(audit.usages().pop().unwrap().pre_count, Some(1));
+            let log = std::fs::read_to_string(&audit.log).unwrap();
+            assert!(!log.contains("changed-private-canary"));
+            assert!(!log.contains("TENANT_ID"));
+            live.finish(&cx, &d).await;
+            observer.close(&cx).await.unwrap();
+        })
+    })
+}
+
+async fn after_count(
+    live: &Live,
+    cx: &Cx,
+    d: &OracleDispatcher,
+    id: &str,
+    reference: &str,
+    between: impl Future<Output = ()>,
+) -> (Result<Value, ErrorEnvelope>, u64) {
+    let context = DispatchContext::default();
+    let mut state = d.state.lock(cx).await.unwrap();
+    let args: ExecuteArgs = serde_json::from_value(live.args(reference, true)).unwrap();
+    let request = ValidatedUse::resolve(&state, context, &args).unwrap();
+    assert_eq!(request.id, id);
+    let budget = d.dispatch_request_budget(cx, context).unwrap();
+    let subject = process_audit_subject();
+    let mut attempt = Attempt::new(
+        d.auditor.as_deref().unwrap(),
+        &subject,
+        "oracle_execute",
+        &request,
+    );
+    let prepared = prepare(cx, d, &mut state, context, &budget, &subject, request)
+        .await
+        .expect("full guarded grant COUNT");
+    let count = prepared.count;
+    between.await;
+    let result = apply(cx, d, &mut state, context, budget, prepared, &mut attempt).await;
+    attempt.finish(result.is_ok()).unwrap();
+    (result, count)
+}
+
+#[test]
+#[ignore = "uses the serialized 1523 Free23 lab"]
+fn grant_exec_live_race_insert_breach_rolled_back() {
+    live_case(5, |live| {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let audit = AuditFile::new();
+            let d = dispatcher(Box::new(live.connect(&cx).await), &audit);
+            let observer = live.connect(&cx).await;
+            let (id, reference) = live.issue(&cx, &d, true).await;
+            let (result, count) = after_count(live, &cx, &d, &id, &reference, async {
+                observer
+                    .execute(
+                        &cx,
+                        "INSERT INTO ORDERS (ID,TENANT_ID,STATUS) VALUES (6,7,'late')",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                observer.commit(&cx).await.unwrap();
+            })
+            .await;
+            assert_eq!(count, 5);
+            let error = result.unwrap_err();
+            assert!(error.message.contains("GRANT_ROW_LIMIT"), "{error:?}");
+            assert_eq!(error.statement_outcome, Some(StatementOutcome::RolledBack));
+            assert_eq!(live.changed(&cx, &observer).await, 0);
+            assert_eq!(live.executions(&cx, &observer).await, 1);
+            let records = audit.usages();
+            let last = records.last().unwrap();
+            assert!(last.breach);
+            assert_eq!(
+                (last.pre_count, last.reserved_rows, last.rows_affected),
+                (Some(5), Some(5), Some(6))
+            );
+            let blocked = call(&cx, &d, live.args(&reference, true))
+                .await
+                .unwrap_err();
+            assert!(blocked.message.contains("GRANT_SUSPENDED"));
+            live.finish(&cx, &d).await;
+            observer.close(&cx).await.unwrap();
+        })
+    })
+}
+
+#[test]
+#[ignore = "uses the serialized 1523 Free23 lab"]
+fn grant_exec_live_drift_suspends_before_execution() {
+    live_case(1, |live| {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let audit = AuditFile::new();
+            let d = dispatcher(Box::new(live.connect(&cx).await), &audit);
+            let observer = live.connect(&cx).await;
+            let (id, reference) = live.issue(&cx, &d, true).await;
+            let (result, count) = after_count(live, &cx, &d, &id, &reference, async {
+                observer
+                    .execute(
+                        &cx,
+                        "CREATE TRIGGER ORDERS_UPDATED BEFORE UPDATE ON ORDERS BEGIN NULL; END;",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+            })
+            .await;
+            assert_eq!(count, 1);
+            assert_eq!(
+                result.unwrap_err().error_class,
+                ErrorClass::RepreviewRequired
+            );
+            assert_eq!(live.executions(&cx, &observer).await, 0);
+            let error = call(&cx, &d, live.args(&reference, true))
+                .await
+                .unwrap_err();
+            assert!(error.message.contains("GRANT_SUSPENDED"));
+            live.finish(&cx, &d).await;
+            observer.close(&cx).await.unwrap();
+        })
+    })
+}
+
+#[test]
+#[ignore = "uses the serialized 1523 Free23 lab"]
+fn grant_exec_live_concurrent_uses_one_reaches_oracle() {
+    live_case(5, |live| {
+        let store = Arc::new(ScopedGrantStore::new());
+        let mut issued = None;
+        run(async {
+            let cx = Cx::current().unwrap();
+            let audit = AuditFile::new();
+            let d = dispatcher(Box::new(live.connect(&cx).await), &audit);
+            d.state.lock(&cx).await.unwrap().scoped_grants = store.clone();
+            issued = Some(live.issue(&cx, &d, true).await);
+            live.finish(&cx, &d).await;
+        });
+        let (id, reference) = issued.unwrap();
+        let results = std::thread::scope(|scope| {
+            let worker = |ready: std::sync::mpsc::Sender<()>,
+                          peer: std::sync::mpsc::Receiver<()>| {
+                let mut out = None;
+                run(async {
+                    let cx = Cx::current().unwrap();
+                    let audit = AuditFile::new();
+                    let d = dispatcher(Box::new(live.connect(&cx).await), &audit);
+                    d.state.lock(&cx).await.unwrap().scoped_grants = store.clone();
+                    let (result, count) = after_count(live, &cx, &d, &id, &reference, async {
+                        ready.send(()).expect("peer count worker alive");
+                        peer.recv_timeout(Duration::from_secs(30))
+                            .expect("both independent Oracle pre-counts finished");
+                    })
+                    .await;
+                    assert_eq!(count, 5);
+                    out = Some(result);
+                    live.finish(&cx, &d).await;
+                });
+                out.unwrap()
+            };
+            let (left, from_left) = std::sync::mpsc::channel();
+            let (right, from_right) = std::sync::mpsc::channel();
+            let second = scope.spawn(move || worker(right, from_left));
+            [worker(left, from_right), second.join().unwrap()]
+        });
+        assert_eq!(
+            results.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "{results:?}"
+        );
+        assert!(results.iter().any(|r| {
+            r.as_ref()
+                .is_err_and(|e| e.message.contains("GRANT_ROW_LIMIT"))
+        }));
+        run(async {
+            let cx = Cx::current().unwrap();
+            let observer = live.connect(&cx).await;
+            assert_eq!(live.executions(&cx, &observer).await, 1);
+            assert_eq!(live.changed(&cx, &observer).await, 5);
+            observer.close(&cx).await.unwrap();
+        });
+    })
+}

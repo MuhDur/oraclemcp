@@ -263,15 +263,23 @@ fn write_auth_invalid_grant_never_falls_back_to_elevated_session() {
         "GRANT_MISMATCH",
     );
     let (id, revoked) = issue(&dispatcher, Duration::from_secs(60));
-    with_state(&dispatcher, |state| {
-        state
-            .scoped_grants
-            .drop_grant(
-                &id,
-                &ExecGrantBinding::new("process", "process", "process", 1),
-            )
-            .unwrap();
-    });
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            dispatcher
+                .state
+                .lock(&Cx::current().unwrap())
+                .await
+                .unwrap()
+                .scoped_grants
+                .drop_grant(
+                    &id,
+                    &ExecGrantBinding::new("process", "process", "process", 1),
+                )
+                .await
+                .unwrap();
+        });
     refused(
         &dispatcher,
         json!({"sql": UPDATE, "scoped_grant": revoked}),
@@ -289,6 +297,15 @@ fn write_auth_invalid_grant_never_falls_back_to_elevated_session() {
         json!({"sql": UPDATE, "scoped_grant": suspended}),
         "GRANT_SUSPENDED_DRIFT",
     );
+    for reason in [
+        SuspendReason::AttemptedBreach,
+        SuspendReason::ExecutionUncertain,
+    ] {
+        assert_eq!(
+            scoped_lookup_refusal(ScopedGrantLookupError::Suspended { reason }).code(),
+            "GRANT_SUSPENDED"
+        );
+    }
     let (_, expired) = issue(&dispatcher, Duration::from_millis(1));
     std::thread::sleep(Duration::from_millis(3));
     refused(
@@ -348,7 +365,7 @@ fn write_auth_grant_does_not_mutate_session_level() {
     refused(
         &dispatcher,
         json!({"sql": UPDATE, "scoped_grant": reference}),
-        "GRANT_ENFORCEMENT_UNAVAILABLE",
+        "scoped grants require a durable audit sink",
     );
     let after = with_state(&dispatcher, |state| format!("{:?}", state.level));
     assert_eq!(before, after);
@@ -421,13 +438,13 @@ fn write_auth_cold_policy_refusals_do_not_discover_schema() {
 }
 
 #[test]
-fn write_auth_well_formed_grant_refused_until_enforcement_wired() {
+fn write_auth_valid_grant_requires_durable_audit_before_oracle_io() {
     let (dispatcher, counts) = dispatcher(SessionLevelState::new(OperatingLevel::ReadWrite, false));
     let (_, reference) = issue(&dispatcher, Duration::from_secs(60));
     refused(
         &dispatcher,
         json!({"sql": UPDATE, "scoped_grant": reference}),
-        "GRANT_ENFORCEMENT_UNAVAILABLE",
+        "scoped grants require a durable audit sink",
     );
     assert_eq!(counts.total(), 0);
 }
@@ -443,7 +460,9 @@ fn write_auth_execute_approved_forwards_explicit_scoped_grant() {
         )
         .expect_err("alias must select the same scoped path");
     assert!(
-        error.message.contains("GRANT_ENFORCEMENT_UNAVAILABLE"),
+        error
+            .message
+            .contains("scoped grants require a durable audit sink"),
         "{error:?}"
     );
     assert_eq!(

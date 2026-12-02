@@ -267,6 +267,105 @@ fn grant_rewrite_delete_conjunct_is_parenthesized_and_reclassifies() {
 }
 
 #[test]
+fn grant_precount_and_reserved_cap_share_the_verified_predicate() {
+    use oraclemcp_guard::effective_dml_plan::DmlPlanBindV1;
+    use oraclemcp_guard::{ScopedGrantLookupError, ScopedGrantStore};
+
+    for (verb, sql) in [
+        ("DELETE", "DELETE FROM APP.ORDERS WHERE ID >= 1"),
+        (
+            "UPDATE",
+            "UPDATE APP.ORDERS SET STATUS = 'ready' WHERE ID >= 1",
+        ),
+    ] {
+        let issued = grant(verb);
+        let binding = issued.binding().clone();
+        let policy = Parser::new(&OracleDialect {})
+            .try_with_sql("TENANT_ID = 7")
+            .unwrap()
+            .parse_expr()
+            .unwrap();
+        let plan = plan(sql, &issued, Some(policy), 5).unwrap();
+        let store = ScopedGrantStore::new();
+        let id = store.issue(issued).unwrap();
+        let full = plan.grant_precount().unwrap();
+        assert!(plan.impact_count_sql().contains("ROWNUM <= 5"));
+        assert!(!full.sql().contains("ROWNUM"));
+        assert_eq!(full.binds(), &[DmlPlanBindV1::Grant { index: 0 }]);
+        for clause in ["ID >= 1", "TENANT_ID = 7", "\"ID\" = :omcp_g1"] {
+            assert!(
+                full.sql().contains(clause),
+                "missing {clause} in {}",
+                full.sql()
+            );
+        }
+        for count in [0, 4, 5] {
+            let reservation = store.reserve(&id, &binding, count).unwrap();
+            let sql = plan.reserved_execution_sql(&reservation).unwrap();
+            assert!(sql.contains(&format!("ROWNUM <= {}", count + 1)), "{sql}");
+            for clause in ["ID >= 1", "TENANT_ID = 7", "\"ID\" = :omcp_g1"] {
+                assert!(sql.contains(clause), "{sql}");
+            }
+        }
+        assert!(matches!(
+            store.reserve(&id, &binding, 6),
+            Err(ScopedGrantLookupError::RowLimit)
+        ));
+        let other_id = store.issue(grant_for(verb, predicate("ID", "22"))).unwrap();
+        let other = store.reserve(&other_id, &binding, 5).unwrap();
+        assert!(matches!(
+            plan.reserved_execution_sql(&other),
+            Err(DmlPlanError::GrantMismatch)
+        ));
+    }
+}
+
+#[test]
+fn grant_runtime_converts_typed_values_in_both_templates_without_interpolation() {
+    for (value, conversion) in [
+        (
+            GrantValue::number("1234567890123456789.125").unwrap(),
+            "TO_NUMBER(",
+        ),
+        (GrantValue::date("2026-03-16T12:15:00").unwrap(), "TO_DATE("),
+        (
+            GrantValue::timestamp("2026-03-16T12:15:00.123").unwrap(),
+            "TO_TIMESTAMP(",
+        ),
+    ] {
+        let secret = value.expose_canonical().to_owned();
+        let grant = grant_for(
+            "UPDATE",
+            GrantPredicateV1::new(vec![GrantComparison {
+                column: col("ID"),
+                op: GrantOp::Eq,
+                operand: GrantOperand::Single(value),
+            }]),
+        );
+        let plan = plan(
+            "UPDATE APP.ORDERS SET STATUS = 'done' WHERE TENANT_ID = 7",
+            &grant,
+            None,
+            5,
+        )
+        .unwrap();
+        let binding = grant.binding().clone();
+        let store = oraclemcp_guard::ScopedGrantStore::new();
+        let id = store.issue(grant).unwrap();
+        let count = plan.grant_precount().unwrap();
+        let sql = plan
+            .reserved_execution_sql(&store.reserve(&id, &binding, 1).unwrap())
+            .unwrap();
+        for text in [sql.as_str(), count.sql()] {
+            assert!(text.contains(conversion), "{text}");
+            assert!(text.contains(":omcp_g1"));
+            assert!(!text.contains(&secret));
+        }
+        assert!(count.positional_sql().unwrap().contains(":1"));
+    }
+}
+
+#[test]
 fn grant_rewrite_no_caller_text_concatenation() {
     let injection = plan(
         "DELETE FROM APP.ORDERS WHERE STATUS = ') OR (1=1'",

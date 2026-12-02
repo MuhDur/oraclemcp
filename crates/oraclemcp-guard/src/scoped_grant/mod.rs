@@ -75,8 +75,8 @@ pub use rewrite::{
 };
 pub use signed_ref::{SCOPED_GRANT_TOKEN_SCOPE, SignedGrantRef};
 pub use store::{
-    GrantState, MAX_LIVE_SCOPED_GRANTS, ScopedGrantLookupError, ScopedGrantStore,
-    ScopedGrantSummary, SuspendReason,
+    GrantReservation, GrantState, MAX_LIVE_SCOPED_GRANTS, RunningGrantUse, ScopedGrantLookupError,
+    ScopedGrantStore, ScopedGrantSummary, SuspendReason,
 };
 
 /// Longest scoped-grant TTL: one hour.

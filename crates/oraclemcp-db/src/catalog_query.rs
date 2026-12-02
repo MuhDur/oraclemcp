@@ -2892,7 +2892,7 @@ order by owner, name, referenced_owner, referenced_name"#
                 ReadPurity,
             ),
             Self::PdbIdentity => (
-                "SELECT SYS_CONTEXT('USERENV','DBID') AS dbid, c.con_uid \
+                "SELECT SYS_CONTEXT('USERENV','DBID') AS dbid, c.con_uid, c.con_id \
                  FROM sys.v_$containers c \
                  WHERE c.con_id = TO_NUMBER(SYS_CONTEXT('USERENV','CON_ID')) AND ROWNUM <= 2",
                 EMPTY,
@@ -3011,7 +3011,7 @@ order by owner, name, referenced_owner, referenced_name"#
                 ReadPurity,
             ),
             Self::MutationTarget => (
-                "SELECT owner, object_name, object_id, edition_name, status, \
+                "SELECT owner, object_name, object_id, edition_name, status, data_object_id, \
                    TO_CHAR(last_ddl_time, 'YYYY-MM-DD\"T\"HH24:MI:SS') AS last_ddl_time \
                  FROM SYS.ALL_OBJECTS WHERE owner=:1 AND object_name=:2 \
                    AND object_type='TABLE' AND subobject_name IS NULL AND ROWNUM <= :3",

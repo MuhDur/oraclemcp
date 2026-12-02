@@ -425,10 +425,10 @@ fn package_scoped_execution_is_terminal_and_values_cannot_add_output_controls() 
     let error = package_call_args(&plan, &json!({"x":41,"scoped_grant":"sgr1.fake"}))
         .err()
         .unwrap();
-    assert_eq!(error.error_class, ErrorClass::RuntimeStateRequired);
+    assert_eq!(error.error_class, ErrorClass::PolicyDenied);
     assert_eq!(
         error,
-        write_auth_error(WriteAuthRefusal::GrantEnforcementUnavailable)
+        write_auth_error(WriteAuthRefusal::GrantLevelNotGrantable)
     );
     for key in ["confirm", "token", "confirmation_token"] {
         let mut input = json!({"x":41});
@@ -436,7 +436,7 @@ fn package_scoped_execution_is_terminal_and_values_cannot_add_output_controls() 
         let error = package_call_args(&plan, &input).err().unwrap();
         assert_eq!(
             error,
-            write_auth_error(WriteAuthRefusal::GrantEnforcementUnavailable)
+            write_auth_error(WriteAuthRefusal::GrantTokenKindMismatch)
         );
     }
     for input in [

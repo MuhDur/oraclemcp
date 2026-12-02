@@ -388,6 +388,7 @@ impl ResolverCacheKey {
 #[derive(Debug)]
 struct ResolverCacheState {
     generation: u64,
+    catalog_change_generation: u64,
     exhausted: bool,
     entries: HashMap<ResolverCacheKey, Resolution>,
     policy_catalog_probe: Option<OraclePolicyCatalogProbe>,
@@ -424,6 +425,7 @@ impl OracleCatalogResolverCache {
         Self {
             state: RwLock::new(ResolverCacheState {
                 generation: 1,
+                catalog_change_generation: 1,
                 exhausted: false,
                 entries: HashMap::new(),
                 policy_catalog_probe: None,
@@ -443,6 +445,18 @@ impl OracleCatalogResolverCache {
         self.state
             .read()
             .map(|state| oraclemcp_guard::CatalogGeneration(state.generation))
+            .unwrap_or(oraclemcp_guard::CatalogGeneration(u64::MAX))
+    }
+
+    /// Generation of the most recent catalog or session change. A new read
+    /// still discards all cached proofs, but its refresh alone changes no
+    /// Oracle object, edition, role or session. Scoped grants use this value
+    /// alongside fresh target identity and mutation closure checks on each use.
+    #[must_use]
+    pub fn catalog_change_generation(&self) -> oraclemcp_guard::CatalogGeneration {
+        self.state
+            .read()
+            .map(|state| oraclemcp_guard::CatalogGeneration(state.catalog_change_generation))
             .unwrap_or(oraclemcp_guard::CatalogGeneration(u64::MAX))
     }
 
@@ -495,6 +509,9 @@ impl OracleCatalogResolverCache {
                 state.generation = u64::MAX;
                 state.exhausted = true;
             }
+        }
+        if reason != CatalogInvalidation::SemanticProofRefresh || state.exhausted {
+            state.catalog_change_generation = state.generation;
         }
         oraclemcp_guard::CatalogGeneration(state.generation)
     }
@@ -8440,6 +8457,14 @@ mod tests {
             assert_eq!(cache.len(), 1);
             let next = cache.invalidate(reason).0;
             assert_eq!(next, prior + 1);
+            assert_eq!(
+                cache.catalog_change_generation().0,
+                if reason == CatalogInvalidation::SemanticProofRefresh {
+                    prior
+                } else {
+                    next
+                }
+            );
             assert!(cache.is_empty());
             assert_eq!(cache.resolve(&name, &context), Resolution::Unresolved);
             prior = next;

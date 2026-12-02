@@ -6,12 +6,13 @@
 //! A dead grant leaves a tombstone until its original deadline, so a lookup
 //! answers a typed `Revoked`/`Expired` instead of silently `Unknown`; the
 //! tombstone drops the grant (and with it the zeroizing predicate values)
-//! immediately. Atomic reserve/finalize accounting is T13.5.
+//! immediately. A reservation debits credits before Oracle can see a write.
 //!
 //! Capacity is bounded by [`MAX_LIVE_SCOPED_GRANTS`]. Unlike the single-use
 //! execution grant store, a full store **refuses** a new grant rather than
 //! evicting a live one: eviction would let one session revoke another's grant.
 
+use asupersync::sync::Notify;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +36,10 @@ pub enum SuspendReason {
     ClosureDrift,
     /// The recorded scope digest no longer recomputes.
     DigestMismatch,
+    /// The candidate touched more rows than its reservation.
+    AttemptedBreach,
+    /// A submitted execution ended without a known row count.
+    ExecutionUncertain,
     /// An operator suspended it.
     Operator,
 }
@@ -85,6 +90,10 @@ pub enum ScopedGrantLookupError {
     },
     /// The store is at [`MAX_LIVE_SCOPED_GRANTS`]; nothing was evicted.
     StoreFull,
+    /// The pre-count exceeds the statement or remaining row budget.
+    RowLimit,
+    /// No statement credits remain.
+    StatementLimit,
 }
 
 impl ScopedGrantLookupError {
@@ -101,6 +110,8 @@ impl ScopedGrantLookupError {
             | ScopedGrantLookupError::SubjectMismatch => "GRANT_BINDING_MISMATCH",
             ScopedGrantLookupError::GenerationMismatch { .. } => "GRANT_GENERATION_MISMATCH",
             ScopedGrantLookupError::StoreFull => "GRANT_STORE_FULL",
+            ScopedGrantLookupError::RowLimit => "GRANT_ROW_LIMIT",
+            ScopedGrantLookupError::StatementLimit => "GRANT_STATEMENT_LIMIT",
         }
     }
 }
@@ -126,9 +137,38 @@ struct GrantEntry {
     scope_digest: [u8; 32],
     /// `None` once the grant is dead: a tombstone keeps no predicate values.
     grant: Option<Arc<ScopedGrant>>,
+    rows_left: u64,
+    statements_left: u64,
+    executing: usize,
 }
 
 impl GrantEntry {
+    fn active(
+        &mut self,
+        binding: &ExecGrantBinding,
+    ) -> Result<&Arc<ScopedGrant>, ScopedGrantLookupError> {
+        check_identity(&self.binding, binding)?;
+        self.settle();
+        if self.is_live() && self.binding.generation != binding.generation {
+            let granted = self.binding.generation;
+            if binding.generation > granted {
+                self.kill(GrantState::Revoked);
+            }
+            return Err(ScopedGrantLookupError::GenerationMismatch {
+                presented: binding.generation,
+                granted,
+            });
+        }
+        match (&self.state, &self.grant) {
+            (GrantState::Active, Some(grant)) => Ok(grant),
+            (GrantState::Suspended { reason }, _) => Err(ScopedGrantLookupError::Suspended {
+                reason: reason.clone(),
+            }),
+            (GrantState::Expired, _) => Err(ScopedGrantLookupError::Expired),
+            _ => Err(ScopedGrantLookupError::Revoked),
+        }
+    }
+
     fn kill(&mut self, state: GrantState) {
         self.state = state;
         self.grant = None;
@@ -165,11 +205,122 @@ fn check_identity(
     Ok(())
 }
 
+/// Debited credits which are automatically released if no candidate was submitted.
+#[must_use]
+pub struct GrantReservation<'a> {
+    store: &'a ScopedGrantStore,
+    id: String,
+    binding: ExecGrantBinding,
+    scope_digest: [u8; 32],
+    rows: u64,
+    started: bool,
+    settled: bool,
+}
+
+impl<'a> GrantReservation<'a> {
+    /// The maximum number of rows allowed to survive this execution.
+    pub fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    /// Identity of the scope which paid for this reservation.
+    pub fn scope_digest(&self) -> [u8; 32] {
+        self.scope_digest
+    }
+
+    /// Linearize submission against revoke and expiry immediately before the
+    /// candidate call. A dropped running use suspends the grant conservatively.
+    pub fn start(mut self) -> Result<RunningGrantUse<'a>, ScopedGrantLookupError> {
+        {
+            let mut entries = self.store.entries.lock().expect("poisoned");
+            let entry = entries
+                .get_mut(&self.id)
+                .ok_or(ScopedGrantLookupError::Unknown)?;
+            entry.active(&self.binding)?;
+            entry.executing += 1;
+            self.started = true;
+        }
+        Ok(RunningGrantUse(self))
+    }
+
+    fn settle(&mut self, actual: Option<u64>) {
+        let mut entries = self.store.entries.lock().expect("poisoned");
+        if let Some(entry) = entries.get_mut(&self.id) {
+            if self.started {
+                entry.executing -= 1;
+                match actual {
+                    Some(n) if n <= self.rows => entry.rows_left += self.rows - n,
+                    other if entry.state == GrantState::Active => {
+                        entry.state = GrantState::Suspended {
+                            reason: if other.is_some() {
+                                SuspendReason::AttemptedBreach
+                            } else {
+                                SuspendReason::ExecutionUncertain
+                            },
+                        };
+                    }
+                    _ => {}
+                }
+            } else {
+                entry.rows_left += self.rows;
+                entry.statements_left += 1;
+            }
+        }
+        self.settled = true;
+        drop(entries);
+        if self.started {
+            self.store.finished.notify_waiters();
+        }
+    }
+}
+
+impl Drop for GrantReservation<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.settle(None);
+        }
+    }
+}
+
+/// A submitted candidate. Keep until the isolated transaction has been settled.
+#[must_use]
+pub struct RunningGrantUse<'a>(GrantReservation<'a>);
+
+impl RunningGrantUse<'_> {
+    /// Close admission immediately if a submitted candidate exceeded the
+    /// reservation, while its transaction is still being rolled back.
+    pub fn check_affected_rows(&self, actual: u64) -> Result<(), ScopedGrantLookupError> {
+        if actual <= self.0.rows {
+            return Ok(());
+        }
+        let mut entries = self.0.store.entries.lock().expect("poisoned");
+        if let Some(entry) = entries.get_mut(&self.0.id)
+            && entry.state == GrantState::Active
+        {
+            entry.state = GrantState::Suspended {
+                reason: SuspendReason::AttemptedBreach,
+            };
+        }
+        Err(ScopedGrantLookupError::RowLimit)
+    }
+
+    /// Charge attempted rows even after rollback and suspend on an overrun.
+    pub fn finalize(mut self, actual: u64) -> Result<(), ScopedGrantLookupError> {
+        self.0.settle(Some(actual));
+        if actual > self.0.rows {
+            Err(ScopedGrantLookupError::RowLimit)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// In-process store of scoped grants keyed by an opaque id.
 #[derive(Default)]
 pub struct ScopedGrantStore {
     entries: Mutex<HashMap<String, GrantEntry>>,
     counter: AtomicU64,
+    finished: Notify,
 }
 
 impl ScopedGrantStore {
@@ -186,9 +337,9 @@ impl ScopedGrantStore {
     /// ([`ScopedGrantLookupError::StoreFull`]) — a live grant is never evicted.
     pub fn issue(&self, grant: ScopedGrant) -> Result<String, ScopedGrantLookupError> {
         let mut entries = self.entries.lock().expect("poisoned");
-        entries.retain(|_, entry| !entry.deadline.is_expired());
+        entries.retain(|_, entry| entry.executing != 0 || !entry.deadline.is_expired());
         if entries.len() >= MAX_LIVE_SCOPED_GRANTS {
-            entries.retain(|_, entry| entry.is_live());
+            entries.retain(|_, entry| entry.executing != 0 || entry.is_live());
         }
         if entries.len() >= MAX_LIVE_SCOPED_GRANTS {
             return Err(ScopedGrantLookupError::StoreFull);
@@ -205,6 +356,9 @@ impl ScopedGrantStore {
                 deadline: MonotonicDeadline::after(grant.ttl()),
                 state: GrantState::Active,
                 scope_digest: grant.scope_digest(),
+                rows_left: grant.limits().max_total_rows,
+                statements_left: grant.limits().max_statements,
+                executing: 0,
                 grant: Some(Arc::new(grant)),
             },
         );
@@ -222,28 +376,37 @@ impl ScopedGrantStore {
     ) -> Result<Arc<ScopedGrant>, ScopedGrantLookupError> {
         let mut entries = self.entries.lock().expect("poisoned");
         let entry = entries.get_mut(id).ok_or(ScopedGrantLookupError::Unknown)?;
-        check_identity(&entry.binding, binding)?;
-        entry.settle();
-        if entry.is_live() && binding.generation != entry.binding.generation {
-            let granted = entry.binding.generation;
-            if binding.generation > granted {
-                entry.kill(GrantState::Revoked);
-            }
-            return Err(ScopedGrantLookupError::GenerationMismatch {
-                presented: binding.generation,
-                granted,
-            });
+        entry.active(binding).map(Arc::clone)
+    }
+
+    /// Atomically debit one statement and its complete pre-count. A zero count
+    /// still reserves a statement; the executor probes for one unexpected row.
+    pub fn reserve<'a>(
+        &'a self,
+        id: &str,
+        binding: &ExecGrantBinding,
+        count: u64,
+    ) -> Result<GrantReservation<'a>, ScopedGrantLookupError> {
+        let mut entries = self.entries.lock().expect("poisoned");
+        let entry = entries.get_mut(id).ok_or(ScopedGrantLookupError::Unknown)?;
+        let grant = entry.active(binding)?;
+        if count > grant.limits().max_rows_per_statement || count > entry.rows_left {
+            return Err(ScopedGrantLookupError::RowLimit);
         }
-        match (&entry.state, &entry.grant) {
-            (GrantState::Active, Some(grant)) => Ok(Arc::clone(grant)),
-            (GrantState::Suspended { reason }, _) => Err(ScopedGrantLookupError::Suspended {
-                reason: reason.clone(),
-            }),
-            (GrantState::Expired, _) => Err(ScopedGrantLookupError::Expired),
-            (GrantState::Revoked, _) | (GrantState::Active, None) => {
-                Err(ScopedGrantLookupError::Revoked)
-            }
+        if entry.statements_left == 0 {
+            return Err(ScopedGrantLookupError::StatementLimit);
         }
+        entry.rows_left -= count;
+        entry.statements_left -= 1;
+        Ok(GrantReservation {
+            store: self,
+            id: id.to_owned(),
+            binding: binding.clone(),
+            scope_digest: entry.scope_digest,
+            rows: count,
+            started: false,
+            settled: false,
+        })
     }
 
     /// Redacted rows for every grant held by `binding`'s session/lane/subject
@@ -269,23 +432,37 @@ impl ScopedGrantStore {
     }
 
     /// Drop (revoke) grant `id` on behalf of its own session/lane/subject.
-    pub fn drop_grant(
+    pub async fn drop_grant(
         &self,
         id: &str,
         binding: &ExecGrantBinding,
     ) -> Result<(), ScopedGrantLookupError> {
-        let mut entries = self.entries.lock().expect("poisoned");
-        let entry = entries.get_mut(id).ok_or(ScopedGrantLookupError::Unknown)?;
-        check_identity(&entry.binding, binding)?;
-        entry.settle();
-        match entry.state {
-            GrantState::Expired => Err(ScopedGrantLookupError::Expired),
-            GrantState::Revoked => Err(ScopedGrantLookupError::Revoked),
-            GrantState::Active | GrantState::Suspended { .. } => {
-                entry.kill(GrantState::Revoked);
-                Ok(())
+        let executing = {
+            let mut entries = self.entries.lock().expect("poisoned");
+            let entry = entries.get_mut(id).ok_or(ScopedGrantLookupError::Unknown)?;
+            check_identity(&entry.binding, binding)?;
+            entry.settle();
+            match entry.state {
+                GrantState::Expired => return Err(ScopedGrantLookupError::Expired),
+                GrantState::Revoked => return Err(ScopedGrantLookupError::Revoked),
+                GrantState::Active | GrantState::Suspended { .. } => {
+                    entry.kill(GrantState::Revoked)
+                }
             }
+            entry.executing != 0
+        };
+        if executing {
+            self.finished
+                .wait_until(|| {
+                    self.entries
+                        .lock()
+                        .expect("poisoned")
+                        .get(id)
+                        .is_none_or(|entry| entry.executing == 0)
+                })
+                .await;
         }
+        Ok(())
     }
 
     /// Server-side suspension of a live grant (drift detected, operator).
@@ -332,7 +509,7 @@ impl ScopedGrantStore {
     pub fn purge_expired(&self) -> usize {
         let mut entries = self.entries.lock().expect("poisoned");
         let before = entries.len();
-        entries.retain(|_, entry| !entry.deadline.is_expired());
+        entries.retain(|_, entry| entry.executing != 0 || !entry.deadline.is_expired());
         before - entries.len()
     }
 
@@ -345,5 +522,32 @@ impl ScopedGrantStore {
             revoked += 1;
         }
         revoked
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grant_exec_ttl_expiry_between_reserve_and_execute_refused() {
+        let store = ScopedGrantStore::new();
+        let grant = super::super::authorization::tests::grant();
+        let binding = grant.binding().clone();
+        let id = store.issue(grant).unwrap();
+        let reservation = store.reserve(&id, &binding, 1).unwrap();
+        store.entries.lock().unwrap().get_mut(&id).unwrap().deadline =
+            MonotonicDeadline::already_expired();
+        assert!(matches!(
+            reservation.start(),
+            Err(ScopedGrantLookupError::Expired)
+        ));
+        let entries = store.entries.lock().unwrap();
+        let entry = &entries[&id];
+        assert_eq!(
+            (entry.executing, entry.rows_left, entry.statements_left),
+            (0, 1, 1)
+        );
+        assert_eq!(entry.state, GrantState::Expired);
     }
 }

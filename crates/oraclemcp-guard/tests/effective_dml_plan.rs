@@ -140,6 +140,33 @@ fn refuses_functions_sequences_subqueries_relations_and_or() {
 }
 
 #[test]
+fn grant_named_binds_keep_original_statement_and_occurrence_order() {
+    let values = [CanonicalBind::String("new"), CanonicalBind::I64(101)];
+    let binds = BindEnvelope::from_binds(&[7; 32], &values);
+    let sql = "UPDATE APP.ORDERS SET STATUS = :s WHERE ID = :id";
+    let parsed =
+        DmlCallerStatementV1::parse_for_grant(sql, target(), "APP", &columns(), &binds).unwrap();
+    assert_eq!(
+        parsed.statement_digest(),
+        ActionEnvelopeV1::statement_digest(sql)
+    );
+    assert_eq!(
+        parsed.statement().to_string(),
+        "UPDATE APP.ORDERS SET STATUS = :1 WHERE ID = :2"
+    );
+    for sql in [
+        "UPDATE APP.ORDERS SET STATUS=:s WHERE ID=:s",
+        "UPDATE APP.ORDERS SET STATUS=:s WHERE ID=:1",
+        "UPDATE APP.ORDERS SET STATUS=:omcp_g7 WHERE ID=:id",
+    ] {
+        assert!(
+            DmlCallerStatementV1::parse_for_grant(sql, target(), "APP", &columns(), &binds)
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn bind_positions_must_match_envelope_exactly() {
     for (sql, binds) in [
         ("DELETE FROM APP.ORDERS WHERE ID = :1", vec![]),
@@ -424,7 +451,7 @@ fn immutable_update_plan_owns_check_option_cap_and_count_bind_subset() {
             Grant { index: 0 }
         ]
     );
-    assert_eq!(DML_REWRITE_ALGORITHM_VERSION, 2);
+    assert_eq!(DML_REWRITE_ALGORITHM_VERSION, 3);
     let statements = Parser::parse_sql(&OracleDialect {}, plan.impact_count_sql()).unwrap();
     let [Statement::Query(count)] = statements.as_slice() else {
         panic!("count SELECT")

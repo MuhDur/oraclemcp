@@ -9383,6 +9383,7 @@ pub struct oraclemcp_db::OracleCatalogResolverCache
 impl oraclemcp_db::OracleCatalogResolverCache
 pub fn oraclemcp_db::OracleCatalogResolverCache::cache_policy_catalog_probe(&self, oraclemcp_db::OraclePolicyCatalogProbe)
 pub fn oraclemcp_db::OracleCatalogResolverCache::cache_scn_capability(&self, oraclemcp_db::ScnCapability)
+pub fn oraclemcp_db::OracleCatalogResolverCache::catalog_change_generation(&self) -> oraclemcp_guard::resolver::CatalogGeneration
 pub fn oraclemcp_db::OracleCatalogResolverCache::generation(&self) -> oraclemcp_guard::resolver::CatalogGeneration
 pub fn oraclemcp_db::OracleCatalogResolverCache::invalidate(&self, oraclemcp_db::CatalogInvalidation) -> oraclemcp_guard::resolver::CatalogGeneration
 pub fn oraclemcp_db::OracleCatalogResolverCache::is_empty(&self) -> bool

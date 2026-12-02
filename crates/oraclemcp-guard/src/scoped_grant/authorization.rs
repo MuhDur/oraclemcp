@@ -52,10 +52,18 @@ pub enum WriteAuthRefusal {
     GrantRevoked,
     /// The grant was suspended after target or closure drift.
     GrantSuspendedDrift,
+    /// The store suspended the grant for a non-drift reason.
+    GrantSuspended,
     /// A signed reference or lane binding did not match.
     GrantTokenKindMismatch,
-    /// Scope enforcement is not installed yet; never execute on this seam.
-    GrantEnforcementUnavailable,
+    /// There are insufficient remaining rows for the complete selection.
+    GrantRowLimit,
+    /// Every statement credit has already been used.
+    GrantStatementLimit,
+    /// The candidate violated the grant's checked-view predicate.
+    GrantScopeViolation,
+    /// A scoped use must run in its own empty transaction.
+    GrantWorkspaceNotEmpty,
 }
 
 impl WriteAuthRefusal {
@@ -72,8 +80,12 @@ impl WriteAuthRefusal {
             Self::GrantExpired => "GRANT_EXPIRED",
             Self::GrantRevoked => "GRANT_REVOKED",
             Self::GrantSuspendedDrift => "GRANT_SUSPENDED_DRIFT",
+            Self::GrantSuspended => "GRANT_SUSPENDED",
             Self::GrantTokenKindMismatch => "GRANT_TOKEN_KIND_MISMATCH",
-            Self::GrantEnforcementUnavailable => "GRANT_ENFORCEMENT_UNAVAILABLE",
+            Self::GrantRowLimit => "GRANT_ROW_LIMIT",
+            Self::GrantStatementLimit => "GRANT_STATEMENT_LIMIT",
+            Self::GrantScopeViolation => "GRANT_SCOPE_VIOLATION",
+            Self::GrantWorkspaceNotEmpty => "GRANT_WORKSPACE_NOT_EMPTY",
         }
     }
 }
@@ -115,7 +127,7 @@ pub fn authorize_level(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeSet;
     use std::time::Duration;
 
@@ -129,7 +141,7 @@ mod tests {
         LastDdlTime, ScopedGrantRequest,
     };
 
-    fn grant() -> ScopedGrant {
+    pub(in crate::scoped_grant) fn grant() -> ScopedGrant {
         let request = ScopedGrantRequest {
             profile: "dev".into(),
             binding: ExecGrantBinding::new("session", "lane", "subject", 1),

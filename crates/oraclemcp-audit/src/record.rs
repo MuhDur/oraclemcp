@@ -25,6 +25,7 @@ const AUDIT_SCHEMA_V12: u16 = 12;
 const AUDIT_SCHEMA_V13: u16 = 13;
 const AUDIT_SCHEMA_V14: u16 = 14;
 const AUDIT_SCHEMA_V15: u16 = 15;
+const AUDIT_SCHEMA_V16: u16 = 16;
 
 #[path = "impact.rs"]
 mod impact;
@@ -63,7 +64,7 @@ const AUDIT_ENTRY_HASH_DOMAIN_V13: &[u8] = b"oraclemcp:audit-entry-hash:v13\n";
 pub const REDACTED_SQL_PREVIEW: &str = "<sql text redacted; see sql_sha256>";
 
 /// Current on-disk audit record schema.
-pub const AUDIT_SCHEMA_VERSION: u16 = AUDIT_SCHEMA_V15;
+pub const AUDIT_SCHEMA_VERSION: u16 = AUDIT_SCHEMA_V16;
 
 /// Redaction-safe cause attached to a failed tool operation. The values are
 /// constrained category names only; message text, SQL, binds, and identifiers
@@ -376,9 +377,24 @@ pub struct AuditCustomTool {
     pub quarantine: Option<oraclemcp_error::CustomToolQuarantine>,
 }
 
+/// Hashes and attempted row counts from a scoped-grant use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditGrantUse {
+    pub scope_digest: String,
+    pub statement_digest: String,
+    pub pre_count: Option<u64>,
+    pub reserved_rows: Option<u64>,
+    pub rows_affected: Option<u64>,
+    pub outcome: oraclemcp_error::StatementOutcome,
+    pub breach: bool,
+}
+
 /// Optional database-observed evidence attached to an audit record.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbEvidence {
+    /// Isolated scoped-grant attempt, authenticated by schema v16.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_use: Option<AuditGrantUse>,
     /// Per-run closure identity, authenticated by schema v15.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_tool: Option<AuditCustomTool>,
@@ -1344,6 +1360,7 @@ impl AuditRecord {
         let content_hash = bind_view_proofs_v13(&content_hash, draft.db_evidence.as_ref());
         let entry_hash = impact::bind_impact_v14(&content_hash, None, None, None);
         let entry_hash = bind_custom_tool_v15(&entry_hash, draft.db_evidence.as_ref());
+        let entry_hash = bind_grant_use_v16(&entry_hash, draft.db_evidence.as_ref());
         AuditRecord {
             schema_version: AUDIT_SCHEMA_VERSION,
             seq,
@@ -1381,6 +1398,14 @@ impl AuditRecord {
     /// recompute-from-genesis. Pair it with [`Self::signature_is_valid`].
     #[must_use]
     pub fn hash_is_valid(&self) -> bool {
+        if self.schema_version < AUDIT_SCHEMA_V16
+            && self
+                .db_evidence
+                .as_ref()
+                .is_some_and(|db| db.grant_use.is_some())
+        {
+            return false;
+        }
         if self.schema_version < AUDIT_SCHEMA_V15
             && self
                 .db_evidence
@@ -1590,7 +1615,11 @@ impl AuditRecord {
             )
         } else if matches!(
             self.schema_version,
-            AUDIT_SCHEMA_V12 | AUDIT_SCHEMA_V13 | AUDIT_SCHEMA_V14 | AUDIT_SCHEMA_V15
+            AUDIT_SCHEMA_V12
+                | AUDIT_SCHEMA_V13
+                | AUDIT_SCHEMA_V14
+                | AUDIT_SCHEMA_V15
+                | AUDIT_SCHEMA_V16
         ) {
             let content_hash = compute_entry_hash_v12(
                 self.seq,
@@ -1623,8 +1652,13 @@ impl AuditRecord {
                         self.decisive_digest.as_deref(),
                         self.revalidated_at,
                     );
-                    if self.schema_version == AUDIT_SCHEMA_V15 {
-                        bind_custom_tool_v15(&hash, self.db_evidence.as_ref())
+                    if self.schema_version >= AUDIT_SCHEMA_V15 {
+                        let hash = bind_custom_tool_v15(&hash, self.db_evidence.as_ref());
+                        if self.schema_version == AUDIT_SCHEMA_V16 {
+                            bind_grant_use_v16(&hash, self.db_evidence.as_ref())
+                        } else {
+                            hash
+                        }
                     } else {
                         hash
                     }
@@ -2589,6 +2623,16 @@ fn compute_entry_hash_v12(
     sha256_hex(&canonical)
 }
 
+fn bind_grant_use_v16(content_hash: &str, evidence: Option<&DbEvidence>) -> String {
+    let mut payload = b"oraclemcp:audit-entry-hash:v16\n".to_vec();
+    serde_json::to_writer(
+        &mut payload,
+        &(content_hash, evidence.and_then(|db| db.grant_use.as_ref())),
+    )
+    .expect("serializable grant-use commitment");
+    sha256_hex(&payload)
+}
+
 fn bind_custom_tool_v15(content_hash: &str, evidence: Option<&DbEvidence>) -> String {
     let custom = evidence.and_then(|db| db.custom_tool.as_ref());
     let mut payload = b"oraclemcp:audit-entry-hash:v15\n".to_vec();
@@ -2996,30 +3040,29 @@ mod tests {
                 d.outcome,
                 prev_hash,
             ),
-            AUDIT_SCHEMA_V12 | AUDIT_SCHEMA_V13 | AUDIT_SCHEMA_V14 | AUDIT_SCHEMA_V15 => {
-                compute_entry_hash_v12(
-                    seq,
-                    &timestamp,
-                    &agent_identity,
-                    &d.subject,
-                    d.db_evidence.as_ref(),
-                    d.cancel.as_ref(),
-                    None,
-                    d.result_masking.as_ref(),
-                    None,
-                    None,
-                    &d.tool,
-                    &sql_sha256,
-                    &sql_normalized_sha256,
-                    &sql_preview,
-                    &d.danger_level,
-                    d.decision,
-                    d.rows_affected,
-                    d.outcome,
-                    prev_hash,
-                    None,
-                )
-            }
+            AUDIT_SCHEMA_V12 | AUDIT_SCHEMA_V13 | AUDIT_SCHEMA_V14 | AUDIT_SCHEMA_V15
+            | AUDIT_SCHEMA_V16 => compute_entry_hash_v12(
+                seq,
+                &timestamp,
+                &agent_identity,
+                &d.subject,
+                d.db_evidence.as_ref(),
+                d.cancel.as_ref(),
+                None,
+                d.result_masking.as_ref(),
+                None,
+                None,
+                &d.tool,
+                &sql_sha256,
+                &sql_normalized_sha256,
+                &sql_preview,
+                &d.danger_level,
+                d.decision,
+                d.rows_affected,
+                d.outcome,
+                prev_hash,
+                None,
+            ),
             other => panic!("unsupported test schema {other}"),
         };
         let entry_hash = if schema_version >= AUDIT_SCHEMA_V13 {
@@ -3032,8 +3075,13 @@ mod tests {
         } else {
             entry_hash
         };
-        let entry_hash = if schema_version == AUDIT_SCHEMA_V15 {
+        let entry_hash = if schema_version >= AUDIT_SCHEMA_V15 {
             bind_custom_tool_v15(&entry_hash, d.db_evidence.as_ref())
+        } else {
+            entry_hash
+        };
+        let entry_hash = if schema_version >= AUDIT_SCHEMA_V16 {
+            bind_grant_use_v16(&entry_hash, d.db_evidence.as_ref())
         } else {
             entry_hash
         };
@@ -4245,6 +4293,7 @@ mod tests {
             .with_client_id("client-a")
             .with_thumbprint("sha256:a");
         d.db_evidence = Some(DbEvidence {
+            grant_use: None,
             availability: Some("captured".to_owned()),
             db_unique_name: Some("ORCL".to_owned()),
             service_name: Some("svc".to_owned()),
@@ -4530,6 +4579,7 @@ mod tests {
             .with_client_id("client")
             .with_thumbprint("sha256:thumb");
         d.db_evidence = Some(DbEvidence {
+            grant_use: None,
             availability: Some("captured".to_owned()),
             db_unique_name: Some("ORCL".to_owned()),
             service_name: Some("svc".to_owned()),
@@ -4971,6 +5021,50 @@ mod tests {
     }
 
     #[test]
+    fn grant_use_signs_each_count_digest_outcome_and_breach() {
+        use oraclemcp_error::StatementOutcome;
+        let k = key();
+        let mut d = draft();
+        let usage = AuditGrantUse {
+            scope_digest: sha256_hex(b"scope"),
+            statement_digest: sha256_hex(b"statement"),
+            pre_count: Some(5),
+            reserved_rows: Some(5),
+            rows_affected: Some(6),
+            outcome: StatementOutcome::RolledBack,
+            breach: true,
+        };
+        d.db_evidence = Some(DbEvidence {
+            grant_use: Some(usage.clone()),
+            ..Default::default()
+        });
+        let record = AuditRecord::chained_signed(&d, 1, GENESIS_HASH, "t1".into(), &k);
+        assert!(record.hash_is_valid() && record.signature_is_valid(&k));
+        for field in 0..8 {
+            let mut changed = record.clone();
+            let evidence = changed.db_evidence.as_mut().unwrap();
+            let usage = evidence.grant_use.as_mut().unwrap();
+            match field {
+                0 => usage.scope_digest = sha256_hex(b"other"),
+                1 => usage.statement_digest = sha256_hex(b"other"),
+                2 => usage.pre_count = None,
+                3 => usage.reserved_rows = Some(6),
+                4 => usage.rows_affected = Some(5),
+                5 => usage.outcome = StatementOutcome::Committed,
+                6 => usage.breach = false,
+                _ => evidence.grant_use = None,
+            }
+            assert!(!changed.hash_is_valid(), "unsigned grant field {field}");
+        }
+        let mut old = signed_record_for_schema(15, 1, GENESIS_HASH, &k);
+        assert!(old.hash_is_valid());
+        old.db_evidence
+            .get_or_insert_with(Default::default)
+            .grant_use = Some(usage);
+        assert!(!old.hash_is_valid());
+    }
+
+    #[test]
     fn view_proof_commitments_are_signed_and_cannot_be_injected_into_old_records() {
         let k = key();
         let mut d = draft();
@@ -5206,6 +5300,7 @@ mod tests {
             forged.revalidated_at,
         );
         forged.entry_hash = bind_custom_tool_v15(&forged.entry_hash, forged.db_evidence.as_ref());
+        forged.entry_hash = bind_grant_use_v16(&forged.entry_hash, forged.db_evidence.as_ref());
         assert!(
             forged.hash_is_valid(),
             "recompute-from-genesis defeats the bare hash chain"

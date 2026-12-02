@@ -324,6 +324,14 @@ pub struct PolicyNarrowing {
 }
 
 impl PolicyNarrowing {
+    /// Conjoin these admitted rule predicates for a server-owned DML plan.
+    pub fn predicate_expression(&self) -> Result<Option<Expr>, PolicyRewriteDenialReason> {
+        if self.predicates.is_empty() {
+            return Ok(None);
+        }
+        combined_policy_predicate(&self.predicates).map(Some)
+    }
+
     /// The policy identity: it adds no restriction and grants no authority.
     #[must_use]
     pub fn identity(base_required_level: OperatingLevel) -> Self {

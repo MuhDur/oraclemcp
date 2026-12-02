@@ -19,7 +19,7 @@ use crate::levels::DangerLevel;
 
 use super::matcher::GrantMatch;
 use super::predicate::{GrantBind, parse_rendered_ast, render_ast};
-use super::{GrantPredicateV1, GrantVerb};
+use super::{GrantPredicateV1, GrantValueKind, GrantVerb};
 
 /// Typed refusal from the scoped-grant rewrite builder.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -148,6 +148,9 @@ pub struct GrantRewriteV1 {
     binds: Vec<GrantBind>,
     reclass_form: String,
     effective_selection: Expr,
+    verb: GrantVerb,
+    uncapped_outer: Expr,
+    runtime_p: Expr,
 }
 
 impl GrantRewriteV1 {
@@ -173,6 +176,43 @@ impl GrantRewriteV1 {
 
     pub(crate) fn effective_selection(&self) -> &Expr {
         &self.effective_selection
+    }
+
+    pub(crate) fn uncapped_selection(&self) -> Expr {
+        and(vec![
+            Some(self.uncapped_outer.clone()),
+            Some(self.runtime_p.clone()),
+        ])
+    }
+
+    pub(crate) fn render_reserved(&self, cap: u64) -> Result<String, GrantRewriteError> {
+        let outer = and(vec![
+            Some(self.uncapped_outer.clone()),
+            Some(cap_expression(cap)),
+        ]);
+        let selection = and(vec![Some(outer.clone()), Some(self.runtime_p.clone())]);
+        let candidate = statement(
+            self.verb,
+            &self.parts.target,
+            &self.parts.set,
+            selection.clone(),
+        )?;
+        let classifier = Classifier::default();
+        let decision = classifier.classify(&candidate.to_string());
+        if decision.danger == DangerLevel::Forbidden
+            || decision != classifier.classify(&self.reclass_form)
+        {
+            return Err(GrantRewriteError::Reclassification);
+        }
+        rendered_sql(
+            self.verb,
+            &self.parts.target,
+            &self.runtime_p,
+            &self.parts.set,
+            &outer,
+            candidate,
+            cap,
+        )
     }
 }
 
@@ -273,14 +313,14 @@ pub(crate) fn build_rewrite(
     }
 
     let target = QuotedIdent::from_match(matched)?;
-    let cap_expr = cap_expression(cap);
+    let uncapped_outer = and(vec![Some(caller_where.clone()), policy_q.cloned()]);
     let outer_where = and(vec![
-        Some(caller_where.clone()),
-        policy_q.cloned(),
-        Some(cap_expr.clone()),
+        Some(uncapped_outer.clone()),
+        Some(cap_expression(u64::from(cap))),
     ]);
     let reclass_selection = and(vec![Some(outer_where.clone()), Some(p_ast.clone())]);
-    let reclass_form = statement(expected, &target, &set, reclass_selection.clone())?.to_string();
+    let candidate = statement(expected, &target, &set, reclass_selection.clone())?;
+    let reclass_form = candidate.to_string();
     let original_form = statement(expected, &target, &set, caller_where)?.to_string();
     let classifier = Classifier::default();
     let original_verdict = classifier.classify(&original_form);
@@ -292,21 +332,16 @@ pub(crate) fn build_rewrite(
         return Err(GrantRewriteError::Reclassification);
     }
 
-    let executable_sql = match expected {
-        GrantVerb::Update => {
-            let inline_select = format!("SELECT * FROM {target} WHERE {} WITH CHECK OPTION", p_ast);
-            let assignments = assignment_list(&set);
-            let sql = format!("UPDATE ({inline_select}) SET {assignments} WHERE {outer_where}");
-            round_trip_template_parts(&target, &p_ast, &set, &outer_where, cap)?;
-            sql
-        }
-        GrantVerb::Delete => {
-            let statement = statement(expected, &target, &set, reclass_selection.clone())?;
-            let sql = statement.to_string();
-            round_trip_statement(&sql, &statement)?;
-            sql
-        }
-    };
+    let executable_sql = rendered_sql(
+        expected,
+        &target,
+        &p_ast,
+        &set,
+        &outer_where,
+        candidate,
+        u64::from(cap),
+    )?;
+    let runtime_p = runtime_predicate(&p_ast, &binds)?;
     Ok(GrantRewriteV1 {
         executable_sql,
         parts: GrantRewriteParts {
@@ -319,10 +354,84 @@ pub(crate) fn build_rewrite(
         binds,
         reclass_form,
         effective_selection: reclass_selection,
+        verb: expected,
+        uncapped_outer,
+        runtime_p,
     })
 }
 
-fn cap_expression(cap: u32) -> Expr {
+// Convert only server-generated grant slots. The typed predicate still owns
+// each operator, column and bind. No predicate value enters the SQL text.
+fn runtime_predicate(p: &Expr, binds: &[GrantBind]) -> Result<Expr, GrantRewriteError> {
+    use std::ops::ControlFlow;
+    let mut result = p.clone();
+    let status = sqlparser::ast::visit_expressions_mut(&mut result, |expr| {
+        let Expr::Value(value) = expr else {
+            return ControlFlow::Continue(());
+        };
+        let Value::Placeholder(name) = &value.value else {
+            return ControlFlow::Continue(());
+        };
+        let Some(bind) = binds
+            .iter()
+            .find(|bind| name.strip_prefix(':') == Some(bind.name()))
+        else {
+            return ControlFlow::Break(GrantRewriteError::GrantPredicateMismatch);
+        };
+        let sql = match bind.value().kind() {
+            GrantValueKind::Number if bind.value().expose_canonical().parse::<i64>().is_err() => {
+                format!(
+                    "TO_NUMBER({name}, 'S9D9999999999999999999999999999999999999EEEE', 'NLS_NUMERIC_CHARACTERS=''.,''')"
+                )
+            }
+            GrantValueKind::Date => {
+                format!("TO_DATE({name}, 'FXYYYY-MM-DD\"T\"HH24:MI:SS', 'NLS_CALENDAR=GREGORIAN')")
+            }
+            GrantValueKind::Timestamp => format!(
+                "TO_TIMESTAMP({name}, 'FXYYYY-MM-DD\"T\"HH24:MI:SS.FF9', 'NLS_CALENDAR=GREGORIAN')"
+            ),
+            _ => return ControlFlow::Continue(()),
+        };
+        match parse_expr(&sql) {
+            Ok(converted) => {
+                *expr = converted;
+                ControlFlow::Continue(())
+            }
+            Err(error) => ControlFlow::Break(error),
+        }
+    });
+    match status {
+        ControlFlow::Continue(()) => Ok(result),
+        ControlFlow::Break(error) => Err(error),
+    }
+}
+
+fn rendered_sql(
+    verb: GrantVerb,
+    target: &QuotedIdent,
+    p: &Expr,
+    set: &[Assignment],
+    outer_where: &Expr,
+    candidate: Statement,
+    cap: u64,
+) -> Result<String, GrantRewriteError> {
+    match verb {
+        GrantVerb::Update => {
+            let inline_select = format!("SELECT * FROM {target} WHERE {p} WITH CHECK OPTION");
+            let assignments = assignment_list(set);
+            let sql = format!("UPDATE ({inline_select}) SET {assignments} WHERE {outer_where}");
+            round_trip_template_parts(target, p, set, outer_where, cap)?;
+            Ok(sql)
+        }
+        GrantVerb::Delete => {
+            let sql = candidate.to_string();
+            round_trip_statement(&sql, &candidate)?;
+            Ok(sql)
+        }
+    }
+}
+
+fn cap_expression(cap: u64) -> Expr {
     Expr::BinaryOp {
         left: Box::new(Expr::Identifier(Ident::new("ROWNUM"))),
         op: BinaryOperator::LtEq,
@@ -376,7 +485,7 @@ fn round_trip_template_parts(
     p: &Expr,
     set: &[Assignment],
     where_: &Expr,
-    cap: u32,
+    cap: u64,
 ) -> Result<(), GrantRewriteError> {
     for expr in [p, where_] {
         if parse_rendered_ast(expr).map_err(|_| GrantRewriteError::RoundTrip)? != *expr {
