@@ -487,10 +487,11 @@ fn execute_actor_command(
             let statement = connection
                 .statement(&sql)
                 .map_err(|error| official_error(error, OfficialOperation::Query))?;
-            let statement = match provenance {
-                crate::ReadQueryProvenance::Catalog(_) => statement.exclude_from_cache(),
-                _ => statement,
-            };
+            let statement = apply_query_cache_policy(
+                statement,
+                provenance,
+                oracledb::StatementBuilder::exclude_from_cache,
+            );
             let mut cursor = statement
                 .fetch_lobs()
                 .build()
@@ -679,6 +680,18 @@ struct OfficialSessionContext {
 
 const OFFICIAL_SERVER_VERSION_FULL_SQL: &str =
     "SELECT MAX(version_full) FROM SYS.PRODUCT_COMPONENT_VERSION WHERE product LIKE 'Oracle%'";
+
+fn apply_query_cache_policy<B>(
+    statement: B,
+    provenance: crate::ReadQueryProvenance,
+    exclude_from_cache: impl FnOnce(B) -> B,
+) -> B {
+    use crate::ReadQueryProvenance::{CallerRead, Catalog, ServerRead};
+    match provenance {
+        Catalog(_) => exclude_from_cache(statement),
+        CallerRead | ServerRead => statement,
+    }
+}
 
 /// The full server version, as driver-cx reports it.
 ///
@@ -1650,6 +1663,19 @@ mod tests {
     use std::sync::{Condvar, OnceLock};
     use std::thread;
     use std::time::Instant;
+
+    #[test]
+    fn official_cache_policy_excludes_only_catalog_statements() {
+        use crate::ReadQueryProvenance::{CallerRead, Catalog, ServerRead};
+        for (provenance, expected_cached) in [
+            (Catalog(crate::CatalogQueryId::SessionContext), false),
+            (CallerRead, true),
+            (ServerRead, true),
+        ] {
+            let cached = apply_query_cache_policy(true, provenance, |_| false);
+            assert_eq!(cached, expected_cached, "{provenance:?}");
+        }
+    }
 
     #[test]
     fn official_tcps_connect_reaches_tls_instead_of_losing_its_actor() {

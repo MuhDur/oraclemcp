@@ -147,9 +147,21 @@ impl OracleConnection for ImpactCountConn<'_> {
         binds: &[OracleBind],
         options: &SerializeOptions,
     ) -> Result<Vec<OracleRow>, DbError> {
+        self.query_rows_with_provenance(cx, sql, binds, self.inner.provenance, Some(options))
+            .await
+    }
+
+    async fn query_rows_with_provenance(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        binds: &[OracleBind],
+        provenance: ReadQueryProvenance,
+        options: Option<&SerializeOptions>,
+    ) -> Result<Vec<OracleRow>, DbError> {
         let rows = self
             .inner
-            .query_rows_with_serialize_options(cx, sql, binds, options)
+            .query_rows_with_provenance(cx, sql, binds, provenance, options)
             .await?;
         if let [row] = rows.as_slice()
             && let [(name, cell)] = row.columns.as_slice()
@@ -3227,6 +3239,102 @@ pub(super) struct TopQueriesOptions {
     pub(super) sql_text: Option<String>,
     pub(super) historical: bool,
     pub(super) diagnostics_pack_licensed: bool,
+}
+
+#[cfg(test)]
+mod impact_count_tests {
+    use super::*;
+
+    struct CountRows;
+
+    #[async_trait::async_trait(?Send)]
+    impl OracleConnection for CountRows {
+        fn backend(&self) -> OracleBackend {
+            OracleBackend::RustOracle
+        }
+        async fn close(&self, _: &Cx) -> Result<(), DbError> {
+            unreachable!()
+        }
+        async fn ping(&self, _: &Cx) -> Result<(), DbError> {
+            unreachable!()
+        }
+        async fn describe(&self, _: &Cx) -> Result<OracleConnectionInfo, DbError> {
+            unreachable!()
+        }
+        async fn execute(&self, _: &Cx, _: &str, _: &[OracleBind]) -> Result<u64, DbError> {
+            unreachable!()
+        }
+        async fn commit(&self, _: &Cx) -> Result<(), DbError> {
+            unreachable!()
+        }
+        async fn rollback(&self, _: &Cx) -> Result<(), DbError> {
+            unreachable!()
+        }
+        async fn query_rows(
+            &self,
+            _: &Cx,
+            _: &str,
+            _: &[OracleBind],
+        ) -> Result<Vec<OracleRow>, DbError> {
+            panic!("count read lost its typed provenance")
+        }
+        async fn query_rows_with_provenance(
+            &self,
+            _: &Cx,
+            sql: &str,
+            binds: &[OracleBind],
+            provenance: ReadQueryProvenance,
+            options: Option<&SerializeOptions>,
+        ) -> Result<Vec<OracleRow>, DbError> {
+            let id = oraclemcp_db::CatalogQueryId::SessionContext;
+            assert_eq!(sql, id.spec().sql);
+            assert_eq!(provenance, ReadQueryProvenance::Catalog(id));
+            assert!(binds.is_empty());
+            assert_eq!(options.unwrap().max_lob_chars, 73);
+            Ok(vec![OracleRow {
+                columns: vec![(
+                    "COUNT(*)".into(),
+                    oraclemcp_db::OracleCell::new("NUMBER", Some("17".into())),
+                )],
+            }])
+        }
+    }
+
+    #[test]
+    fn impact_count_keeps_the_explicit_catalog_origin_and_captures_the_count() {
+        let id = oraclemcp_db::CatalogQueryId::SessionContext;
+        let inner = ReadUncertaintyConn {
+            inner: &CountRows,
+            quarantine: None,
+            provenance: ReadQueryProvenance::ServerRead,
+        };
+        let count = std::sync::OnceLock::new();
+        let connection = ImpactCountConn {
+            inner: &inner,
+            count: &count,
+        };
+        let options = SerializeOptions {
+            max_lob_chars: 73,
+            ..Default::default()
+        };
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let rows = runtime.block_on(async {
+            connection
+                .query_rows_with_provenance(
+                    &Cx::current().unwrap(),
+                    id.spec().sql,
+                    &[],
+                    ReadQueryProvenance::Catalog(id),
+                    Some(&options),
+                )
+                .await
+                .unwrap()
+        });
+        assert_eq!(count.get(), Some(&17));
+        assert_eq!(rows[0].columns[0].1.text(), Some("17"));
+    }
 }
 
 #[cfg(test)]

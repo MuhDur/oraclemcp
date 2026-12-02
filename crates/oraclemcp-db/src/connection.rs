@@ -1324,8 +1324,10 @@ pub trait OracleConnection: Send + Sync {
         binds: &[OracleBind],
     ) -> Result<Vec<OracleRow>, DbError>;
     /// Run a query while retaining the typed read origin at connection
-    /// adapters and test observers. Implementations that do not inspect
-    /// provenance keep the normal driver behavior.
+    /// adapters and test observers. The default serves implementations without a
+    /// statement cache or an inner connection. Every production implementation
+    /// must forward or consume the origin and be covered by
+    /// `production_connections_preserve_catalog_provenance`.
     async fn query_rows_with_provenance(
         &self,
         cx: &Cx,

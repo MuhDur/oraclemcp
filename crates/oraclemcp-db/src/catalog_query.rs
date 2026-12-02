@@ -4160,6 +4160,8 @@ mod catalog_sql_lexical_tests {
         module_dir: std::path::PathBuf,
         files: std::collections::BTreeSet<std::path::PathBuf>,
         literals: Vec<(std::path::PathBuf, String)>,
+        connection_routes: std::collections::BTreeMap<String, CatalogRoute>,
+        official_cache_exclusion: bool,
     }
 
     impl ProductionSql {
@@ -4207,6 +4209,25 @@ mod catalog_sql_lexical_tests {
     }
 
     impl<'ast> syn::visit::Visit<'ast> for ProductionSql {
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if self.file.ends_with("oracledb_backend.rs")
+                && is_var(&call.func, "apply_query_cache_policy")
+                && call
+                    .args
+                    .get(1)
+                    .is_some_and(|origin| is_var(origin, "provenance"))
+                && let Some(syn::Expr::Path(exclusion)) = call.args.get(2)
+                && exclusion.path.segments.iter().map(|s| &s.ident).eq([
+                    "oracledb",
+                    "StatementBuilder",
+                    "exclude_from_cache",
+                ])
+            {
+                self.official_cache_exclusion = true;
+            }
+            syn::visit::visit_expr_call(self, call);
+        }
+
         fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
             if !production_attributes(&item.attrs) {
                 return;
@@ -4254,6 +4275,34 @@ mod catalog_sql_lexical_tests {
         }
         fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
             if production_attributes(&item.attrs) {
+                if let Some((_, path, _)) = &item.trait_
+                    && path
+                        .segments
+                        .last()
+                        .is_some_and(|s| s.ident == "OracleConnection")
+                    && let syn::Type::Path(ty) = &*item.self_ty
+                {
+                    let name = ty.path.segments.last().unwrap().ident.to_string();
+                    let mut route = CatalogRoute::default();
+                    for member in &item.items {
+                        let syn::ImplItem::Fn(method) = member else {
+                            continue;
+                        };
+                        if method.sig.ident == "query_rows_with_provenance" {
+                            syn::visit::Visit::visit_block(&mut route, &method.block);
+                        } else if name == "StubConnection"
+                            && method.sig.ident == "query_rows"
+                            && let [syn::Stmt::Expr(syn::Expr::Call(err), None)] =
+                                &method.block.stmts[..]
+                            && is_var(&err.func, "Err")
+                            && matches!(err.args.first(), Some(syn::Expr::MethodCall(call)) if call.method == "err" && is_var(&call.receiver, "self"))
+                        {
+                            // No session exists after acquisition fails.
+                            route.destination = Some("original connection error");
+                        }
+                    }
+                    assert!(self.connection_routes.insert(name, route).is_none());
+                }
                 syn::visit::visit_item_impl(self, item);
             }
         }
@@ -4360,8 +4409,87 @@ mod catalog_sql_lexical_tests {
         )
     }
 
-    #[test]
-    fn every_production_sql_literal_uses_authoritative_dictionary_names() {
+    // Record the expression that actually passes the origin on, including the
+    // two drivers that consume it in their execute options or actor command.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct CatalogRoute {
+        destination: Option<&'static str>,
+        unpacked_catalog_id: bool,
+    }
+
+    fn is_var(expression: &syn::Expr, name: &str) -> bool {
+        matches!(expression, syn::Expr::Path(p) if p.path.is_ident(name))
+    }
+
+    impl<'ast> syn::visit::Visit<'ast> for CatalogRoute {
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            if call.method == "query_rows_with_provenance"
+                && call
+                    .args
+                    .get(3)
+                    .is_some_and(|arg| is_var(arg, "provenance"))
+            {
+                self.destination = Some("inner connection");
+            }
+            syn::visit::visit_expr_method_call(self, call);
+        }
+
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if is_var(&call.func, "execute_with_timeout")
+                && let Some(syn::Expr::Call(origin)) = call.args.last()
+                && is_var(&origin.func, "Some")
+                && origin
+                    .args
+                    .first()
+                    .is_some_and(|arg| is_var(arg, "provenance"))
+            {
+                self.destination = Some("driver execute");
+            }
+            if is_var(&call.func, "run_catalog_query")
+                && call.args.get(2).is_some_and(|arg| is_var(arg, "id"))
+            {
+                self.destination = Some("validated catalog query");
+            }
+            syn::visit::visit_expr_call(self, call);
+        }
+
+        fn visit_expr_struct(&mut self, value: &'ast syn::ExprStruct) {
+            if value
+                .path
+                .segments
+                .iter()
+                .map(|s| &s.ident)
+                .eq(["OfficialCommand", "Query"])
+                && value.fields.iter().any(|f| {
+                    matches!(&f.member, syn::Member::Named(n) if n == "provenance")
+                        && is_var(&f.expr, "provenance")
+                })
+            {
+                self.destination = Some("official query command");
+            }
+            syn::visit::visit_expr_struct(self, value);
+        }
+
+        fn visit_local(&mut self, local: &'ast syn::Local) {
+            if let syn::Pat::TupleStruct(pat) = &local.pat
+                && pat
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident == "Catalog")
+                && matches!(pat.elems.first(), Some(syn::Pat::Ident(p)) if p.ident == "id")
+                && local
+                    .init
+                    .as_ref()
+                    .is_some_and(|init| is_var(&init.expr, "provenance"))
+            {
+                self.unpacked_catalog_id = true;
+            }
+            syn::visit::visit_local(self, local);
+        }
+    }
+
+    fn scan_production_modules() -> ProductionSql {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -4376,6 +4504,44 @@ mod catalog_sql_lexical_tests {
         ] {
             scan.file(root.join("crates").join(entry));
         }
+        scan
+    }
+
+    #[test]
+    fn production_connections_preserve_catalog_provenance() {
+        let expected = [
+            ("RustOracleConnection", "driver execute"),
+            ("OfficialOracleConnection", "official query command"),
+            ("OraclePool", "inner connection"),
+            ("PolicyObservationCheckout", "inner connection"),
+            ("ReadUncertaintyConn", "inner connection"),
+            ("GuardedGeneratedReadConn", "inner connection"),
+            ("ImpactCountConn", "inner connection"),
+            ("CompileCatalog", "validated catalog query"),
+            ("StubConnection", "original connection error"),
+        ]
+        .into_iter()
+        .map(|(name, destination)| {
+            (
+                name.to_owned(),
+                CatalogRoute {
+                    destination: Some(destination),
+                    unpacked_catalog_id: name == "CompileCatalog",
+                },
+            )
+        })
+        .collect();
+        let scan = scan_production_modules();
+        assert_eq!(scan.connection_routes, expected);
+        assert!(
+            scan.official_cache_exclusion,
+            "official actor lost its SDK cache exclusion"
+        );
+    }
+
+    #[test]
+    fn every_production_sql_literal_uses_authoritative_dictionary_names() {
+        let scan = scan_production_modules();
         assert!(
             scan.files
                 .iter()
