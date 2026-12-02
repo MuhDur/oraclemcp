@@ -22,7 +22,7 @@ use oraclemcp_error::{CancelOutcome, ErrorClass, ErrorEnvelope, StatementOutcome
 use serde_json::{Map, Value, json};
 
 use crate::capabilities::{CapabilitiesReport, ConnectionStatus, OperatingLevelReport};
-use crate::edition_executor::{OperatorLanePolicy, ValidatedEditionIdent};
+use crate::edition_executor::{ConfirmedEditionReview, OperatorLanePolicy, ValidatedEditionIdent};
 use crate::init_token::StdioAuthPolicy;
 use crate::request_budget::{
     CLEANUP_POLL_QUOTA, CLEANUP_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, RequestBudget,
@@ -486,6 +486,7 @@ impl DispatchCloseReason {
 /// Per-request transport context supplied to dispatch.
 #[derive(Clone, Copy, Debug)]
 pub struct DispatchContext<'a> {
+    confirmed_edition_review: Option<&'a ConfirmedEditionReview>,
     scope_grant: Option<&'a crate::http::ScopeGrant>,
     http_session_id: Option<&'a str>,
     principal_key: Option<&'a str>,
@@ -505,6 +506,7 @@ pub struct DispatchContext<'a> {
 impl Default for DispatchContext<'_> {
     fn default() -> Self {
         Self {
+            confirmed_edition_review: None,
             scope_grant: None,
             http_session_id: None,
             principal_key: None,
@@ -526,6 +528,20 @@ impl Default for DispatchContext<'_> {
 }
 
 impl<'a> DispatchContext<'a> {
+    pub(crate) fn with_confirmed_edition_review(
+        mut self,
+        review: &'a ConfirmedEditionReview,
+    ) -> Self {
+        self.confirmed_edition_review = Some(review);
+        self
+    }
+
+    /// Authenticated operator approval for execution-connection manifest revalidation.
+    #[must_use]
+    pub fn confirmed_edition_review(self) -> Option<&'a ConfirmedEditionReview> {
+        self.confirmed_edition_review
+    }
+
     /// Build a context from a validated OAuth scope grant.
     #[must_use]
     pub fn with_scope_grant(scope_grant: &'a crate::http::ScopeGrant) -> Self {
@@ -747,6 +763,7 @@ impl<'a> DispatchContext<'a> {
     #[must_use]
     pub fn to_owned_context(self) -> OwnedDispatchContext {
         OwnedDispatchContext {
+            confirmed_edition_review: self.confirmed_edition_review.cloned().map(Arc::new),
             scope_grant: self.scope_grant.cloned(),
             http_session_id: self.http_session_id.map(str::to_owned),
             principal_key: self.principal_key.map(str::to_owned),
@@ -770,6 +787,7 @@ impl<'a> DispatchContext<'a> {
 /// no raw bearer token or unverified identity material is carried here.
 #[derive(Clone, Debug)]
 pub struct OwnedDispatchContext {
+    confirmed_edition_review: Option<Arc<ConfirmedEditionReview>>,
     scope_grant: Option<crate::http::ScopeGrant>,
     http_session_id: Option<String>,
     principal_key: Option<String>,
@@ -797,6 +815,7 @@ impl OwnedDispatchContext {
     #[must_use]
     pub fn as_dispatch_context(&self) -> DispatchContext<'_> {
         DispatchContext {
+            confirmed_edition_review: self.confirmed_edition_review.as_deref(),
             scope_grant: self.scope_grant.as_ref(),
             http_session_id: self.http_session_id.as_deref(),
             principal_key: self.principal_key.as_deref(),

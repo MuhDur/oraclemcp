@@ -6,7 +6,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use oraclemcp_guard::{OperatingLevel, OperatorStatementClass};
+use oraclemcp_guard::impact_binding::{
+    DecisiveFieldMatrixV1, DecisiveMatrixContext, DecisiveRevalidationRefusal, ImpactBindingV1,
+    check_decisive, check_decisive_revalidation,
+};
+use oraclemcp_guard::{ActionKind, OperatingLevel, OperatorStatementClass};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
@@ -40,6 +44,27 @@ impl EditionFlipTarget {
             Self::Rollback => &proposal.parent_edition,
         }
     }
+}
+
+/// Service-owned source of fresh evidence for the exact reviewed request and lane.
+/// The HTTP request cannot supply a binding. A service without a producer refuses the flip.
+pub trait EditionBindingProducer: Send + Sync {
+    fn current(
+        &self,
+        proposal: &EditionProposal,
+        target: EditionFlipTarget,
+        context: DispatchContext<'_>,
+    ) -> Result<ImpactBindingV1, oraclemcp_error::ErrorEnvelope>;
+}
+
+fn edition_fields() -> &'static [oraclemcp_guard::impact_binding::DecisiveField] {
+    DecisiveFieldMatrixV1::required(
+        &ActionKind::ChangeRequestPromote,
+        DecisiveMatrixContext {
+            has_ddl_event: false,
+            ..Default::default()
+        },
+    )
 }
 
 /// This key comes from the authenticated operator transport, never a request
@@ -77,7 +102,10 @@ pub struct OperatorLanePolicy {
 }
 
 impl OperatorLanePolicy {
-    fn require_admin(&self, proposal: &EditionProposal) -> Result<(), EditionExecutorRefusal> {
+    pub(crate) fn require_admin(
+        &self,
+        proposal: &EditionProposal,
+    ) -> Result<(), EditionExecutorRefusal> {
         if proposal.status != ChangeRequestState::Reviewing
             || proposal.stage_revision == 0
             || proposal.verification_revision != Some(proposal.stage_revision)
@@ -143,6 +171,7 @@ pub enum EditionExecutorRefusal {
     ProtectedProfile,
     ChangeRequestsDisabled,
     DecisiveBindingRequired,
+    Decisive(DecisiveRevalidationRefusal),
     AdminRequired,
     ProfileMismatch,
     ProposalNotReviewed,
@@ -159,6 +188,8 @@ impl EditionExecutorRefusal {
         match self {
             Self::Unauthenticated => "operator_auth_required",
             Self::DecisiveBindingRequired => "edition_decisive_binding_required",
+            Self::Decisive(DecisiveRevalidationRefusal::Changed { .. }) => "repreview_required",
+            Self::Decisive(_) => "edition_decisive_binding_required",
             Self::ChangeRequestsDisabled => "edition_change_requests_disabled",
             Self::ProtectedProfile => "protected_profile",
             Self::AdminRequired => "operator_admin_required",
@@ -180,14 +211,23 @@ pub struct OperatorConfirmation {
     pub sql_sha256: String,
 }
 
+/// The one-use operator approval, including the reviewed manifest commitments.
+/// Only the executor can attach this record to an internal dispatch context.
+#[derive(Clone, Debug)]
+pub struct ConfirmedEditionReview {
+    pub proposal_id: String,
+    pub proposal_revision: u64,
+    pub stage_revision: u64,
+    pub target: EditionFlipTarget,
+    pub binding: ImpactBindingV1,
+}
+
 #[derive(Clone, Debug)]
 struct PendingConfirmation {
     subject_key: String,
-    proposal_id: String,
-    proposal_revision: u64,
-    stage_revision: u64,
-    target: EditionFlipTarget,
+    review: ConfirmedEditionReview,
     edition: ValidatedEditionIdent,
+    lane_id: Option<String>,
     lane_generation: Option<u64>,
     expires_at: Instant,
 }
@@ -201,12 +241,18 @@ pub struct OperatorEditionExecutor {
 
 /// The route supplies server-derived authority and a live lane context; no SQL
 /// or caller-selected edition can enter the executor.
-pub struct EditionApplyInput<'a> {
+pub(crate) struct EditionConfirmationFacts<'a> {
+    pub lane_id: Option<&'a str>,
+    pub lane_generation: Option<u64>,
+    pub binding: &'a ImpactBindingV1,
+}
+
+pub(crate) struct EditionApplyInput<'a> {
     pub auth: &'a OperatorAuth,
     pub confirmation: &'a str,
     pub proposal: &'a EditionProposal,
     pub target: EditionFlipTarget,
-    pub lane_generation: Option<u64>,
+    pub facts: EditionConfirmationFacts<'a>,
     pub policy: &'a OperatorLanePolicy,
     pub server: &'a OracleMcpServer,
     pub context: DispatchContext<'a>,
@@ -217,30 +263,18 @@ impl OperatorEditionExecutor {
         Self::default()
     }
 
-    /// Browser execution additionally requires W14 decisive admission. The
-    /// producer/revalidation path belongs to .16.7/.16.8; until it is wired,
-    /// neither a review revision nor an operator confirmation substitutes for it.
-    pub(crate) fn require_browser_admission(
-        &self,
-        auth: &OperatorAuth,
-        proposal: &EditionProposal,
-        policy: &OperatorLanePolicy,
-    ) -> Result<(), EditionExecutorRefusal> {
-        auth.key()?;
-        policy.require_admin(proposal)?;
-        Err(EditionExecutorRefusal::DecisiveBindingRequired)
-    }
-
-    pub fn preview(
+    pub(crate) fn preview(
         &self,
         auth: &OperatorAuth,
         proposal: &EditionProposal,
         target: EditionFlipTarget,
-        lane_generation: Option<u64>,
+        facts: EditionConfirmationFacts<'_>,
         policy: &OperatorLanePolicy,
     ) -> Result<OperatorConfirmation, EditionExecutorRefusal> {
         let subject_key = auth.key()?;
         policy.require_admin(proposal)?;
+        check_decisive(facts.binding, edition_fields())
+            .map_err(|e| EditionExecutorRefusal::Decisive(e.into()))?;
         let edition = ValidatedEditionIdent::from_proposal(proposal, target)?;
         let sql = edition.rendered_sql()?;
         let mut pending = self.pending.lock();
@@ -264,12 +298,16 @@ impl OperatorEditionExecutor {
             token.clone(),
             PendingConfirmation {
                 subject_key: subject_key.to_owned(),
-                proposal_id: proposal.proposal_id.clone(),
-                proposal_revision: proposal.proposal_revision,
-                stage_revision: proposal.stage_revision,
-                target,
+                review: ConfirmedEditionReview {
+                    proposal_id: proposal.proposal_id.clone(),
+                    proposal_revision: proposal.proposal_revision,
+                    stage_revision: proposal.stage_revision,
+                    target,
+                    binding: facts.binding.clone(),
+                },
                 edition,
-                lane_generation,
+                lane_id: facts.lane_id.map(str::to_owned),
+                lane_generation: facts.lane_generation,
                 expires_at: now + CONFIRMATION_TTL,
             },
         );
@@ -279,21 +317,23 @@ impl OperatorEditionExecutor {
         })
     }
 
-    pub fn apply(
+    pub(crate) fn apply(
         &self,
         input: EditionApplyInput<'_>,
     ) -> Result<DispatchOutcome, EditionExecutorRefusal> {
-        let edition = self.consume_confirmation(
+        let confirmed = self.consume_confirmation(
             input.auth,
             input.confirmation,
             input.proposal,
             input.target,
-            input.lane_generation,
+            input.facts,
             input.policy,
         )?;
         Ok(input.server.run_operator_edition_blocking_with_context(
-            input.context,
-            edition,
+            input
+                .context
+                .with_confirmed_edition_review(&confirmed.review),
+            confirmed.edition,
             &input.proposal.profile,
         ))
     }
@@ -304,9 +344,9 @@ impl OperatorEditionExecutor {
         token: &str,
         proposal: &EditionProposal,
         target: EditionFlipTarget,
-        lane_generation: Option<u64>,
+        facts: EditionConfirmationFacts<'_>,
         policy: &OperatorLanePolicy,
-    ) -> Result<ValidatedEditionIdent, EditionExecutorRefusal> {
+    ) -> Result<PendingConfirmation, EditionExecutorRefusal> {
         let subject_key = auth.key()?;
         policy.require_admin(proposal)?;
         if token.is_empty() {
@@ -321,23 +361,70 @@ impl OperatorEditionExecutor {
             return Err(EditionExecutorRefusal::ConfirmationMismatch);
         };
         if entry.subject_key != subject_key
-            || entry.proposal_id != proposal.proposal_id
-            || entry.proposal_revision != proposal.proposal_revision
-            || entry.stage_revision != proposal.stage_revision
-            || entry.target != target
+            || entry.review.proposal_id != proposal.proposal_id
+            || entry.review.proposal_revision != proposal.proposal_revision
+            || entry.review.stage_revision != proposal.stage_revision
+            || entry.review.target != target
             || entry.edition != edition
-            || entry.lane_generation != lane_generation
+            || entry.lane_id.as_deref() != facts.lane_id
+            || entry.lane_generation != facts.lane_generation
         {
             return Err(EditionExecutorRefusal::ConfirmationMismatch);
         }
-        pending.remove(token);
-        Ok(edition)
+        let entry = pending
+            .remove(token)
+            .expect("confirmation matched under lock");
+        check_decisive(facts.binding, edition_fields())
+            .map_err(|e| EditionExecutorRefusal::Decisive(e.into()))?;
+        check_decisive_revalidation(&entry.review.binding, facts.binding, edition_fields())
+            .map_err(EditionExecutorRefusal::Decisive)?;
+        Ok(entry)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_edition_binding() -> ImpactBindingV1 {
+    use oraclemcp_guard::FieldStatus::Computed;
+    use oraclemcp_guard::impact_binding::{DbIdentity, DecisiveField};
+    let mut binding = ImpactBindingV1::default();
+    binding.decisive.envelope_digest = Computed { value: [1; 32] };
+    binding.decisive.db_identity = Computed {
+        value: DbIdentity {
+            dbid: 42,
+            con_uid: 9001,
+        },
+    };
+    binding.decisive.profile_generation = Computed { value: 1 };
+    binding.decisive.lane_generation = Computed { value: 7 };
+    for (field, byte) in [
+        (DecisiveField::EditionManifest, 2),
+        (DecisiveField::ChangedEditionManifest, 3),
+        (DecisiveField::DefaultEqualsBase, 4),
+        (DecisiveField::EditionParentage, 5),
+        (DecisiveField::EditionExposure, 6),
+        (DecisiveField::ServiceEditions, 7),
+    ] {
+        binding
+            .decisive
+            .action_fields
+            .insert(field, Computed { value: [byte; 32] });
+    }
+    binding
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn facts(generation: Option<u64>) -> EditionConfirmationFacts<'static> {
+        static BINDING: std::sync::LazyLock<ImpactBindingV1> =
+            std::sync::LazyLock::new(test_edition_binding);
+        EditionConfirmationFacts {
+            lane_id: None,
+            lane_generation: generation,
+            binding: &BINDING,
+        }
+    }
 
     fn proposal() -> EditionProposal {
         let root = tempfile::tempdir().unwrap();
@@ -369,12 +456,24 @@ mod tests {
         let executor = OperatorEditionExecutor::new();
         let mut lane = policy();
         let confirmation = executor
-            .preview(&auth, &proposal, EditionFlipTarget::Merge, None, &lane)
+            .preview(
+                &auth,
+                &proposal,
+                EditionFlipTarget::Merge,
+                facts(None),
+                &lane,
+            )
             .unwrap();
         lane.edition_change_requests = false;
         assert_eq!(
             executor
-                .preview(&auth, &proposal, EditionFlipTarget::Merge, None, &lane)
+                .preview(
+                    &auth,
+                    &proposal,
+                    EditionFlipTarget::Merge,
+                    facts(None),
+                    &lane
+                )
                 .unwrap_err(),
             EditionExecutorRefusal::ChangeRequestsDisabled
         );
@@ -385,7 +484,7 @@ mod tests {
                     &confirmation.token,
                     &proposal,
                     EditionFlipTarget::Merge,
-                    None,
+                    facts(None),
                     &lane
                 )
                 .unwrap_err(),
@@ -403,7 +502,7 @@ mod tests {
                     &OperatorAuth::authenticated("operator-a".to_owned()),
                     &proposal(),
                     EditionFlipTarget::Merge,
-                    Some(7),
+                    facts(Some(7)),
                     &lane,
                 )
                 .unwrap_err(),
@@ -421,7 +520,7 @@ mod tests {
                     &OperatorAuth::authenticated("operator-a".to_owned()),
                     &proposal(),
                     EditionFlipTarget::Merge,
-                    Some(7),
+                    facts(Some(7)),
                     &lane,
                 )
                 .unwrap_err(),
@@ -437,7 +536,7 @@ mod tests {
                     &OperatorAuth::default(),
                     &proposal(),
                     EditionFlipTarget::Merge,
-                    Some(7),
+                    facts(Some(7)),
                     &policy(),
                 )
                 .unwrap_err(),
@@ -455,7 +554,7 @@ mod tests {
                 &auth,
                 &proposal,
                 EditionFlipTarget::Merge,
-                Some(7),
+                facts(Some(7)),
                 &policy(),
             )
             .expect("preview");
@@ -466,7 +565,7 @@ mod tests {
                     &preview.token,
                     &proposal,
                     EditionFlipTarget::Merge,
-                    Some(8),
+                    facts(Some(8)),
                     &policy()
                 )
                 .unwrap_err(),
@@ -484,7 +583,7 @@ mod tests {
                 &auth,
                 &proposal,
                 EditionFlipTarget::Merge,
-                Some(7),
+                facts(Some(7)),
                 &policy(),
             )
             .expect("preview");
@@ -495,10 +594,11 @@ mod tests {
                     &preview.token,
                     &proposal,
                     EditionFlipTarget::Merge,
-                    Some(7),
+                    facts(Some(7)),
                     &policy()
                 )
                 .expect("first use")
+                .edition
                 .as_str(),
             "CHILD_V2"
         );
@@ -509,7 +609,7 @@ mod tests {
                     &preview.token,
                     &proposal,
                     EditionFlipTarget::Merge,
-                    Some(7),
+                    facts(Some(7)),
                     &policy()
                 )
                 .unwrap_err(),
@@ -531,7 +631,13 @@ mod tests {
         let auth = OperatorAuth::authenticated("operator-a".into());
         let first = store.edition_proposal(&view.proposal_id).unwrap();
         let confirmation = executor
-            .preview(&auth, &first, EditionFlipTarget::Merge, Some(7), &policy())
+            .preview(
+                &auth,
+                &first,
+                EditionFlipTarget::Merge,
+                facts(Some(7)),
+                &policy(),
+            )
             .unwrap();
         for state in [
             ChangeRequestState::Staged,
@@ -555,7 +661,7 @@ mod tests {
                     &confirmation.token,
                     &current,
                     EditionFlipTarget::Merge,
-                    Some(7),
+                    facts(Some(7)),
                     &policy()
                 )
                 .unwrap_err(),
@@ -566,7 +672,7 @@ mod tests {
                 &auth,
                 &current,
                 EditionFlipTarget::Merge,
-                Some(7),
+                facts(Some(7)),
                 &policy(),
             )
             .unwrap();
@@ -577,10 +683,11 @@ mod tests {
                     &fresh.token,
                     &current,
                     EditionFlipTarget::Merge,
-                    Some(7),
+                    facts(Some(7)),
                     &policy()
                 )
                 .unwrap()
+                .edition
                 .as_str(),
             "CHILD_V2"
         );

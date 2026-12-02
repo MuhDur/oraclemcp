@@ -1134,6 +1134,15 @@ fn handle_http_exchange(
             {
                 return HttpExchange::Buffered(response);
             }
+            if matches!(
+                operator_route,
+                OperatorRouteKind::EditionProposalsMerge
+                    | OperatorRouteKind::EditionProposalsRollback
+            ) && (stateful_session_id(&request, true).is_some()
+                || (principal_key.is_none() && config.dashboard_auth.is_none()))
+            {
+                return HttpExchange::Buffered(operator_authority_required_response());
+            }
             let Some(operator_subject) = config
                 .operator_authority
                 .authorize(principal_key, request.peer_is_loopback)

@@ -3534,6 +3534,47 @@ fn edition_draft_rejects_client_supplied_pdb_coordination_scope() {
     );
 }
 
+/// Typed producer for HTTP admission tests. This supplies no Oracle evidence.
+struct TestEditionProducer(std::sync::Mutex<oraclemcp_guard::ImpactBindingV1>);
+
+impl Default for TestEditionProducer {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(
+            crate::edition_executor::test_edition_binding(),
+        ))
+    }
+}
+
+impl crate::edition_executor::EditionBindingProducer for TestEditionProducer {
+    fn current(
+        &self,
+        _proposal: &crate::change_proposal::EditionProposal,
+        _target: crate::edition_executor::EditionFlipTarget,
+        _context: DispatchContext<'_>,
+    ) -> Result<oraclemcp_guard::ImpactBindingV1, ErrorEnvelope> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+}
+
+const EDITION_TEST_CERT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn edition_operator_config() -> HttpTransportConfig {
+    HttpTransportConfig {
+        mtls_clients: MtlsClientRegistry::from_fingerprints([EDITION_TEST_CERT]),
+        operator_authority: OperatorAuthorityPolicy {
+            allowed_subjects: vec![format!("mtls:sha256:{EDITION_TEST_CERT}")],
+            ..Default::default()
+        },
+        edition_binding_producer: Some(Arc::new(TestEditionProducer::default())),
+        ..Default::default()
+    }
+}
+
+fn authenticated_edition_post(path: &'static str, body: &Value) -> HttpRequest {
+    operator_json_post(path, body)
+        .with_peer_cert_fingerprint_sha256(Some(format!("sha256:{EDITION_TEST_CERT}")))
+}
+
 struct EditionDispatch {
     edition_change_requests: Arc<std::sync::atomic::AtomicBool>,
     calls: Arc<AtomicUsize>,
@@ -3545,7 +3586,7 @@ impl ToolDispatch for EditionDispatch {
     fn dispatch<'a>(
         &'a self,
         _cx: &'a Cx,
-        _context: DispatchContext<'a>,
+        context: DispatchContext<'a>,
         name: &'a str,
         args: Value,
     ) -> DispatchFuture<'a> {
@@ -3556,6 +3597,13 @@ impl ToolDispatch for EditionDispatch {
                     "only the private edition command is expected",
                 ));
             }
+            let owned = context.to_owned_context();
+            let review = owned.as_dispatch_context().confirmed_edition_review()
+                .expect("only an admitted, consumed review may reach internal edition execution");
+            let expected = crate::edition_executor::test_edition_binding();
+            assert_eq!(review.binding.decisive_digest(), expected.decisive_digest());
+            assert_eq!(review.stage_revision, 1);
+            assert!(!review.proposal_id.is_empty());
             self.calls.fetch_add(1, AtomicOrdering::SeqCst);
             if self.deny {
                 Outcome::Err(ErrorEnvelope::new(
@@ -3646,7 +3694,7 @@ fn edition_merge_and_rollback_use_executor_not_oracle_execute() {
     let config = HttpTransportConfig {
         operator_auditor: Some(auditor),
         change_proposals: Some(store),
-        ..Default::default()
+        ..edition_operator_config()
     };
     // Prepare a verified request through the legal offline state sequence.
     // HTTP effect and audit assertions below cover only the actual route calls.
@@ -3662,7 +3710,7 @@ fn edition_merge_and_rollback_use_executor_not_oracle_execute() {
         let preview = handle_http_request(
             &server,
             &config,
-            operator_json_post(path, &serde_json::json!({ "proposal_id": proposal_id })),
+            authenticated_edition_post(path, &serde_json::json!({ "proposal_id": proposal_id })),
         );
         assert_eq!(preview.status, 200, "{action} preview");
         let token = response_json(&preview)["data"]["confirmation"]
@@ -3672,7 +3720,7 @@ fn edition_merge_and_rollback_use_executor_not_oracle_execute() {
         let applied = handle_http_request(
             &server,
             &config,
-            operator_json_post(
+            authenticated_edition_post(
                 path,
                 &serde_json::json!({ "proposal_id": proposal_id, "confirm": token }),
             ),
@@ -3735,7 +3783,7 @@ fn edition_default_flip_requires_admin_confirmation_reclassification_and_audit()
     let cfg = HttpTransportConfig {
         operator_auditor: Some(auditor),
         change_proposals: Some(store),
-        ..Default::default()
+        ..edition_operator_config()
     };
 
     // Prepare a verified request through the legal offline state sequence.
@@ -3749,7 +3797,7 @@ fn edition_default_flip_requires_admin_confirmation_reclassification_and_audit()
     let merge_preview = handle_http_request(
         &server,
         &cfg,
-        operator_json_post(
+        authenticated_edition_post(
             "/operator/v1/edition-proposals/merge",
             &serde_json::json!({ "proposal_id": proposal_id }),
         ),
@@ -3772,7 +3820,7 @@ fn edition_default_flip_requires_admin_confirmation_reclassification_and_audit()
     let merge = handle_http_request(
         &server,
         &cfg,
-        operator_json_post(
+        authenticated_edition_post(
             "/operator/v1/edition-proposals/merge",
             &serde_json::json!({
                 "proposal_id": proposal_id,
@@ -3797,7 +3845,7 @@ fn edition_default_flip_requires_admin_confirmation_reclassification_and_audit()
     let rollback_preview = handle_http_request(
         &server,
         &cfg,
-        operator_json_post(
+        authenticated_edition_post(
             "/operator/v1/edition-proposals/rollback",
             &serde_json::json!({ "proposal_id": proposal_id }),
         ),
@@ -3811,7 +3859,7 @@ fn edition_default_flip_requires_admin_confirmation_reclassification_and_audit()
     let rollback = handle_http_request(
         &server,
         &cfg,
-        operator_json_post(
+        authenticated_edition_post(
             "/operator/v1/edition-proposals/rollback",
             &serde_json::json!({
                 "proposal_id": proposal_id,
@@ -3874,7 +3922,7 @@ fn edition_default_flip_preserves_the_exact_lane_generation() {
         operator_auditor: Some(auditor),
         change_proposals: Some(store),
         session_lifecycle: Some(Arc::new(StaticLaneLifecycle::one_lane())),
-        ..Default::default()
+        ..edition_operator_config()
     };
     // Prepare a verified request through the legal offline state sequence.
     // HTTP effect and audit assertions below cover only the actual route calls.
@@ -3894,7 +3942,7 @@ fn edition_default_flip_preserves_the_exact_lane_generation() {
         handle_http_request(
             &server,
             &cfg,
-            operator_json_post("/operator/v1/edition-proposals/merge", &body),
+            authenticated_edition_post("/operator/v1/edition-proposals/merge", &body),
         )
     };
 
@@ -3928,7 +3976,7 @@ fn edition_default_flip_preserves_the_exact_lane_generation() {
     let applied = handle_http_request(
         &server,
         &cfg,
-        operator_json_post(
+        authenticated_edition_post(
             "/operator/v1/edition-proposals/merge",
             &serde_json::json!({
                 "proposal_id": proposal_id,
@@ -3963,7 +4011,7 @@ fn edition_default_flip_refuses_forked_or_replayed_review_state() {
     let cfg = HttpTransportConfig {
         operator_auditor: Some(auditor),
         change_proposals: Some(store),
-        ..Default::default()
+        ..edition_operator_config()
     };
     // Prepare a verified request through the legal offline state sequence.
     // HTTP effect and audit assertions below cover only the actual route calls.
@@ -3987,7 +4035,7 @@ fn edition_default_flip_refuses_forked_or_replayed_review_state() {
     let forked = handle_http_request(
         &server,
         &cfg,
-        operator_json_post(
+        authenticated_edition_post(
             "/operator/v1/edition-proposals/merge",
             &serde_json::json!({
                 "proposal_id": first_id,
@@ -4004,7 +4052,7 @@ fn edition_default_flip_refuses_forked_or_replayed_review_state() {
     let forked_rollback = handle_http_request(
         &server,
         &cfg,
-        operator_json_post(
+        authenticated_edition_post(
             "/operator/v1/edition-proposals/rollback",
             &serde_json::json!({
                 "proposal_id": first_id,
@@ -4026,7 +4074,7 @@ fn edition_default_flip_refuses_forked_or_replayed_review_state() {
     let replay = handle_http_request(
         &server,
         &cfg,
-        operator_json_post(
+        authenticated_edition_post(
             "/operator/v1/edition-proposals/merge",
             &serde_json::json!({
                 "proposal_id": first_id,
@@ -4107,7 +4155,7 @@ fn edition_default_flip_surfaces_a_live_policy_refusal_as_an_audited_block() {
     let cfg = HttpTransportConfig {
         operator_auditor: Some(auditor),
         change_proposals: Some(store),
-        ..Default::default()
+        ..edition_operator_config()
     };
     // Prepare a verified request through the legal offline state sequence.
     // HTTP effect and audit assertions below cover only the actual route calls.
@@ -4118,7 +4166,7 @@ fn edition_default_flip_surfaces_a_live_policy_refusal_as_an_audited_block() {
     let preview = handle_http_request(
         &server,
         &cfg,
-        operator_json_post(
+        authenticated_edition_post(
             "/operator/v1/edition-proposals/merge",
             &serde_json::json!({ "proposal_id": proposal_id }),
         ),
@@ -4131,7 +4179,7 @@ fn edition_default_flip_surfaces_a_live_policy_refusal_as_an_audited_block() {
     let refused = handle_http_request(
         &server,
         &cfg,
-        operator_json_post(
+        authenticated_edition_post(
             "/operator/v1/edition-proposals/merge",
             &serde_json::json!({
                 "proposal_id": proposal_id,

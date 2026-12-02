@@ -39,7 +39,8 @@ use crate::change_proposal::{
     ChangeRequestState, EditionProposalCreateRequest, EditionProposalTransitionRequest,
 };
 use crate::edition_executor::{
-    EditionApplyInput, EditionFlipTarget, OperatorAuth, OperatorEditionExecutor,
+    EditionApplyInput, EditionConfirmationFacts, EditionFlipTarget, OperatorAuth,
+    OperatorEditionExecutor,
 };
 use oraclemcp_guard::OperatingLevel;
 use serde::Deserialize;
@@ -1988,16 +1989,44 @@ fn handle_operator_edition_default_flip(
         }
     };
     let executor = context.config.operator_idempotency.edition_executor();
-    if context.dashboard_browser
-        && let Err(refusal) = executor.require_browser_admission(&auth, &proposal, &policy)
-    {
-        return operator_json_response(
+    let refused = |refusal: crate::edition_executor::EditionExecutorRefusal| {
+        let detail = match refusal {
+            crate::edition_executor::EditionExecutorRefusal::Decisive(failure) => {
+                Some(failure.into_envelope())
+            }
+            _ => None,
+        };
+        operator_json_response(
             409,
             &context.original_request.path,
-            json!({ "source": "edition_proposals", "error": refusal.code(),
-                "proposal_id": proposal.proposal_id }),
-        );
+            json!({
+                "source": "edition_proposals", "error": refusal.code(),
+                "proposal_id": proposal.proposal_id, "detail": detail,
+            }),
+        )
+    };
+    if let Err(refusal) = policy.require_admin(&proposal) {
+        return refused(refusal);
     }
+    let Some(producer) = &context.config.edition_binding_producer else {
+        return refused(crate::edition_executor::EditionExecutorRefusal::DecisiveBindingRequired);
+    };
+    let current = match producer.current(&proposal, flip, dispatch_context) {
+        Ok(current) => current,
+        Err(error) => {
+            return operator_json_response(
+                409,
+                &context.original_request.path,
+                json!({ "source": "edition_proposals", "error": "edition_decisive_binding_required",
+                "proposal_id": proposal.proposal_id, "detail": error }),
+            );
+        }
+    };
+    let facts = EditionConfirmationFacts {
+        lane_id: binding.as_ref().map(|lane| lane.lane_id.as_str()),
+        lane_generation: apply.lane_generation,
+        binding: &current,
+    };
     let target_edition = match flip {
         EditionFlipTarget::Merge => &proposal.child_edition,
         EditionFlipTarget::Rollback => &proposal.parent_edition,
@@ -2008,7 +2037,7 @@ fn handle_operator_edition_default_flip(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return match executor.preview(&auth, &proposal, flip, apply.lane_generation, &policy) {
+        return match executor.preview(&auth, &proposal, flip, facts, &policy) {
             Ok(preview) => operator_json_response(
                 200,
                 &context.original_request.path,
@@ -2022,14 +2051,7 @@ fn handle_operator_edition_default_flip(
                     "required_level": OperatingLevel::Admin,
                 }),
             ),
-            Err(refusal) => operator_json_response(
-                409,
-                &context.original_request.path,
-                json!({
-                    "source": "edition_proposals", "error": refusal.code(),
-                    "proposal_id": proposal.proposal_id,
-                }),
-            ),
+            Err(refusal) => refused(refusal),
         };
     };
     let outcome = match executor.apply(EditionApplyInput {
@@ -2037,22 +2059,13 @@ fn handle_operator_edition_default_flip(
         confirmation: confirm,
         proposal: &proposal,
         target: flip,
-        lane_generation: apply.lane_generation,
+        facts,
         policy: &policy,
         server: context.server,
         context: dispatch_context,
     }) {
         Ok(outcome) => outcome,
-        Err(refusal) => {
-            return operator_json_response(
-                409,
-                &context.original_request.path,
-                json!({
-                    "source": "edition_proposals", "error": refusal.code(),
-                    "proposal_id": proposal.proposal_id,
-                }),
-            );
-        }
+        Err(refusal) => return refused(refusal),
     };
     let (status, executor_response) = match outcome {
         Outcome::Ok(value) => (200, value),

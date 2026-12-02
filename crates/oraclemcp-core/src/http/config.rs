@@ -372,6 +372,8 @@ pub struct HttpTransportConfig {
     /// Draft/list are lane-free; apply acquires a lane only by forwarding to the
     /// existing gated action route.
     pub change_proposals: Option<Arc<ChangeProposalStore>>,
+    /// Fresh server-side promotion/rollback manifest evidence for the reviewed proposal.
+    pub edition_binding_producer: Option<Arc<dyn crate::edition_executor::EditionBindingProducer>>,
     /// Durable source snapshots captured before governed source-replaceable DDL
     /// applies. Revert uses the change-proposal path; this store never writes
     /// directly to Oracle.
@@ -467,6 +469,7 @@ impl Default for HttpTransportConfig {
             ci_lane_polling_enabled: false,
             config_ops: None,
             change_proposals: None,
+            edition_binding_producer: None,
             source_history: None,
             operator_idempotency: Arc::new(OperatorIdempotencyLedger::new()),
             operator_events: Arc::new(OperatorEventStore::new()),

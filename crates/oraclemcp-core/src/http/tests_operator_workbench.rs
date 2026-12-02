@@ -438,6 +438,65 @@ fn dashboard_workbench_ddl_apply_is_release_gated() {
 }
 
 #[test]
+fn edition_flip_refuses_an_initialized_agent_session_on_both_operator_routes() {
+    let server = test_server();
+    let agent_cert = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let cfg = HttpTransportConfig {
+        stateful: true,
+        mtls_clients: MtlsClientRegistry::from_fingerprints([agent_cert, EDITION_TEST_CERT]),
+        session_store: Some(Arc::new(HttpSessionStore::default())),
+        result_store: Some(Arc::new(HttpResultStore::new())),
+        ..edition_operator_config()
+    };
+    let agent = |request: HttpRequest| {
+        request.with_peer_cert_fingerprint_sha256(Some(format!("sha256:{agent_cert}")))
+    };
+    let initialized = handle_http_request(
+        &server,
+        &cfg,
+        agent(post(&init_body()).with_peer_loopback(true)),
+    );
+    assert_eq!(initialized.status, 200);
+    let session = initialized.header("mcp-session-id").unwrap();
+    let cookie = initialized
+        .header("set-cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    for path in [
+        "/operator/v1/edition-proposals/merge",
+        "/operator/v1/edition-proposals/rollback",
+    ] {
+        let body = serde_json::json!({"proposal_id": "unreachable"});
+        // Even a registered operator transport may not present an agent session on a flip.
+        for request in [
+            operator_json_post(path, &body),
+            agent(operator_json_post(path, &body)),
+            {
+                let mut request = authenticated_edition_post(path, &body);
+                request
+                    .headers
+                    .push(("mcp-session-id".into(), session.into()));
+                request
+            },
+            {
+                let mut request = authenticated_edition_post(path, &body);
+                request.headers.push(("cookie".into(), cookie.into()));
+                request
+            },
+        ] {
+            let refused = handle_http_request(&server, &cfg, request);
+            assert_eq!(refused.status, 403);
+            assert_eq!(
+                response_json(&refused)["error"],
+                "operator_authority_required"
+            );
+        }
+    }
+}
+
+#[test]
 fn dashboard_edition_flip_requires_decisive_binding_and_current_opt_in() {
     let (auditor, _sink) = operator_auditor();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -458,7 +517,9 @@ fn dashboard_edition_flip_requires_decisive_binding_and_current_opt_in() {
         "SYNTHETIC_BASE",
     );
     let auth = Arc::new(DashboardAuth::new(dir, "http://127.0.0.1").unwrap());
+    let producer = Arc::new(TestEditionProducer::default());
     let cfg = HttpTransportConfig {
+        edition_binding_producer: Some(producer.clone()),
         dashboard_auth: Some(Arc::clone(&auth)),
         operator_auditor: Some(auditor),
         change_proposals: Some(Arc::clone(&store)),
@@ -466,15 +527,15 @@ fn dashboard_edition_flip_requires_decisive_binding_and_current_opt_in() {
         dashboard_workbench: false,
         ..Default::default()
     };
-    let operator_cfg = HttpTransportConfig {
-        dashboard_auth: None,
+    let no_producer = HttpTransportConfig {
+        edition_binding_producer: None,
         ..cfg.clone()
     };
     for path in [
         "/operator/v1/edition-proposals/merge",
         "/operator/v1/edition-proposals/rollback",
     ] {
-        for field in ["sql", "ddl", "source_code", "edition", "stored_verdict"] {
+        for field in ["sql", "ddl", "source_code", "edition", "stored_verdict", "impact_binding", "edition_manifest"] {
             let mut body = serde_json::json!({"proposal_id": reviewed.proposal_id});
             body[field] = serde_json::json!("ALTER DATABASE DEFAULT EDITION = other");
             let response = handle_http_request(
@@ -484,11 +545,47 @@ fn dashboard_edition_flip_requires_decisive_binding_and_current_opt_in() {
             );
             assert_eq!(response.status, 400, "{path} rejects {field}");
         }
+        let draft = serde_json::json!({"proposal_id": reviewed.proposal_id});
+        let manifest = oraclemcp_guard::impact_binding::DecisiveField::ChangedEditionManifest;
+        let good = producer.0.lock().unwrap().decisive.action_fields[&manifest].clone();
+        for incomplete in [
+            None,
+            Some(oraclemcp_guard::FieldStatus::Unavailable { reason: oraclemcp_guard::UnavailableReason::Truncated }),
+        ] {
+            let mut proof = producer.0.lock().unwrap();
+            match incomplete {
+                None => { proof.decisive.action_fields.remove(&manifest); }
+                Some(status) => { proof.decisive.action_fields.insert(manifest, status); }
+            }
+            drop(proof);
+            let failure = handle_http_request(&server, &cfg, paired_dashboard_json_post(&auth, path, &draft));
+            assert_eq!(failure.status, 409);
+            let details = response_json(&failure);
+            assert_eq!(details["data"]["detail"]["impact_decisive"]["field"], "changed_edition_manifest");
+            assert!(details["data"].get("confirmation").is_none());
+        }
+        producer.0.lock().unwrap().decisive.action_fields.insert(manifest, good.clone());
+        let approved = handle_http_request(&server, &cfg, paired_dashboard_json_post(&auth, path, &draft));
+        assert_eq!(approved.status, 200);
+        let token = response_json(&approved)["data"]["confirmation"].as_str().unwrap().to_owned();
+        producer.0.lock().unwrap().decisive.action_fields.insert(manifest, oraclemcp_guard::FieldStatus::Computed { value: [99; 32] });
+        let apply = serde_json::json!({"proposal_id": reviewed.proposal_id, "confirm": token});
+        let before_drift = calls.load(AtomicOrdering::SeqCst);
+        let drift = handle_http_request(&server, &cfg, paired_dashboard_json_post(&auth, path, &apply));
+        assert_eq!(drift.status, 409);
+        let drift = response_json(&drift);
+        assert_eq!(drift["data"]["error"], "repreview_required");
+        assert_eq!(drift["data"]["detail"]["impact_decisive"]["field"], "changed_edition_manifest");
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), before_drift);
+        producer.0.lock().unwrap().decisive.action_fields.insert(manifest, good);
+        let spent = handle_http_request(&server, &cfg, paired_dashboard_json_post(&auth, path, &apply));
+        assert_eq!(spent.status, 409);
+        assert_eq!(response_json(&spent)["data"]["error"], "edition_default_confirmation_mismatch");
         let preview = handle_http_request(
             &server,
-            &operator_cfg,
-            operator_json_post(
-                path,
+            &cfg,
+            paired_dashboard_json_post(
+                &auth, path,
                 &serde_json::json!({"proposal_id": reviewed.proposal_id}),
             ),
         );
@@ -506,7 +603,7 @@ fn dashboard_edition_flip_requires_decisive_binding_and_current_opt_in() {
         ] {
             let refused = handle_http_request(
                 &server,
-                &cfg,
+                &no_producer,
                 paired_dashboard_json_post(&auth, path, browser_body),
             );
             assert_eq!(refused.status, 409);
@@ -528,21 +625,13 @@ fn dashboard_edition_flip_requires_decisive_binding_and_current_opt_in() {
             "edition_change_requests_disabled"
         );
         assert_eq!(calls.load(AtomicOrdering::SeqCst), before);
-        let refused_operator =
-            handle_http_request(&server, &operator_cfg, operator_json_post(path, &body));
-        assert_eq!(refused_operator.status, 409);
-        assert_eq!(
-            response_json(&refused_operator)["data"]["error"],
-            "edition_change_requests_disabled"
-        );
-        assert_eq!(calls.load(AtomicOrdering::SeqCst), before);
         // The same persisted request is retained. A fresh current opt-in allows
         // its still-unconsumed, revision-bound ADMIN confirmation.
         enabled.store(true, AtomicOrdering::SeqCst);
-        let applied = handle_http_request(&server, &operator_cfg, operator_json_post(path, &body));
+        let applied = handle_http_request(&server, &cfg, paired_dashboard_json_post(&auth, path, &body));
         assert_eq!(applied.status, 200, "{}", response_json(&applied));
         assert_eq!(response_json(&applied)["data"]["status"], "applied");
-        let replay = handle_http_request(&server, &operator_cfg, operator_json_post(path, &body));
+        let replay = handle_http_request(&server, &cfg, paired_dashboard_json_post(&auth, path, &body));
         assert_eq!(replay.status, 409);
         assert_eq!(
             response_json(&replay)["data"]["error"],
@@ -582,7 +671,7 @@ fn operator_edition_flip_refuses_confirmation_after_review_revision_changes() {
     let cfg = HttpTransportConfig {
         operator_auditor: Some(auditor),
         change_proposals: Some(Arc::clone(&store)),
-        ..Default::default()
+        ..edition_operator_config()
     };
     for path in [
         "/operator/v1/edition-proposals/merge",
@@ -591,7 +680,7 @@ fn operator_edition_flip_refuses_confirmation_after_review_revision_changes() {
         let preview = handle_http_request(
             &server,
             &cfg,
-            operator_json_post(
+            authenticated_edition_post(
                 path,
                 &serde_json::json!({"proposal_id": reviewed.proposal_id}),
             ),
@@ -617,7 +706,7 @@ fn operator_edition_flip_refuses_confirmation_after_review_revision_changes() {
         let response = handle_http_request(
             &server,
             &cfg,
-            operator_json_post(
+            authenticated_edition_post(
                 path,
                 &serde_json::json!({"proposal_id": reviewed.proposal_id, "confirm": token}),
             ),
