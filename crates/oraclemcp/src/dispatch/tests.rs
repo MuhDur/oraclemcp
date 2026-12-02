@@ -20012,6 +20012,27 @@ fn absent_create_dispatcher() -> (Arc<ExecState>, OracleDispatcher) {
     (state, dispatcher)
 }
 
+const ABSENT_QUOTED_VIEW: &str = "CREATE OR REPLACE VIEW APP.\"New_V\" AS SELECT 1 N FROM SYS.DUAL";
+const ABSENT_VIEW: &str = "CREATE OR REPLACE VIEW APP.NEW_V AS SELECT 1 N FROM SYS.DUAL";
+const ABSENT_OTHER_VIEW: &str = "CREATE OR REPLACE VIEW OTHER.NEW_V AS SELECT 1 N FROM SYS.DUAL";
+
+#[cfg(not(feature = "plsql-intelligence"))]
+#[test]
+fn create_absent_view_requires_compile_proof_before_confirmation() {
+    for sql in [ABSENT_QUOTED_VIEW, ABSENT_VIEW, ABSENT_OTHER_VIEW] {
+        let (state, dispatcher) = absent_create_dispatcher();
+        let error = dispatcher
+            .dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}))
+            .expect_err("a view's static SELECT needs compile-time callback proof");
+        assert_eq!(error.error_class, ErrorClass::ForbiddenStatement);
+        assert_engine_free_compile_error(&error);
+        let response = serde_json::to_value(error).unwrap();
+        assert!(response.get("execute_confirmation").is_none());
+        assert!(executed_statements(&state).is_empty());
+        assert_eq!(state.commits.load(Ordering::SeqCst), 0);
+    }
+}
+
 #[test]
 fn create_absent_target_mints_and_applies_with_bound_identity() {
     for (sql, owner, name, kind, authority) in [
@@ -20022,8 +20043,9 @@ fn create_absent_target_mints_and_applies_with_bound_identity() {
             "TABLE",
             CatalogQueryId::CreateTargetUserObject,
         ),
+        #[cfg(feature = "plsql-intelligence")]
         (
-            "CREATE OR REPLACE VIEW APP.\"New_V\" AS SELECT 1 N FROM SYS.DUAL",
+            ABSENT_QUOTED_VIEW,
             "APP",
             "New_V",
             "VIEW",
@@ -20174,7 +20196,8 @@ fn conditional_create_preserves_catalog_identity_and_dispatch_refusal() {
 fn create_absent_target_appearing_before_apply_requires_repreview() {
     for sql in [
         "CREATE TABLE APP.NEW_T (N NUMBER)",
-        "CREATE OR REPLACE VIEW APP.NEW_V AS SELECT 1 N FROM SYS.DUAL",
+        #[cfg(feature = "plsql-intelligence")]
+        ABSENT_VIEW,
     ] {
         let (state, dispatcher) = absent_create_dispatcher();
         let preview = dispatcher
@@ -20215,10 +20238,8 @@ fn create_absent_target_requires_unambiguous_authoritative_lookup() {
             "CREATE TABLE APP.NEW_T (N NUMBER)",
             CatalogQueryId::CreateTargetUserObject,
         ),
-        (
-            "CREATE OR REPLACE VIEW OTHER.NEW_V AS SELECT 1 N FROM SYS.DUAL",
-            CatalogQueryId::CreateTargetDbaObject,
-        ),
+        #[cfg(feature = "plsql-intelligence")]
+        (ABSENT_OTHER_VIEW, CatalogQueryId::CreateTargetDbaObject),
         (
             "CREATE TABLE NEW_T (N NUMBER)",
             CatalogQueryId::CreateTargetDbaObject,
