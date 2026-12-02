@@ -3268,6 +3268,77 @@ expression: rendered
       }
     },
     {
+      "name": "oracle_change_request",
+      "title": "Oracle Change Request",
+      "tier": "foundation_live_db",
+      "summary": "Preview or confirm the creation of a child edition on an opted-in profile, or read the status of an existing change request.",
+      "input_schema": {
+        "additionalProperties": false,
+        "else": {
+          "properties": {
+            "base_edition": false,
+            "child_edition": false,
+            "confirm": false
+          },
+          "required": [
+            "change_request_id"
+          ]
+        },
+        "if": {
+          "properties": {
+            "action": {
+              "const": "open"
+            }
+          }
+        },
+        "properties": {
+          "action": {
+            "enum": [
+              "open",
+              "status"
+            ],
+            "type": "string"
+          },
+          "base_edition": {
+            "description": "The current database default edition.",
+            "type": "string"
+          },
+          "change_request_id": {
+            "description": "The ID returned by confirmed open.",
+            "type": "string"
+          },
+          "child_edition": {
+            "description": "The name of the child edition to create.",
+            "type": "string"
+          },
+          "confirm": {
+            "description": "Single-use token from the preview of this open request.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "then": {
+          "properties": {
+            "change_request_id": false
+          },
+          "required": [
+            "base_edition",
+            "child_edition"
+          ]
+        },
+        "type": "object"
+      },
+      "destructive": true,
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
       "name": "oracle_list_schemas",
       "title": "Oracle List Schemas",
       "tier": "foundation_live_db",

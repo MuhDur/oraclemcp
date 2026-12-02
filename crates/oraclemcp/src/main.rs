@@ -2148,6 +2148,7 @@ impl ShippingForwarder for TeeForwarder {
 
 #[derive(Clone)]
 struct DispatcherWiring {
+    edition_owner: Option<ServiceOwner>,
     active_profile: Option<String>,
     level: SessionLevelState,
     request_timeout: Option<std::time::Duration>,
@@ -2219,6 +2220,7 @@ fn build_oracle_dispatcher(
     .with_sql_policy(wiring.sql_policy.clone())
     .with_mcp_exposure(wiring.exposure.clone())
     .with_profile_drain_state(wiring.profile_drain.clone())
+    .with_edition_owner(wiring.edition_owner.clone())
     .with_edition_creation_reservations(Arc::clone(&wiring.edition_creation_reservations))
     .with_exports(Arc::clone(&wiring.exports));
     if let Some(query_cost_budgets) = &wiring.query_cost_budgets {
@@ -3013,6 +3015,7 @@ impl ServerTransportMode {
 }
 
 struct ServerBuildOptions {
+    edition_owner: Option<ServiceOwner>,
     custom_catalog: CustomToolCatalog,
     strict_custom_tools: bool,
     auditor: Option<Arc<Auditor>>,
@@ -3168,7 +3171,7 @@ fn stdio_opener(inputs: StdioOpenerInputs, mut connect: ConnectRuntime) -> Opene
                 "the stdio dispatcher was already built".to_owned(),
             ))
         })?;
-        held_owners.extend(owner);
+        held_owners.extend(owner.clone());
         let unsigned_refusal_log =
             unsigned_refusal_trail_enabled(auditor.is_some(), config.audit.unsigned_refusal_log);
         let connections = connect(plan, &config, secret_resolver.as_ref());
@@ -3176,6 +3179,7 @@ fn stdio_opener(inputs: StdioOpenerInputs, mut connect: ConnectRuntime) -> Opene
             profile,
             level.clone(),
             ServerBuildOptions {
+                edition_owner: owner,
                 custom_catalog: catalog,
                 strict_custom_tools,
                 auditor,
@@ -3279,6 +3283,7 @@ fn dispatcher_wiring(
         None => oraclemcp::dispatch::McpExposurePolicy::AllowList(HashSet::new()),
     };
     DispatcherWiring {
+        edition_owner: options.edition_owner,
         active_profile,
         level,
         request_timeout: options.request_timeout,
@@ -4050,6 +4055,7 @@ fn run_serve(
             let shared_intents = shared_http.shared.write_intents.clone();
             let shared_budgets = shared_http.shared.cost_budgets.clone();
             let shared_reservations = shared_http.shared.reservations.clone();
+            let edition_owner = shared_http.shared.owner.clone();
             let opener_auditor = shared_http.shared.auditor.clone();
             let mut single_use = Some((connection_plan, custom_catalog, active_profile.clone()));
             let opener: Opener = Box::new(move || {
@@ -4082,6 +4088,7 @@ fn run_serve(
                     profile,
                     opener_level.clone(),
                     ServerBuildOptions {
+                        edition_owner: Some(edition_owner.clone()),
                         custom_catalog: catalog,
                         strict_custom_tools,
                         auditor,

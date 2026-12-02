@@ -595,6 +595,7 @@ use custom_tool::*;
 /// hazard across `.await`). The connection is still single-owner per dispatch
 /// and never shared across threads without serialization.
 pub struct OracleDispatcher {
+    edition_owner: Option<oraclemcp_core::ServiceOwner>,
     state: AsyncMutex<DispatcherState>,
     request_timeout: SyncMutex<Option<Duration>>,
     max_query_cost: SyncMutex<Option<u64>>,
@@ -845,6 +846,7 @@ impl OracleDispatcher {
             profile_drain,
             write_intents: None,
             refusal_corpus: None,
+            edition_owner: None,
             edition_creation_reservations: Arc::new(SyncMutex::new(HashSet::new())),
         }
     }
@@ -948,6 +950,7 @@ impl OracleDispatcher {
             refusal_corpus: Some(Arc::new(RefusalCorpusWriter::new(
                 default_refusal_corpus_path(),
             ))),
+            edition_owner: None,
             edition_creation_reservations: Arc::new(SyncMutex::new(HashSet::new())),
         }
     }
@@ -962,6 +965,13 @@ impl OracleDispatcher {
         reservations: Arc<SyncMutex<HashSet<String>>>,
     ) -> Self {
         self.edition_creation_reservations = reservations;
+        self
+    }
+
+    /// Share the acquired service-state owner with the edition board and operation journal.
+    #[must_use]
+    pub fn with_edition_owner(mut self, owner: Option<oraclemcp_core::ServiceOwner>) -> Self {
+        self.edition_owner = owner;
         self
     }
 
@@ -5163,9 +5173,7 @@ use read_executor::{
     ReadUncertaintyConn, ensure_read_only_backstop_bounded,
 };
 
-pub mod change_request {
-    pub mod ddl_closure;
-}
+pub mod change_request;
 
 mod impact;
 mod impact_grants;
@@ -15540,8 +15548,7 @@ impl OracleDispatcher {
                 };
                 return compile_object(tool_ctx, name, a).await;
             }
-            "oracle_create_or_replace" => {
-                let a: CreateOrReplaceArgs = parse_args(name, args)?;
+            "oracle_create_or_replace" | "oracle_change_request" => {
                 let subject = request_subject.clone();
                 let grant_binding = grant_binding_for_context(&state, context);
                 let audit = AuditCtx {
@@ -15572,7 +15579,10 @@ impl OracleDispatcher {
                     quarantine: &self.quarantine,
                     edition_creation_reservations: &self.edition_creation_reservations,
                 };
-                return create_or_replace(tool_ctx, name, a).await;
+                if tool == "oracle_change_request" {
+                    return Box::pin(change_request::handle(tool_ctx, state.profile_generation.as_ref(), self.edition_owner.as_ref(), args)).await;
+                }
+                return create_or_replace(tool_ctx, name, parse_args(name, args)?).await;
             }
             "oracle_patch_source" => {
                 let a: PatchSourceArgs = parse_args(name, args)?;

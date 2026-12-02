@@ -43,6 +43,7 @@ pub(super) fn response_reports_terminal_effect(name: &str, value: &Value) -> boo
             value.get("status").and_then(Value::as_str) == Some("applied")
         }
         "oracle_switch_profile" => true,
+        "oracle_change_request" => bool_field("applied"),
         "oracle_set_session_level" => bool_field("changed"),
         "oracle_compile_object" => bool_field("compiled"),
         "oracle_patch_source" | "oracle_create_or_replace" | "deploy_ddl" => bool_field("applied"),

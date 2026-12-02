@@ -32,7 +32,7 @@ pub(crate) fn approval_action(name: &str) -> Option<ApprovalAction> {
 
 /// The tool names this server dispatches, in registration order.
 /// Kept as a constant so the dispatcher and the unit tests pin the exact set.
-pub const TOOL_NAMES: [&str; 59] = [
+pub const TOOL_NAMES: [&str; 60] = [
     "oracle_list_profiles",
     "oracle_connection_info",
     "oracle_switch_profile",
@@ -48,6 +48,7 @@ pub const TOOL_NAMES: [&str; 59] = [
     "oracle_compile_object",
     "oracle_create_or_replace",
     "oracle_patch_source",
+    "oracle_change_request",
     "oracle_list_schemas",
     "oracle_schema_inspect",
     "oracle_search_objects",
@@ -1157,6 +1158,31 @@ pub fn tool_registry() -> ToolRegistry {
 
     registry.register(
         ToolDescriptor::new(
+            "oracle_change_request",
+            ToolTier::FoundationLiveDb,
+            "Preview or confirm the creation of a child edition on an opted-in profile, or read the status of an existing change request.",
+        )
+        .with_approval_action(ApprovalAction::ExecuteStatement)
+        .with_input_schema(json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["open", "status"] },
+                "base_edition": { "type": "string", "description": "The current database default edition." },
+                "child_edition": { "type": "string", "description": "The name of the child edition to create." },
+                "confirm": { "type": "string", "description": "Single-use token from the preview of this open request." },
+                "change_request_id": { "type": "string", "description": "The ID returned by confirmed open." }
+            },
+            "additionalProperties": false,
+            "required": ["action"],
+            "if": { "properties": { "action": { "const": "open" } } },
+            "then": { "required": ["base_edition", "child_edition"], "properties": {"change_request_id": false} },
+            "else": { "required": ["change_request_id"], "properties": {"base_edition": false, "child_edition": false, "confirm": false} }
+        }))
+        .destructive(),
+    );
+
+    registry.register(
+        ToolDescriptor::new(
             "oracle_list_schemas",
             ToolTier::FoundationLiveDb,
             "List schemas that own objects visible to this session, optionally filtered by name.",
@@ -2210,6 +2236,7 @@ mod tests {
                 "oracle_compile_object",
                 "oracle_create_or_replace",
                 "oracle_patch_source",
+                "oracle_change_request",
                 "oracle_explain_plan",
                 "enable_writes",
                 "execute_approved",

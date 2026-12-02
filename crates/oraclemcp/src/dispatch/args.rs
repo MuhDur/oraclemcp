@@ -1353,6 +1353,7 @@ mod strict_contract_tests {
             "oracle_preview_dml" => typed!(PreviewDmlArgs),
             "oracle_compile_object" => typed!(CompileObjectArgs),
             "oracle_create_or_replace" => typed!(CreateOrReplaceArgs),
+            "oracle_change_request" => typed!(crate::dispatch::change_request::Request),
             "oracle_patch_source" => typed!(PatchSourceArgs),
             "oracle_list_schemas" => typed!(ListSchemasArgs),
             "oracle_schema_inspect" => typed!(SchemaInspectArgs),
@@ -1389,7 +1390,11 @@ mod strict_contract_tests {
     // runtime decoder itself, rather than maintaining a second hand-written
     // property inventory beside the schema.
     fn serde_fields<T: DeserializeOwned>() -> Vec<String> {
-        let error = serde_json::from_value::<T>(json!({"__bogus__": 1}))
+        serde_fields_with::<T>(json!({"__bogus__": 1}))
+    }
+
+    fn serde_fields_with<T: DeserializeOwned>(probe: Value) -> Vec<String> {
+        let error = serde_json::from_value::<T>(probe)
             .err()
             .expect("deny_unknown_fields must reject the probe");
         let message = error.to_string();
@@ -1422,6 +1427,17 @@ mod strict_contract_tests {
             "oracle_preview_dml" => fields!(PreviewDmlArgs),
             "oracle_compile_object" => fields!(CompileObjectArgs),
             "oracle_create_or_replace" => fields!(CreateOrReplaceArgs),
+            "oracle_change_request" => {
+                let mut fields = vec!["action".to_owned()];
+                for action in ["open", "status"] {
+                    fields.extend(
+                        serde_fields_with::<crate::dispatch::change_request::Request>(
+                            json!({"action":action,"__bogus__":1}),
+                        ),
+                    );
+                }
+                fields
+            }
             "oracle_patch_source" => fields!(PatchSourceArgs),
             "oracle_list_schemas" => fields!(ListSchemasArgs),
             "oracle_schema_inspect" => fields!(SchemaInspectArgs),
@@ -1483,12 +1499,35 @@ mod strict_contract_tests {
         placeholder(schema)
     }
 
-    fn minimal_for_tool(_name: &str, schema: &Value) -> Value {
-        // Required fields are now expressed in each tool's published schema,
-        // including the canonical name selected for compatibility aliases.
-        // Construct exactly that contract so this DTO differential catches
-        // mismatches instead of silently filling fields the schema omitted.
-        minimal(schema)
+    // Exercise every advertised action of a conditional object schema. Keep
+    // the real root property types and derive each action's fields and required
+    // arguments from its published condition.
+    fn contract_cases(schema: &Value) -> Vec<Value> {
+        let Some(condition) = schema.get("if") else {
+            return vec![schema.clone()];
+        };
+        let expected = &condition["properties"]["action"]["const"];
+        assert!(expected.is_string());
+        schema["properties"]["action"]["enum"]
+            .as_array()
+            .expect("action discriminants")
+            .iter()
+            .map(|action| {
+                let branch = &schema[if action == expected { "then" } else { "else" }];
+                let mut case = schema.clone();
+                case["properties"]["action"]["enum"] = json!([action]);
+                let fields = case["properties"].as_object_mut().unwrap();
+                for (field, allowed) in branch["properties"].as_object().unwrap() {
+                    assert_eq!(allowed, &Value::Bool(false));
+                    assert!(fields.remove(field).is_some());
+                }
+                case["required"]
+                    .as_array_mut()
+                    .unwrap()
+                    .extend(branch["required"].as_array().unwrap().iter().cloned());
+                case
+            })
+            .collect()
     }
 
     fn log_case(case_id: &str, tool: &str, expected: &Value, actual: &Value) {
@@ -1518,15 +1557,17 @@ mod strict_contract_tests {
     fn every_registered_tool_rejects_unknown_argument() {
         for tool in crate::registry::tool_registry().tools {
             let schema = tool.input_schema.as_ref().expect("input schema");
-            let mut args = minimal_for_tool(&tool.name, schema);
-            args.as_object_mut()
-                .expect("object schema")
-                .insert("__bogus__".to_owned(), json!(1));
-            let result = decode(&tool.name, args);
-            let actual = json!({"invalid_arguments": result.as_ref().is_err_and(|e| e.error_class == oraclemcp_error::ErrorClass::InvalidArguments), "names_bogus": result.as_ref().err().is_some_and(|e| e.message.contains("__bogus__"))});
-            let expected = json!({"invalid_arguments": true, "names_bogus": true});
-            log_case("unknown_argument", &tool.name, &expected, &actual);
-            assert_eq!(actual, expected, "{} must reject __bogus__", tool.name);
+            for case in contract_cases(schema) {
+                let mut args = minimal(&case);
+                args.as_object_mut()
+                    .expect("object schema")
+                    .insert("__bogus__".to_owned(), json!(1));
+                let result = decode(&tool.name, args);
+                let actual = json!({"invalid_arguments": result.as_ref().is_err_and(|e| e.error_class == oraclemcp_error::ErrorClass::InvalidArguments), "names_bogus": result.as_ref().err().is_some_and(|e| e.message.contains("__bogus__"))});
+                let expected = json!({"invalid_arguments": true, "names_bogus": true});
+                log_case("unknown_argument", &tool.name, &expected, &actual);
+                assert_eq!(actual, expected, "{} must reject __bogus__", tool.name);
+            }
         }
     }
 
@@ -1605,53 +1646,55 @@ mod strict_contract_tests {
         }
         for tool in registry.tools {
             let schema = tool.input_schema.as_ref().expect("input schema");
-            let minimal = minimal_for_tool(&tool.name, schema);
-            let base = decode(&tool.name, minimal.clone());
-            let accepted = schema["properties"].as_object().expect("properties");
-            let mut missing_runtime_fields = Vec::new();
-            for field in runtime_fields(&tool.name) {
-                // One DTO may serve canonical and compatibility tool names.
-                // Each name has a narrower pre-decode schema gate, while the
-                // union covers every field that the shared DTO can decode.
-                if !advertised_by_route[canonical_tool_name(&tool.name)].contains(&field) {
-                    missing_runtime_fields.push(format!(
-                        "{} DTO accepts {field} but no schema on its route advertises it",
+            for case in contract_cases(schema) {
+                let minimal = minimal(&case);
+                let base = decode(&tool.name, minimal.clone());
+                let accepted = case["properties"].as_object().expect("properties");
+                let mut missing_runtime_fields = Vec::new();
+                for field in runtime_fields(&tool.name) {
+                    // One DTO may serve canonical and compatibility tool names.
+                    // Each name has a narrower pre-decode schema gate, while the
+                    // union covers every field that the shared DTO can decode.
+                    if !advertised_by_route[canonical_tool_name(&tool.name)].contains(&field) {
+                        missing_runtime_fields.push(format!(
+                            "{} DTO accepts {field} but no schema on its route advertises it",
+                            tool.name
+                        ));
+                    }
+                }
+                let minimal_decodes = base.is_ok();
+                if !minimal_decodes {
+                    mismatches.push(format!(
+                        "{} minimal schema args disagree with DTO: {base:?}",
                         tool.name
                     ));
                 }
-            }
-            let minimal_decodes = base.is_ok();
-            if !minimal_decodes {
-                mismatches.push(format!(
-                    "{} minimal schema args disagree with DTO: {base:?}",
-                    tool.name
-                ));
-            }
-            let mut rejected_properties = Vec::new();
-            for (property, property_schema) in accepted {
-                let mut args = minimal.clone();
-                let fields = args.as_object_mut().expect("object schema");
-                // Published properties are canonical. Alias acceptance and
-                // conflicts are exercised separately through normalize_args.
-                fields.insert(property.clone(), placeholder(property_schema));
-                let result = decode(&tool.name, args);
-                if let Err(error) = result {
-                    rejected_properties.push(format!(
-                        "{} advertises {property} but DTO rejects it: {error:?}",
-                        tool.name
-                    ));
+                let mut rejected_properties = Vec::new();
+                for (property, property_schema) in accepted {
+                    let mut args = minimal.clone();
+                    let fields = args.as_object_mut().expect("object schema");
+                    // Published properties are canonical. Alias acceptance and
+                    // conflicts are exercised separately through normalize_args.
+                    fields.insert(property.clone(), placeholder(property_schema));
+                    let result = decode(&tool.name, args);
+                    if let Err(error) = result {
+                        rejected_properties.push(format!(
+                            "{} advertises {property} but DTO rejects it: {error:?}",
+                            tool.name
+                        ));
+                    }
                 }
+                let actual = json!({"minimal_decodes": minimal_decodes, "declared_properties_accepted": rejected_properties.is_empty(), "runtime_fields_advertised": missing_runtime_fields.is_empty()});
+                let expected = json!({"minimal_decodes": true, "declared_properties_accepted": true, "runtime_fields_advertised": true});
+                log_case(
+                    "schema_runtime_differential",
+                    &tool.name,
+                    &expected,
+                    &actual,
+                );
+                mismatches.extend(rejected_properties);
+                mismatches.extend(missing_runtime_fields);
             }
-            let actual = json!({"minimal_decodes": minimal_decodes, "declared_properties_accepted": rejected_properties.is_empty(), "runtime_fields_advertised": missing_runtime_fields.is_empty()});
-            let expected = json!({"minimal_decodes": true, "declared_properties_accepted": true, "runtime_fields_advertised": true});
-            log_case(
-                "schema_runtime_differential",
-                &tool.name,
-                &expected,
-                &actual,
-            );
-            mismatches.extend(rejected_properties);
-            mismatches.extend(missing_runtime_fields);
         }
         assert!(
             mismatches.is_empty(),

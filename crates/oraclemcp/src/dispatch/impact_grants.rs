@@ -26,6 +26,14 @@ impl<'a> DecisiveApproval<'a> {
         context: DecisiveMatrixContext,
     ) -> Result<Self, ErrorEnvelope> {
         let required = DecisiveFieldMatrixV1::required(action, context);
+        Self::check_fields(material, binding, required)
+    }
+
+    pub(super) fn check_fields(
+        material: &'a GrantMaterial,
+        binding: &'a ImpactBindingV1,
+        required: &'static [DecisiveField],
+    ) -> Result<Self, ErrorEnvelope> {
         check_decisive(binding, required).map_err(DecisiveRefusal::into_envelope)?;
         if material
             .with_impact(binding)

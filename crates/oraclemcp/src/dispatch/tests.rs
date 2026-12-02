@@ -4091,6 +4091,7 @@ fn args_for(name: &str) -> Value {
             json!({ "sql": "UPDATE employees SET name = name WHERE employee_id = 100" })
         }
         "oracle_compile_object" => json!({ "object_type": "PACKAGE", "name": "EMP_API" }),
+        "oracle_change_request" => json!({"action":"status","change_request_id":"edition-fixture"}),
         "oracle_create_or_replace" => {
             json!({ "source_code": "CREATE OR REPLACE VIEW EMP_V AS SELECT 1 AS ID FROM dual" })
         }
@@ -4180,7 +4181,14 @@ fn every_registry_tool_routes_and_deserializes_offline() {
             continue;
         }
         let result = dispatcher.dispatch(name, args);
-        if name == "oracle_plan_timeline" {
+        if name == "oracle_change_request" {
+            let error = result.expect_err("the offline profile has no change-request opt-in");
+            assert_eq!(error.error_class, ErrorClass::PolicyDenied);
+            assert_eq!(
+                error.structured_reason.unwrap().category,
+                ReasonCategory::EditionCrNotEnabled
+            );
+        } else if name == "oracle_plan_timeline" {
             let error = result.expect_err("offline mock cannot prove a Diagnostics Pack");
             assert_eq!(error.error_class, ErrorClass::PolicyDenied);
         } else if name == "oracle_semantic_search" {

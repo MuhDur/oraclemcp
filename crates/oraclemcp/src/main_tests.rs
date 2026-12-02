@@ -382,6 +382,7 @@ fn fresh_stateful_lane_uses_reloaded_profile_ceiling_and_timeout() {
         .expect("profile selection")
         .expect("profile exists");
     let mut wiring = DispatcherWiring {
+        edition_owner: None,
         active_profile: Some("prod".to_owned()),
         level: SessionLevelState::new(OperatingLevel::Admin, false),
         request_timeout: Some(std::time::Duration::from_secs(30)),
@@ -4350,6 +4351,7 @@ fn build_server_advertises_the_active_custom_catalog_plus_capabilities() {
         None,
         default_read_only_level(),
         ServerBuildOptions {
+            edition_owner: None,
             custom_catalog,
             strict_custom_tools: false,
             auditor: None,

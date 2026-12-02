@@ -284,6 +284,7 @@ fn read_only_hidden_tools() -> &'static [&'static str] {
         "oracle_preview_dml",
         "oracle_compile_object",
         "oracle_create_or_replace",
+        "oracle_change_request",
         "oracle_patch_source",
         "oracle_explain_plan",
         "enable_writes",
@@ -406,6 +407,50 @@ fn initialize_completes_and_advertises_the_server() {
     let init = &replies[0];
     assert!(init.get("result").is_some(), "initialize succeeds: {init}");
     assert_eq!(init["result"]["serverInfo"]["name"], json!("oraclemcp"));
+}
+
+#[test]
+fn change_request_discovery_follows_profile_opt_in_at_read_only_and_ddl() {
+    for enabled in [false, true] {
+        for elevated in [false, true] {
+            let config = oraclemcp_config::OracleMcpConfig::from_toml_str(&format!(
+                "[[profiles]]\nname='test_profile'\nconnect_string='offline:1521/dev'\nmax_level='DDL'\nedition_change_requests={enabled}"
+            )).unwrap();
+            let level = if elevated {
+                elevated_ddl_level()
+            } else {
+                SessionLevelState::new(OperatingLevel::Ddl, false)
+            };
+            let dispatcher = OracleDispatcher::new_with_profile_level(
+                Box::new(FailingMock),
+                Some("test_profile".into()),
+                level,
+            )
+            .with_profile_drain_state(oraclemcp::dispatch::ProfileDrainState::from_config(config));
+            let replies = run_session(
+                server_over_with_dispatch(Arc::new(dispatcher)),
+                vec![
+                    json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+                    json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"oracle_capabilities","arguments":{}}}),
+                ],
+            );
+            for (id, path) in [(2, "/result/tools"), (3, "/result/structuredContent/tools")] {
+                let tools = replies
+                    .iter()
+                    .find(|r| r["id"] == id)
+                    .unwrap()
+                    .pointer(path)
+                    .unwrap()
+                    .as_array()
+                    .unwrap();
+                assert_eq!(
+                    tools.iter().any(|t| t["name"] == "oracle_change_request"),
+                    enabled,
+                    "opt-in={enabled} elevated={elevated}, {path}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

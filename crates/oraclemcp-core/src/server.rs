@@ -3216,6 +3216,9 @@ fn tools_json_for_descriptors(descriptors: &[ToolDescriptor]) -> Vec<Value> {
 
 fn descriptor_visible_for_surface(descriptor: &ToolDescriptor, surface: &McpSurfaceState) -> bool {
     match descriptor.name.as_str() {
+        // Status is a read on an opted-in profile. The dispatcher checks the
+        // current DDL level separately for actions which create or stage code.
+        "oracle_change_request" => surface.edition_change_requests,
         // `enable_writes` is gated by the profile ceiling alone; `disable_writes`
         // only exists once a session has been raised above READ_ONLY. Both are
         // handled explicitly because their visibility keys off a surface fact
@@ -3248,7 +3251,7 @@ pub fn min_visible_level_for_tool(descriptor: &ToolDescriptor) -> OperatingLevel
         // Always advertised so an agent can discover the level workflow; the
         // elevation itself stays classifier/profile gated.
         "oracle_set_session_level" => OperatingLevel::ReadOnly,
-        "oracle_execute" | "execute_approved" => OperatingLevel::ReadOnly,
+        "oracle_execute" | "execute_approved" | "oracle_change_request" => OperatingLevel::ReadOnly,
         "enable_writes" | "disable_writes" => OperatingLevel::ReadWrite,
         name => match required_current_level_for_tool(name) {
             Some(required) => required,

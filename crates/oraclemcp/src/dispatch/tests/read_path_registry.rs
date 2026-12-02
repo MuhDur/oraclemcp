@@ -37,6 +37,7 @@ fn registered_route(name: &str) -> Option<ToolRoute> {
         | "compile_object"
         | "compile_with_warnings"
         | "oracle_create_or_replace"
+        | "oracle_change_request"
         | "create_or_replace"
         | "oracle_patch_source"
         | "patch_package"

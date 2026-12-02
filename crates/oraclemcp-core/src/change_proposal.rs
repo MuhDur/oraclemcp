@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oraclemcp_config::ConnectionProfile;
-use oraclemcp_db::PdbIdentityScope;
+use oraclemcp_db::{EditionConnectionState, PdbIdentityScope};
 use oraclemcp_guard::{
     Classifier, ClassifierConfig, EditionLifecycleParse, EditionLifecycleSql, OperatingLevel,
     parse_edition_lifecycle_sql,
@@ -341,10 +341,61 @@ impl ChangeProposalStore {
     /// catalog probe. Legacy draft metadata deliberately uses the method above.
     pub fn open_change_request(
         &self,
+        request: EditionProposalCreateRequest,
+        profile: &ConnectionProfile,
+        identity: Option<DatabaseIdentity>,
+        idempotency_key: &str,
+    ) -> Result<EditionProposalView, ChangeProposalError> {
+        self.persist_open_request(request, profile, identity, idempotency_key, None)
+    }
+
+    /// Finalize a journaled CREATE using the ID reserved before dispatch and
+    /// the distinct database, service and session observations from that lane.
+    pub fn finish_edition_open(
+        &self,
+        request: EditionProposalCreateRequest,
+        profile: &ConnectionProfile,
+        intent: &crate::edition_journal::EditionOperationIntent,
+        opened_on: EditionConnectionState,
+    ) -> Result<EditionProposalView, ChangeProposalError> {
+        let expected = &intent.expected_postcondition;
+        if intent.kind != crate::edition_journal::EditionOperationKind::Open
+            || intent.proposal_revision != 0
+            || !expected.parent_exists
+            || !expected.parent_usable
+            || !expected.child_exists
+            || !expected.child_usable
+            || expected.child_parent.as_ref() != Some(&expected.parent_edition)
+            || expected.default_edition != expected.parent_edition
+            || expected.default_edition != opened_on.database_default
+            || normalize_edition_identifier(request.base_edition.clone())?
+                != expected.parent_edition
+            || normalize_edition_identifier(request.child_edition.clone())?
+                != expected.child_edition
+            || expected.database != DatabaseIdentity::from(&opened_on)
+            || !request.objects.is_empty()
+        {
+            return Err(ChangeProposalError::Invalid(
+                "open observations disagree with operation intent",
+            ));
+        }
+        let id = StoreId::from_safe_segment(intent.proposal_id.clone())?;
+        self.persist_open_request(
+            request,
+            profile,
+            Some(expected.database.clone()),
+            &intent.operation_id,
+            Some((id, opened_on)),
+        )
+    }
+
+    fn persist_open_request(
+        &self,
         mut request: EditionProposalCreateRequest,
         profile: &ConnectionProfile,
         identity: Option<DatabaseIdentity>,
         idempotency_key: &str,
+        observed: Option<(StoreId, EditionConnectionState)>,
     ) -> Result<EditionProposalView, ChangeProposalError> {
         let _mutation = self.owner.mutation_guard();
         if !profile.edition_change_requests()
@@ -375,13 +426,18 @@ impl ChangeProposalStore {
         ))
         .map_err(|e| ChangeProposalError::Json(e.to_string()))?;
         let request_hash = oraclemcp_audit::sha256_hex(&request_bytes);
-        for candidate in self.list_edition_proposals()? {
+        let candidates = self.list_edition_proposals()?;
+        for candidate in &candidates {
             let full = self.load_edition_proposal(&candidate.proposal_id)?;
             if candidate.profile == profile.name
                 && let Some(receipt) = &full.open_receipt
                 && receipt.key == idempotency_key
             {
-                if receipt.receipt.request_hash != request_hash {
+                if receipt.receipt.request_hash != request_hash
+                    || observed.as_ref().is_some_and(|(id, ctx)| {
+                        candidate.proposal_id != id.as_str() || full.opened_on.as_ref() != Some(ctx)
+                    })
+                {
                     return Err(ChangeProposalError::IdempotencyKeyReuse);
                 }
                 return Ok(receipt.receipt.result.clone());
@@ -392,6 +448,16 @@ impl ChangeProposalStore {
                 proposal_id: conflict.proposal_id,
                 rule: conflict.rule,
             });
+        }
+        if let Some((id, opened_on)) = observed {
+            if candidates
+                .iter()
+                .any(|entry| entry.proposal_id == id.as_str())
+            {
+                return Err(ChangeProposalError::IdempotencyKeyReuse);
+            }
+            proposal.proposal_id = id.as_str().to_owned();
+            proposal.opened_on = Some(opened_on);
         }
         proposal.database_identity = Some(identity);
         proposal.expires_at = timestamp_seconds(&proposal.created_at)?
@@ -660,6 +726,16 @@ impl DatabaseIdentity {
     }
 }
 
+impl From<&EditionConnectionState> for DatabaseIdentity {
+    fn from(state: &EditionConnectionState) -> Self {
+        Self {
+            db_unique_name: state.db_unique_name.clone(),
+            dbid: state.pdb.dbid.clone(),
+            container_uid: state.pdb.con_uid.clone(),
+        }
+    }
+}
+
 /// Edition change-request lifecycle; changing metadata never authorizes SQL.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -818,6 +894,10 @@ pub struct EditionProposal {
     #[serde(default = "local_only_pdb_scope")]
     pub coordination_scope: PdbIdentityScope,
     pub database_identity: Option<DatabaseIdentity>,
+    /// Original execution session's edition observations. Older board records
+    /// do not establish that the agent's journaled CREATE ever ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_on: Option<EditionConnectionState>,
     pub status: ChangeRequestState,
     pub proposal_revision: u64,
     pub stage_revision: u64,
@@ -881,6 +961,7 @@ impl EditionProposal {
             objects,
             coordination_scope: request.coordination_scope,
             database_identity: None,
+            opened_on: None,
             status: ChangeRequestState::Open,
             proposal_revision: 0,
             stage_revision: 0,
@@ -1048,6 +1129,14 @@ impl EditionProposal {
         if canonical_objects != self.objects {
             return Err(ChangeProposalError::Invalid(
                 "invalid edition proposal objects",
+            ));
+        }
+        if self.opened_on.as_ref().is_some_and(|ctx| {
+            self.database_identity.as_ref() != Some(&DatabaseIdentity::from(ctx))
+                || ctx.database_default != self.parent_edition
+        }) {
+            return Err(ChangeProposalError::Invalid(
+                "opening observation disagrees with the stored edition request",
             ));
         }
         if let Some(identity) = &self.database_identity {
@@ -1880,6 +1969,80 @@ mod tests {
         let mut request = test_edition_transition(view, ChangeRequestState::Staged, key);
         request.objects = Some(vec!["SYNTHETIC_VIEW".into()]);
         store.transition_edition_proposal(request).unwrap()
+    }
+
+    #[test]
+    fn finished_open_preserves_the_journal_id_and_four_independent_editions() {
+        use crate::edition_journal::{
+            EditionOperationIntent, EditionOperationKind, EditionStateSnapshot,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChangeProposalStore::open(dir.path()).unwrap();
+        let profile = lifecycle_profile();
+        let observed = EditionConnectionState {
+            db_unique_name: "SYNTHETIC_DB".into(),
+            pdb: oraclemcp_db::PdbIdentity {
+                dbid: "42".into(),
+                con_uid: "9001".into(),
+            },
+            container_name: "SYNTH_PDB".into(),
+            current_schema: "SYNTH_OWNER".into(),
+            service_name: "SYNTH_SERVICE".into(),
+            database_default: "Base Edition".into(),
+            service_override: Some("Service Edition".into()),
+            session_edition: "Session Edition".into(),
+            current_edition: "Current Edition".into(),
+        };
+        let expected = EditionStateSnapshot {
+            database: database_identity(),
+            parent_edition: observed.database_default.clone(),
+            parent_exists: true,
+            parent_usable: true,
+            default_edition: observed.database_default.clone(),
+            child_edition: "Child A".into(),
+            child_exists: true,
+            child_usable: true,
+            child_parent: Some(observed.database_default.clone()),
+            object_hashes: BTreeMap::new(),
+        };
+        let intent = EditionOperationIntent {
+            operation_id: "open-first".into(),
+            kind: EditionOperationKind::Open,
+            proposal_id: "edition-first".into(),
+            proposal_revision: 0,
+            precondition_digest: crate::edition_journal::EditionStateSnapshot {
+                child_exists: false,
+                child_usable: false,
+                child_parent: None,
+                ..expected.clone()
+            }
+            .digest()
+            .unwrap(),
+            expected_postcondition: expected,
+            started_at: 1,
+        };
+        let request = || lifecycle_request("\"Child A\"", "\"Base Edition\"");
+        let view = store
+            .finish_edition_open(request(), &profile, &intent, observed.clone())
+            .unwrap();
+        assert_eq!(view.proposal_id, "edition-first");
+        assert_eq!(view.status, ChangeRequestState::Open);
+        assert_eq!(
+            store
+                .finish_edition_open(request(), &profile, &intent, observed.clone())
+                .unwrap(),
+            view
+        );
+        let mut stored = store.edition_proposal("edition-first").unwrap();
+        assert_eq!(stored.opened_on.as_ref(), Some(&observed));
+        stored.database_identity = None;
+        assert!(stored.validate().is_err());
+        let mut drifted = observed;
+        drifted.service_override = None;
+        assert!(matches!(
+            store.finish_edition_open(request(), &profile, &intent, drifted),
+            Err(ChangeProposalError::IdempotencyKeyReuse)
+        ));
     }
 
     #[test]

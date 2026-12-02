@@ -804,6 +804,7 @@ pub(super) fn run_broker(_allow_no_auth: bool, strict_custom_tools: bool) -> Exi
                     profile,
                     level,
                     ServerBuildOptions {
+                        edition_owner: Some(shared.owner.clone()),
                         custom_catalog: custom.catalog,
                         strict_custom_tools,
                         auditor: auditor.clone(),

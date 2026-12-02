@@ -106,9 +106,7 @@ impl EditionStateSnapshot {
         .into_iter()
         .chain(self.child_parent.iter())
         {
-            if !crate::change_proposal::normalize_edition_identifier(name.clone())
-                .is_ok_and(|canonical| canonical == *name)
-            {
+            if crate::change_proposal::validate_dictionary_edition_identifier(name).is_err() {
                 return Err(EditionJournalError::Invalid(
                     "noncanonical edition observation".into(),
                 ));
@@ -752,6 +750,22 @@ mod tests {
             Poll::Ready(output) => output,
             Poll::Pending => panic!("offline operation unexpectedly suspended"),
         }
+    }
+
+    #[test]
+    fn dictionary_snapshot_preserves_mixed_case_edition_identity() {
+        let mut observed = after();
+        observed.parent_edition = "Base Edition".into();
+        observed
+            .default_edition
+            .clone_from(&observed.parent_edition);
+        observed.child_parent = Some(observed.parent_edition.clone());
+        observed.child_edition = "Child a".into();
+        let digest = observed.digest().unwrap();
+        observed.child_edition = "CHILD A".into();
+        assert_ne!(observed.digest().unwrap(), digest);
+        observed.child_edition = "Child\nA".into();
+        assert!(observed.digest().is_err());
     }
 
     #[test]
