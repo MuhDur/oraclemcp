@@ -18,6 +18,9 @@
    "json_subset": {
     "schemas": [
      {
+      "SCHEMA_NAME": "W4L_${run_id}"
+     },
+     {
       "SCHEMA_NAME": "${owner}"
      },
      {
@@ -29,8 +32,11 @@
   },
   "db_reread": [
    {
-    "sql": "SELECT USERNAME FROM ALL_USERS WHERE USERNAME IN ('${owner}', '${cross}') ORDER BY USERNAME",
+    "sql": "SELECT USERNAME FROM ALL_USERS WHERE USERNAME IN ('W4L_${run_id}', '${owner}', '${cross}') ORDER BY USERNAME",
     "rows": [
+     [
+      "W4L_${run_id}"
+     ],
      [
       "${owner}"
      ],
