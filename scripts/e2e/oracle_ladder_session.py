@@ -655,7 +655,19 @@ class Ladder:
     def governed_execute_capture(self, sql, dbms_output_max_lines):
         """preview -> single-use grant -> oracle_execute with DBMS_OUTPUT capture.
         Returns the dbms_output object so the caller can assert the line/char caps."""
-        preview = self.preview(sql)
+        # The confirmation binds the full execution envelope, so the preview
+        # must carry the same output options as the execute call.
+        preview = structured(
+            self.session.call(
+                "oracle_preview_sql",
+                {
+                    "sql": sql,
+                    "commit": False,
+                    "capture_dbms_output": True,
+                    "dbms_output_max_lines": dbms_output_max_lines,
+                },
+            )
+        )
         require(
             preview.get("gate_decision") == "allow",
             "DBMS_OUTPUT block preview allows at the current level",
