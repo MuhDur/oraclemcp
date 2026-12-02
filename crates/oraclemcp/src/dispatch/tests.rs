@@ -20194,11 +20194,7 @@ fn conditional_create_preserves_catalog_identity_and_dispatch_refusal() {
 
 #[test]
 fn create_absent_target_appearing_before_apply_requires_repreview() {
-    for sql in [
-        "CREATE TABLE APP.NEW_T (N NUMBER)",
-        #[cfg(feature = "plsql-intelligence")]
-        ABSENT_VIEW,
-    ] {
+    let assert_repreview = |sql: &str| {
         let (state, dispatcher) = absent_create_dispatcher();
         let preview = dispatcher
             .dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}))
@@ -20224,7 +20220,10 @@ fn create_absent_target_appearing_before_apply_requires_repreview() {
                 .any(|sent| sent.contains(sql))
         );
         assert_eq!(state.commits.load(Ordering::SeqCst), 0);
-    }
+    };
+    assert_repreview("CREATE TABLE APP.NEW_T (N NUMBER)");
+    #[cfg(feature = "plsql-intelligence")]
+    assert_repreview(ABSENT_VIEW);
 }
 
 #[test]
