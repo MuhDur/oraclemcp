@@ -3286,15 +3286,22 @@ mod impact_count_tests {
             provenance: ReadQueryProvenance,
             options: Option<&SerializeOptions>,
         ) -> Result<Vec<OracleRow>, DbError> {
-            let id = oraclemcp_db::CatalogQueryId::SessionContext;
+            use oraclemcp_db::CatalogQueryId::{CurrentScn, SessionContext};
+
+            let (id, column, value) = if sql == CurrentScn.spec().sql {
+                assert!(options.is_none());
+                (CurrentScn, "OBSERVED_SCN", "123")
+            } else {
+                assert_eq!(options.unwrap().max_lob_chars, 73);
+                (SessionContext, "COUNT(*)", "17")
+            };
             assert_eq!(sql, id.spec().sql);
             assert_eq!(provenance, ReadQueryProvenance::Catalog(id));
             assert!(binds.is_empty());
-            assert_eq!(options.unwrap().max_lob_chars, 73);
             Ok(vec![OracleRow {
                 columns: vec![(
-                    "COUNT(*)".into(),
-                    oraclemcp_db::OracleCell::new("NUMBER", Some("17".into())),
+                    column.into(),
+                    oraclemcp_db::OracleCell::new("NUMBER", Some(value.into())),
                 )],
             }])
         }
@@ -3321,9 +3328,20 @@ mod impact_count_tests {
             .build()
             .unwrap();
         let rows = runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            let scn = oraclemcp_db::run_catalog_query(
+                &cx,
+                &connection,
+                oraclemcp_db::CatalogQueryId::CurrentScn,
+                &[],
+            )
+            .await
+            .unwrap();
+            assert_eq!(scn[0].text("OBSERVED_SCN"), Some("123"));
+            assert!(count.get().is_none());
             connection
                 .query_rows_with_provenance(
-                    &Cx::current().unwrap(),
+                    &cx,
                     id.spec().sql,
                     &[],
                     ReadQueryProvenance::Catalog(id),
