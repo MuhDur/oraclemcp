@@ -35,6 +35,7 @@ from fixture import (admin_password, connect_admin, kill_session_sql, limited_na
                      set_flashback_grant, setup as fixture_setup, teardown as fixture_teardown)
 from scrub import scrub
 import aliases
+import custom_tools
 import impact
 import plsql
 
@@ -1297,7 +1298,8 @@ def contract_baselines(cases):
 
 
 class StdioClient:
-    def __init__(self, binary, profile, env):
+    def __init__(self, binary, profile, env, observe=None):
+        self.observe = observe
         command = [str(binary), "serve", "--allow-no-auth"]
         if profile is not None:
             command.extend(["--profile", profile])
@@ -1310,16 +1312,21 @@ class StdioClient:
         self.notifications = []
         self.notifications_lock = threading.Condition()
         self.next_id = 0
-        threading.Thread(target=self._read, daemon=True).start()
-        threading.Thread(target=self._drain, daemon=True).start()
+        self.readers = [threading.Thread(target=read, daemon=True) for read in (self._read, self._drain)]
+        for reader in self.readers:
+            reader.start()
 
     def _read(self):
         for line in self.process.stdout:
+            if self.observe:
+                self.observe(line)
             self.lines.put(line)
         self.lines.put(None)
 
     def _drain(self):
         for line in self.process.stderr:
+            if self.observe:
+                self.observe(line)
             self.stderr_tail.append(line.rstrip())
 
     def rpc(self, method, params=None, raw_arguments=None):
@@ -1397,7 +1404,8 @@ class StdioClient:
 
 
 class HttpClient:
-    def __init__(self, binary, profile, env, port, secret, audience, streaming=False):
+    def __init__(self, binary, profile, env, port, secret, audience, streaming=False, observe=None):
+        self.observe = observe
         self.port, self.secret, self.audience = port, secret, audience
         self.session_id = None
         self.next_id = 0
@@ -1418,8 +1426,10 @@ class HttpClient:
             command,
             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True)
-        threading.Thread(target=self._drain, args=(self.process.stdout, None), daemon=True).start()
-        threading.Thread(target=self._drain, args=(self.process.stderr, self.stderr_tail), daemon=True).start()
+        self.readers = [threading.Thread(target=self._drain, args=(stream, tail), daemon=True)
+                        for stream, tail in ((self.process.stdout, None), (self.process.stderr, self.stderr_tail))]
+        for reader in self.readers:
+            reader.start()
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             require(self.process.poll() is None,
@@ -1433,9 +1443,10 @@ class HttpClient:
             time.sleep(0.1)
         raise DriverError(f"HTTP readiness deadline expired: {list(self.stderr_tail)}")
 
-    @staticmethod
-    def _drain(stream, tail):
+    def _drain(self, stream, tail):
         for line in stream:
+            if self.observe:
+                self.observe(line)
             if tail is not None:
                 tail.append(line.rstrip())
 
@@ -1468,7 +1479,10 @@ class HttpClient:
         try:
             connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
-            return response.status, dict((key.lower(), value) for key, value in response.getheaders()), response.read()
+            body = response.read()
+            if self.observe:
+                self.observe(body)
+            return response.status, dict((key.lower(), value) for key, value in response.getheaders()), body
         finally:
             connection.close()
 
@@ -4500,6 +4514,7 @@ def _run_lane(args, output):
             state.mkdir(parents=True, exist_ok=True)
             audit_path = state / "oraclemcp/audit/audit.jsonl"
             fixture_id = None
+            package_lane = None
             client = None
             try:
                 if not args.contract_only:
@@ -4590,7 +4605,7 @@ def _run_lane(args, output):
                 output["plsql_registry"] = plsql.registry_coverage(
                     sys.modules[__name__], discovered, family_cases)
                 for case in family_cases:
-                    if set(case["requires"]) <= capabilities:
+                    if set(case["requires"]) <= capabilities and not custom_tools.is_case(case):
                         require(case["tool"] in discovered,
                                 f"supported case {case['case_id']} names unadvertised tool {case['tool']}")
                 if descriptors is None:
@@ -4650,6 +4665,15 @@ def _run_lane(args, output):
                         continue
                     if case.get("runtime_retention_probe") and retention_skip is not None:
                         rows.append(environment_skip_row(case, transport, args.lane, retention_skip))
+                        continue
+                    if custom_tools.is_case(case):
+                        if package_lane is None:
+                            package_lane = custom_tools.PackageLane(
+                                sys.modules[__name__], [item for item in cases if custom_tools.is_case(item)],
+                                binary, args.lane, transport, fixture_id, connection, settings, env, work, secret)
+                        row = package_lane.run(case)
+                        rows.append(row)
+                        record_case_progress(base, row)
                         continue
                     variant = case.get("profile_variant")
                     desired_profile = (args.lane + "_raw" if variant == "synthetic_raw"
@@ -4739,12 +4763,18 @@ def _run_lane(args, output):
                 aliases.finalize_audit_rows(rows, args.lane, transport, audit_verified)
                 require(audit_verified, f"{transport}: final audit chain verification failed")
             finally:
-                if client is not None:
-                    client.close()
-                if fixture_id is not None:
-                    with (work / "fixture.jsonl").open("a") as fixture_log:
-                        with contextlib.redirect_stdout(fixture_log):
-                            fixture_teardown(args.lane, settings, fixture_id)
+                try:
+                    if package_lane is not None:
+                        package_lane.close()
+                finally:
+                    try:
+                        if client is not None:
+                            client.close()
+                    finally:
+                        if fixture_id is not None:
+                            with (work / "fixture.jsonl").open("a") as fixture_log:
+                                with contextlib.redirect_stdout(fixture_log):
+                                    fixture_teardown(args.lane, settings, fixture_id)
                 env.pop("W4_OWNER_PASSWORD", None)
         if args.case:
             missing = set(args.case) - selected_case_ids
@@ -6005,6 +6035,7 @@ def current_row_lock_wait_selftest():
 
 def selftest():
     impact.selftest()
+    custom_tools.differential_selftest(sys.modules[__name__])
     current_row_lock_wait_selftest()
     ci_verdict_selftest()
     alias_and_refusal_verifiers_selftest()

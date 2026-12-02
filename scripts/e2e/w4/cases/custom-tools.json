@@ -1,0 +1,454 @@
+[
+  {
+    "case_id": "w4_custom_pure_function_read_only",
+    "tool": "w4_pkg_pure",
+    "level": "READ_ONLY",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "setup": [],
+    "call": {
+      "arguments": {
+        "id": 41
+      }
+    },
+    "expect": {
+      "json_subset": {
+        "package_call": true,
+        "executed": true,
+        "required_level": "READ_ONLY",
+        "committed": false,
+        "rows": [
+          {
+            "result": "42"
+          }
+        ]
+      }
+    },
+    "db_reread": [],
+    "audit_expect": [
+      {
+        "tool": "w4_pkg_pure",
+        "decision": "ALLOWED",
+        "outcome": "SUCCEEDED"
+      }
+    ],
+    "on_unsupported": {
+      "error_class": "CAPABILITY_UNAVAILABLE"
+    }
+  },
+  {
+    "case_id": "w4_custom_dml_procedure_rollback",
+    "tool": "w4_pkg_insert",
+    "level": "READ_WRITE",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "setup": [],
+    "call": {
+      "arguments": {
+        "id": 47
+      },
+      "mutation": true
+    },
+    "expect": {
+      "json_subset": {
+        "package_call": true,
+        "executed": true,
+        "committed": false,
+        "required_level": "READ_WRITE",
+        "status": "rolled_back"
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT ID FROM ${owner}.W4_PKG_ROWS ORDER BY ID",
+        "rows": []
+      }
+    ],
+    "audit_expect": [
+      {
+        "tool": "w4_pkg_insert",
+        "decision": "ALLOWED",
+        "outcome": "ROLLED_BACK"
+      }
+    ],
+    "on_unsupported": {
+      "error_class": "CAPABILITY_UNAVAILABLE"
+    }
+  },
+  {
+    "case_id": "w4_custom_literal_ddl_one_shot",
+    "tool": "w4_pkg_create",
+    "level": "DDL",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "setup": [],
+    "call": {
+      "arguments": {
+        "commit": true
+      },
+      "mutation": true
+    },
+    "expect": {
+      "json_subset": {
+        "package_call": true,
+        "executed": true,
+        "committed": true,
+        "required_level": "DDL",
+        "irreversible": true,
+        "session_discarded": true
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT COLUMN_NAME, DATA_TYPE FROM ALL_TAB_COLUMNS WHERE OWNER='${owner}' AND TABLE_NAME='W4_PKG_CREATED' ORDER BY COLUMN_ID",
+        "rows": [
+          [
+            "ID",
+            "NUMBER"
+          ]
+        ]
+      }
+    ],
+    "audit_expect": [
+      {
+        "tool": "w4_pkg_create",
+        "decision": "ALLOWED",
+        "outcome": "SUCCEEDED"
+      }
+    ],
+    "on_unsupported": {
+      "error_class": "CAPABILITY_UNAVAILABLE"
+    }
+  },
+  {
+    "case_id": "w4_custom_mixed_dml_ddl_refused",
+    "tool": "w4_pkg_mixed",
+    "level": "ADMIN",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "setup": [],
+    "call": {
+      "arguments": {}
+    },
+    "expect": {
+      "json_subset": {
+        "reason": "mixed_dml_ddl"
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT ID FROM ${owner}.W4_PKG_ROWS ORDER BY ID",
+        "rows": []
+      }
+    ],
+    "audit_expect": [],
+    "on_unsupported": {
+      "error_class": "CAPABILITY_UNAVAILABLE"
+    }
+  },
+  {
+    "case_id": "w4_custom_autonomous_refused",
+    "tool": "w4_pkg_auto",
+    "level": "ADMIN",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "setup": [],
+    "call": {
+      "arguments": {}
+    },
+    "expect": {
+      "json_subset": {
+        "reason": "refused_effect",
+        "effect": "Autonomous"
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT ID FROM ${owner}.W4_PKG_ROWS ORDER BY ID",
+        "rows": []
+      }
+    ],
+    "audit_expect": [],
+    "on_unsupported": {
+      "error_class": "CAPABILITY_UNAVAILABLE"
+    }
+  },
+  {
+    "case_id": "w4_custom_commit_refused",
+    "tool": "w4_pkg_commit",
+    "level": "ADMIN",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "setup": [],
+    "call": {
+      "arguments": {}
+    },
+    "expect": {
+      "json_subset": {
+        "reason": "refused_effect",
+        "effect": "TxnControl"
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT ID FROM ${owner}.W4_PKG_ROWS ORDER BY ID",
+        "rows": []
+      }
+    ],
+    "audit_expect": [],
+    "on_unsupported": {
+      "error_class": "CAPABILITY_UNAVAILABLE"
+    }
+  },
+  {
+    "case_id": "w4_custom_dynamic_ddl_refused",
+    "tool": "w4_pkg_dynamic",
+    "level": "ADMIN",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "setup": [],
+    "call": {
+      "arguments": {}
+    },
+    "expect": {
+      "json_subset": {
+        "reason": "refused_effect",
+        "effect": "DynamicSql"
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT ID FROM ${owner}.W4_PKG_ROWS ORDER BY ID",
+        "rows": []
+      }
+    ],
+    "audit_expect": [],
+    "on_unsupported": {
+      "error_class": "CAPABILITY_UNAVAILABLE"
+    }
+  },
+  {
+    "case_id": "w4_custom_unsigned_write_refused_at_load",
+    "tool": "w4_pkg_unsigned",
+    "level": "ADMIN",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "setup": [],
+    "call": {
+      "arguments": {}
+    },
+    "expect": {
+      "json_subset": {
+        "reason": "signature_required"
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT ID FROM ${owner}.W4_PKG_ROWS ORDER BY ID",
+        "rows": []
+      }
+    ],
+    "audit_expect": [],
+    "on_unsupported": {
+      "error_class": "CAPABILITY_UNAVAILABLE"
+    }
+  },
+  {
+    "case_id": "w4_custom_unloaded_sys_refused",
+    "tool": "w4_pkg_clock",
+    "level": "ADMIN",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "setup": [],
+    "call": {
+      "arguments": {}
+    },
+    "expect": {
+      "json_subset": {
+        "reason": "closure_unproven"
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT ID FROM ${owner}.W4_PKG_ROWS ORDER BY ID",
+        "rows": []
+      }
+    ],
+    "audit_expect": [],
+    "on_unsupported": {
+      "error_class": "CAPABILITY_UNAVAILABLE"
+    }
+  },
+  {
+    "case_id": "w4_custom_masked_scalar_refused",
+    "tool": "w4_pkg_scalar",
+    "level": "ADMIN",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "setup": [],
+    "call": {
+      "arguments": {}
+    },
+    "expect": {
+      "json_subset": {
+        "reason": "masked_output"
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT ID FROM ${owner}.W4_PKG_ROWS ORDER BY ID",
+        "rows": []
+      }
+    ],
+    "audit_expect": [],
+    "on_unsupported": {
+      "error_class": "CAPABILITY_UNAVAILABLE"
+    }
+  },
+  {
+    "case_id": "w4_custom_masked_out_refused",
+    "tool": "w4_pkg_out",
+    "level": "ADMIN",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "setup": [],
+    "call": {
+      "arguments": {}
+    },
+    "expect": {
+      "json_subset": {
+        "reason": "masked_output"
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT ID FROM ${owner}.W4_PKG_ROWS ORDER BY ID",
+        "rows": []
+      }
+    ],
+    "audit_expect": [],
+    "on_unsupported": {
+      "error_class": "CAPABILITY_UNAVAILABLE"
+    }
+  },
+  {
+    "case_id": "w4_custom_masked_inout_refused",
+    "tool": "w4_pkg_inout",
+    "level": "ADMIN",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "setup": [],
+    "call": {
+      "arguments": {}
+    },
+    "expect": {
+      "json_subset": {
+        "reason": "masked_output"
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT ID FROM ${owner}.W4_PKG_ROWS ORDER BY ID",
+        "rows": []
+      }
+    ],
+    "audit_expect": [],
+    "on_unsupported": {
+      "error_class": "CAPABILITY_UNAVAILABLE"
+    }
+  },
+  {
+    "case_id": "w4_custom_masked_refcursor_refused",
+    "tool": "w4_pkg_cursor",
+    "level": "ADMIN",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "setup": [],
+    "call": {
+      "arguments": {}
+    },
+    "expect": {
+      "json_subset": {
+        "reason": "masked_output"
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT ID FROM ${owner}.W4_PKG_ROWS ORDER BY ID",
+        "rows": []
+      }
+    ],
+    "audit_expect": [],
+    "on_unsupported": {
+      "error_class": "CAPABILITY_UNAVAILABLE"
+    }
+  },
+  {
+    "case_id": "w4_custom_masked_dbms_output_refused",
+    "tool": "w4_pkg_output",
+    "level": "ADMIN",
+    "transports": [
+      "stdio",
+      "http"
+    ],
+    "requires": [],
+    "setup": [],
+    "call": {
+      "arguments": {}
+    },
+    "expect": {
+      "json_subset": {
+        "reason": "masked_output"
+      }
+    },
+    "db_reread": [
+      {
+        "sql": "SELECT ID FROM ${owner}.W4_PKG_ROWS ORDER BY ID",
+        "rows": []
+      }
+    ],
+    "audit_expect": [],
+    "on_unsupported": {
+      "error_class": "CAPABILITY_UNAVAILABLE"
+    }
+  }
+]

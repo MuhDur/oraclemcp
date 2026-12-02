@@ -786,6 +786,7 @@ fn compile_has_observations(closure: &oraclemcp_db::CompileParseEffectClosureV1)
 }
 
 fn attach_package_observation(value: &mut Value, plan: &PackageCallPlan) {
+    value["routine_effects"] = json!(plan.effects);
     if plan.compile_observation {
         value["compile_parse_observations"] = json!({"status":"admitted_with_observation","reason":"optional security evidence is unavailable or local compile references are unresolved"});
     }

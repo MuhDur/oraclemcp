@@ -1,0 +1,32 @@
+[package]
+name = "oraclemcp-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oraclemcp-core = { path = ".." }
+oraclemcp-db = { path = "../../oraclemcp-db" }
+serde_json = "1"
+
+[[bin]]
+name = "custom_tool_wrapper"
+path = "fuzz_targets/custom_tool_wrapper.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+
+# The wrapper and binder are synchronous. Compiling their unused runtime
+# dependency at -O3 with ASan dominates a cold scheduled build.
+[profile.release.package.asupersync]
+opt-level = 0
+
+[patch.crates-io]
+oraclemcp-driver-cx = { git = "https://github.com/MuhDur/rust-oracledb", rev = "e308c463a3c27a5f01488472515e65ededc14ab9" }
+oraclemcp-driver-cx-protocol = { git = "https://github.com/MuhDur/rust-oracledb", rev = "e308c463a3c27a5f01488472515e65ededc14ab9" }

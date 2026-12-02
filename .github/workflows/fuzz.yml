@@ -79,6 +79,11 @@ jobs:
             shard: 0
             shards: 1
             seed: 7001
+          - crate: oraclemcp-core
+            target: custom_tool_wrapper
+            shard: 0
+            shards: 1
+            seed: 8001
           - crate: oraclemcp-config
             target: config_toml
             shard: 0

@@ -232,7 +232,11 @@ fn current_multi_job_taxonomy_maps_only_exact_per_job_heartbeat_evidence() {
         .filter(|lane| lane.workflow_file == "fuzz.yml")
         .cloned()
         .collect::<Vec<_>>();
-    assert_eq!(fuzz.len(), 11, "current scheduled fuzz shards");
+    assert_eq!(fuzz.len(), 12, "current scheduled fuzz shards");
+    assert!(
+        fuzz.iter()
+            .any(|lane| lane.check_name == "fuzz oraclemcp-core / custom_tool_wrapper shard 0/1")
+    );
     assert!(fuzz.iter().all(|lane| !lane.whole_workflow));
     assert!(
         catalog
