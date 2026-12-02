@@ -234,25 +234,29 @@ pub fn extract_hints(descriptor: &str) -> TnsDescriptorHints {
     }
 }
 
-/// The driver parser validates the tree and normalizes duration units, but its
-/// public model discards source spans and the distinction between an explicit
-/// timeout and the implicit 20s default. Walk the validated node boundaries
-/// to preserve every original byte, including quoted DNs and listener extras.
-pub(crate) fn with_description_timeout(
+struct DescriptionFields {
+    insert_at: usize,
+    values: Vec<std::ops::Range<usize>>,
+}
+
+/// Locate direct DESCRIPTION children in a validated descriptor without
+/// interpreting quoted DNs or rewriting unrelated listener parameters.
+fn description_fields(
     source: &str,
-    timeout: std::time::Duration,
-    formatted: &str,
-) -> Result<String, crate::DbError> {
-    use oraclemcp_driver_cx_protocol::net::connectstring::parse;
+    count: usize,
+    keys: &[&str],
+    allow_implicit_list: bool,
+) -> Result<Vec<DescriptionFields>, crate::DbError> {
     let malformed = || crate::DbError::Connect("malformed Oracle Net connect descriptor".into());
-    let descriptor = parse(source).ok().flatten().ok_or_else(malformed)?;
     enum Scope {
         List,
         Description(usize),
+        Field(usize, usize),
         Other,
     }
     let mut stack = Vec::new();
     let mut descriptions = Vec::new();
+    let mut list = false;
     let mut quoted = false;
     for (pos, ch) in source.char_indices() {
         match ch {
@@ -262,68 +266,153 @@ pub(crate) fn with_description_timeout(
                 let value_start = pos + 1 + name.len() + 1;
                 let name = name.trim();
                 let scope = match stack.last() {
-                    None if name.eq_ignore_ascii_case("DESCRIPTION_LIST") => Scope::List,
+                    None if name.eq_ignore_ascii_case("DESCRIPTION_LIST") => {
+                        list = true;
+                        descriptions.push(DescriptionFields {
+                            insert_at: value_start,
+                            values: Vec::new(),
+                        });
+                        Scope::List
+                    }
                     None | Some(Scope::List) if name.eq_ignore_ascii_case("DESCRIPTION") => {
                         let index = descriptions.len();
-                        descriptions.push((value_start, false));
+                        descriptions.push(DescriptionFields {
+                            insert_at: value_start,
+                            values: Vec::new(),
+                        });
                         Scope::Description(index)
                     }
                     None => return Err(malformed()),
+                    Some(Scope::List) if keys.iter().any(|key| name.eq_ignore_ascii_case(key)) => {
+                        Scope::Field(0, value_start)
+                    }
                     Some(Scope::Description(index))
-                        if [
-                            "CONNECT_TIMEOUT",
-                            "TRANSPORT_CONNECT_TIMEOUT",
-                            "TCP_CONNECT_TIMEOUT",
-                        ]
-                        .iter()
-                        .any(|key| name.eq_ignore_ascii_case(key)) =>
+                        if keys.iter().any(|key| name.eq_ignore_ascii_case(key)) =>
                     {
-                        let (_, explicit) = &mut descriptions[*index];
-                        let scalar = source[value_start..].trim_start();
-                        if scalar.starts_with([')', '(']) || scalar.starts_with("\"\"") {
-                            return Err(malformed());
-                        }
-                        let value = descriptor
-                            .descriptions
-                            .get(*index)
-                            .ok_or_else(malformed)?
-                            .tcp_connect_timeout;
-                        if *explicit || std::time::Duration::try_from_secs_f64(value) != Ok(timeout)
-                        {
-                            return Err(crate::DbError::UnsupportedAuth(
-                                "connect_timeout_seconds conflicts with an existing or duplicated timeout in the Oracle Net descriptor".into()
-                            ));
-                        }
-                        *explicit = true;
-                        Scope::Other
+                        Scope::Field(*index, value_start)
                     }
                     _ => Scope::Other,
                 };
                 stack.push(scope);
             }
             ')' if !quoted => {
-                stack.pop().ok_or_else(malformed)?;
+                if let Scope::Field(index, start) = stack.pop().ok_or_else(malformed)? {
+                    descriptions[index].values.push(start..pos);
+                }
             }
             _ => {}
         }
     }
-    if descriptions.is_empty()
-        || descriptions.len() != descriptor.descriptions.len()
-        || !stack.is_empty()
-    {
+    // Without DESCRIPTION children the driver treats the list itself as one description.
+    if list && (descriptions.len() > 1 || !allow_implicit_list) {
+        descriptions.remove(0);
+    }
+    if descriptions.is_empty() || descriptions.len() != count || !stack.is_empty() {
         return Err(malformed());
     }
+    Ok(descriptions)
+}
+
+pub(crate) fn with_description_timeout(
+    source: &str,
+    timeout: std::time::Duration,
+    formatted: &str,
+) -> Result<String, crate::DbError> {
+    use oraclemcp_driver_cx_protocol::net::connectstring::parse;
+    let malformed = || crate::DbError::Connect("malformed Oracle Net connect descriptor".into());
+    let descriptor = parse(source).ok().flatten().ok_or_else(malformed)?;
+    let keys = [
+        "CONNECT_TIMEOUT",
+        "TRANSPORT_CONNECT_TIMEOUT",
+        "TCP_CONNECT_TIMEOUT",
+    ];
+    let fields = description_fields(source, descriptor.descriptions.len(), &keys, false)?;
     let mut edited = String::new();
     let mut copied = 0;
-    for (pos, explicit) in descriptions {
-        if !explicit {
-            edited.push_str(&source[copied..pos]);
+    for (fields, description) in fields.into_iter().zip(descriptor.descriptions) {
+        if let Some(first) = fields.values.first() {
+            let scalar = source[first.clone()].trim();
+            if scalar.is_empty() || scalar.starts_with('(') || scalar.starts_with("\"\"") {
+                return Err(malformed());
+            }
+            if fields.values.len() != 1
+                || std::time::Duration::try_from_secs_f64(description.tcp_connect_timeout)
+                    != Ok(timeout)
+            {
+                return Err(crate::DbError::UnsupportedAuth(
+                    "connect_timeout_seconds conflicts with an existing or duplicated timeout in the Oracle Net descriptor".into()
+                ));
+            }
+        } else {
+            edited.push_str(&source[copied..fields.insert_at]);
             edited.push_str(&format!("(TRANSPORT_CONNECT_TIMEOUT={formatted})"));
-            copied = pos;
+            copied = fields.insert_at;
         }
     }
     edited.push_str(&source[copied..]);
     Ok(edited)
+}
+
+/// The pinned driver ORs its SNI option with each DESCRIPTION's value. Make
+/// an explicit profile setting effective at both inputs to that decision.
+pub(crate) fn with_profile_sni(
+    source: &str,
+    count: usize,
+    enabled: bool,
+) -> Result<String, crate::DbError> {
+    let value = if enabled { "ON" } else { "OFF" };
+    let source = source.trim();
+    if let Some(node) = source.strip_prefix('(') {
+        let root = node
+            .split_once('=')
+            .map(|(key, _)| key.trim())
+            .unwrap_or_default();
+        if !root.eq_ignore_ascii_case("DESCRIPTION")
+            && !root.eq_ignore_ascii_case("DESCRIPTION_LIST")
+        {
+            // The driver also accepts an unwrapped ADDRESS or ADDRESS_LIST as one DESCRIPTION.
+            return Ok(format!("(DESCRIPTION=(USE_SNI={value}){source})"));
+        }
+        let fields = description_fields(source, count, &["USE_SNI"], true)?;
+        let mut edited = source.to_owned();
+        for field in fields.into_iter().rev() {
+            if field.values.is_empty() {
+                edited.insert_str(field.insert_at, &format!("(USE_SNI={value})"));
+            } else {
+                for range in field.values.into_iter().rev() {
+                    edited.replace_range(range, value);
+                }
+            }
+        }
+        return Ok(edited);
+    }
+
+    let Some((base, query)) = source.split_once('?') else {
+        return Ok(format!("{source}?use_sni={value}"));
+    };
+    let mut quoted = false;
+    let mut found = false;
+    let mut params = Vec::new();
+    for param in query.split(|ch| {
+        if ch == '"' {
+            quoted = !quoted;
+        }
+        ch == '&' && !quoted
+    }) {
+        let key = param.split_once('=').map(|(key, _)| key.trim());
+        if key.is_some_and(|key| {
+            key.eq_ignore_ascii_case("use_sni") || key.eq_ignore_ascii_case("pyo.use_sni")
+        }) {
+            params.push(format!("use_sni={value}"));
+            found = true;
+        } else {
+            params.push(param.to_owned());
+        }
+    }
+    if !found {
+        params.push(format!("use_sni={value}"));
+    }
+    Ok(format!("{base}?{}", params.join("&")))
 }
 
 /// Extract hints from a parenthesized TNS connect descriptor.

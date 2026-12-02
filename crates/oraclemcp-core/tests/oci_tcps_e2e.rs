@@ -39,6 +39,7 @@ struct SyntheticMaterial {
 
 #[derive(Debug)]
 struct TerminatorObservation {
+    server_name: Option<String>,
     peer_cert_count: usize,
     post_tls_bytes: usize,
 }
@@ -161,10 +162,12 @@ fn observe_tcps_connection(
         return Err("TLS handshake did not complete".to_owned());
     }
     let peer_cert_count = conn.peer_certificates().map_or(0, <[CertificateDer]>::len);
+    let server_name = conn.server_name().map(str::to_owned);
     let mut tls = rustls::Stream::new(&mut conn, &mut sock);
     let mut buf = [0u8; 512];
     let post_tls_bytes = tls.read(&mut buf).unwrap_or(0);
     Ok(TerminatorObservation {
+        server_name,
         peer_cert_count,
         post_tls_bytes,
     })
@@ -779,4 +782,51 @@ fn p2_4_wallet_profile_without_explicit_sni_reaches_local_tcps_terminator() {
         observed.expect("wallet-only profile should reach the local TCPS terminator after P2-4");
     assert!(observed.peer_cert_count > 0, "{observed:?}");
     assert!(observed.post_tls_bytes > 0, "{observed:?}");
+    assert_eq!(observed.server_name, None);
+}
+
+fn observe_conflicting_profile_sni(host: &str, profile_sni: bool) {
+    use std::net::ToSocketAddrs;
+    let addresses: Vec<_> = (host, 0)
+        .to_socket_addrs()
+        .expect("resolve the test host")
+        .collect();
+    assert!(
+        !addresses.is_empty() && addresses.iter().all(|addr| addr.ip().is_loopback()),
+        "the synthetic TCPS host must resolve exclusively to loopback"
+    );
+    let material = synthetic_material();
+    let (done, done_rx) = mpsc::channel();
+    let (port, rx, server) =
+        spawn_optional_tcps_terminator(material.clone(), done_rx, Duration::from_secs(30));
+    let setting = if profile_sni {
+        "(USE_SNI=OFF)"
+    } else {
+        "(USE_SNI=ON)"
+    };
+    let tns = descriptor(port, setting)
+        .replace("(HOST = 127.0.0.1)", &format!("(HOST = {host})"))
+        .replace("FREEPDB1", "fixture_high.adb.oraclecloud.com");
+    let (wallet, token_file) = write_lab_wallet_with_descriptor(&unique_lab_dir(), &material, &tns);
+    let error = connect_with_profile(&profile_with_sni(&wallet, &token_file, Some(profile_sni)));
+    drop(done);
+    let observed = rx
+        .recv()
+        .unwrap()
+        .expect("TLS observation")
+        .unwrap_or_else(|| panic!("no ClientHello: {error}"));
+    server.join().unwrap();
+    assert_eq!(observed.server_name.as_deref(), profile_sni.then_some(host));
+    assert!(observed.peer_cert_count > 0 && observed.post_tls_bytes > 0);
+}
+
+#[test]
+fn profile_sni_off_overrides_descriptor_on_in_client_hello() {
+    observe_conflicting_profile_sni("127.0.0.1", false);
+}
+
+#[test]
+#[ignore = "requires an isolated hosts file mapping adb.test-region.oraclecloud.com to loopback"]
+fn profile_sni_on_overrides_descriptor_off_in_client_hello() {
+    observe_conflicting_profile_sni("adb.test-region.oraclecloud.com", true);
 }

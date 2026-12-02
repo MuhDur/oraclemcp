@@ -284,6 +284,17 @@ fn resolve_selected_connect_target(
                             .is_some_and(|name| name.split('.').any(|label| label == "adb"))
                 })
         });
+    let connect_string = match opts.use_sni {
+        Some(enabled)
+            if descriptor
+                .descriptions
+                .iter()
+                .any(|desc| desc.use_sni != enabled) =>
+        {
+            crate::tns::with_profile_sni(&connect_string, descriptor.descriptions.len(), enabled)?
+        }
+        _ => connect_string,
+    };
     Ok(ResolvedConnectTarget {
         connect_string,
         uses_tcps: address.protocol.is_tls(),
@@ -10916,6 +10927,49 @@ mod tests {
             Some("CN=db.example.com,O=Example,C=US")
         );
         assert!(!connect.use_sni());
+    }
+
+    #[test]
+    fn explicit_profile_sni_overrides_every_description_and_easy_connect_parameter() {
+        use oraclemcp_driver_cx_protocol::net::connectstring::parse;
+        let address = "(ADDRESS=(PROTOCOL=TCPS)(HOST=localhost)(PORT=1522))";
+        let extra = r#"(SECURITY=(SSL_SERVER_CERT_DN="CN=Example (USE_SNI=ON),O=Fixture"))"#;
+        let desc = format!("(DESCRIPTION={address}{extra}(CONNECT_DATA=(SERVICE_NAME=example)))");
+        let mixed = format!(
+            "(DESCRIPTION_LIST=(FAILOVER=OFF)(DESCRIPTION=(use_sni=\"yes\")(USE_SNI=ON){address}){desc})"
+        );
+        for raw in [
+            mixed,
+            desc,
+            address.to_owned(),
+            format!("(DESCRIPTION_LIST=(use_sni=ON){address})"),
+            "tcps://localhost:1522/db?UsE_SnI=ON&pyo.use_sni=ON".to_owned(),
+            r#"tcps://localhost:1522/db?ssl_server_cert_dn="CN=Example&use_sni=ON"&USE_SNI=OFF"#
+                .to_owned(),
+            "tcps://localhost:1522/db".to_owned(),
+        ] {
+            let original = parse(&raw).unwrap().unwrap();
+            for setting in [None, Some(false), Some(true)] {
+                let opts = OracleConnectOptions {
+                    connect_string: raw.clone(),
+                    use_sni: setting,
+                    keepalive_minutes: None,
+                    username: Some("app".into()),
+                    password: Some("secret".into()),
+                    ..Default::default()
+                };
+                let connect = driver::to_connect_options(&opts).unwrap();
+                let mut expected = original.clone();
+                if let Some(enabled) = setting {
+                    for description in &mut expected.descriptions {
+                        description.use_sni = enabled;
+                    }
+                } else {
+                    assert_eq!(connect.connect_string(), raw);
+                }
+                assert_eq!(parse(connect.connect_string()).unwrap().unwrap(), expected);
+            }
+        }
     }
 
     #[test]

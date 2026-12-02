@@ -163,6 +163,17 @@ def measure(binary, work, descriptor, schema, wallet, use_sni, env=None):
     return trace, True
 
 
+def conflicting_descriptor(descriptor, profile_sni):
+    # The driver reads the first DESCRIPTION-level USE_SNI. Preserve the
+    # downloaded wallet's addresses, service and DN, including quoted values.
+    prefix = re.match(r"\(\s*DESCRIPTION\s*=\s*", descriptor, re.I)
+    if not prefix:
+        raise ValueError("the ADB comparison needs one wallet DESCRIPTION")
+    offset = prefix.end()
+    value = "OFF" if profile_sni else "ON"
+    return descriptor[:offset] + f"(USE_SNI={value})" + descriptor[offset:]
+
+
 def main(binary, descriptor_file, stock, schema, version):
     ident = os.environ["ADB_WALLET_PASSWORD"].encode()
     key, leaf, wallet_cas = pkcs12.load_key_and_certificates((stock / "ewallet.p12").read_bytes(), ident)
@@ -204,7 +215,7 @@ def main(binary, descriptor_file, stock, schema, version):
         record("w9_sni_default_real_adb", trace, kind, stock_ok and trace.sni() is True)
 
         # A separate diagnostic control, never a substitute for the omitted option.
-        trace, query_ok = measure(binary, control, descriptor, schema, stock, True)
+        trace, query_ok = measure(binary, control, conflicting_descriptor(descriptor, True), schema, stock, True)
         platform, wallet_trusts, _ = verify_peer(control, trace, wallet_cas)
         kind = "public_ca" if platform else "adb_ca" if wallet_trusts else None
         record("w9_sni_explicit_real_adb", trace, kind,
@@ -218,13 +229,18 @@ def main(binary, descriptor_file, stock, schema, version):
                and same_peer and trace.sni() is True)
         opt_out = work / "opt-out"
         opt_out.mkdir()
-        trace, query_ok = measure(binary, opt_out, descriptor, schema, stock, False)
+        trace, query_ok = measure(binary, opt_out, conflicting_descriptor(descriptor, False), schema, stock, False)
         record("w9_sni_opt_out_real_adb", trace, kind if trace.chains == control_chains else None,
                trace.sni() is False and query_ok and trace.established and trace.chains == control_chains)
     return 0 if passed else 1
 
 
 def selftest():
+    body = '(ADDRESS=(PROTOCOL=TCPS)(HOST=localhost))(SECURITY=(SSL_SERVER_CERT_DN="CN=(USE_SNI=ON)"))'
+    for profile_sni, wanted in ((True, "OFF"), (False, "ON")):
+        descriptor = f"(description = {body})"
+        if conflicting_descriptor(descriptor, profile_sni) != f"(description = (USE_SNI={wanted}){body})":
+            raise ValueError("the ADB comparison lost its conflicting descriptor setting")
     # Generate genuine ClientHello bytes without opening a network connection.
     for hostname in (None, "sni.example.test"):
         output = ssl.MemoryBIO()
