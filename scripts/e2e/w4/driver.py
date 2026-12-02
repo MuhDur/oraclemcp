@@ -51,7 +51,7 @@ CASE_FIELDS = {"case_id", "tool", "level", "transports", "requires", "setup",
 OPTIONAL_CASE_FIELDS = {"setup_phase", "setup_ready_sql", "profile_variant", "audit_zero_executions",
                         "steps", "expect_by_version", "cleanup", "cleanup_reread", "plan_contains", "row_contains",
                         "finding_row_contains", "runtime_retention_probe", "flashback_grant_owner",
-                        "environment_skips", "runtime_awr_probe", "audit_optional_prefix", "test_id",
+                        "environment_skips", "skip_when_capability_missing", "runtime_awr_probe", "audit_optional_prefix", "test_id",
                         "name_alias_matrix", "mask_certificate_audit", "catalog_rows_positive", "view_proof_audit",
                         "runtime_timeout_probe"}
 PROFILE_VARIANTS = {"masked", "synthetic_raw", "synthetic_owner", "synthetic_owner_rw", "synthetic_owner_compile", "synthetic_cross_rw",
@@ -671,24 +671,28 @@ def verify_level_expiry_audit(case, reply, records, verified):
             "signed": True, "statement_outcome": "not_started"}
 
 
-def verify_coverage(tools, cases):
+def verify_coverage(tools, cases, report_path=None):
     report = coverage_status(tools, cases)
+    if report_path is not None:
+        report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     require(not report["missing_positive"],
             f"tools without a positive case: {', '.join(report['missing_positive'])}")
     return report
 
 
+def declared_capabilities(lane):
+    facts = {f"version:{lane['version']}", f"edition:{lane['edition']}"}
+    facts.update("feature:" + feature for feature in lane["features"])
+    facts.update("priv:" + privilege for privilege in lane["privileges"])
+    facts.update("licence:" + licence for licence in lane["licences"])
+    if lane["adb"]:
+        facts.add("adb")
+    return facts
+
+
 def coverage_status(tools, cases):
     matrix = json.loads(CAPABILITIES.read_text())
-    declared = []
-    for lane in matrix["lanes"].values():
-        facts = {f"version:{lane['version']}", f"edition:{lane['edition']}"}
-        facts.update("feature:" + feature for feature in lane["features"])
-        facts.update("priv:" + privilege for privilege in lane["privileges"])
-        facts.update("licence:" + licence for licence in lane["licences"])
-        if lane["adb"]:
-            facts.add("adb")
-        declared.append(facts)
+    declared = [declared_capabilities(lane) for lane in matrix["lanes"].values()]
     positives = set()
     for case in cases:
         if (not case["case_id"].startswith(("w4_", "rel012_"))
@@ -699,7 +703,7 @@ def coverage_status(tools, cases):
                     and not ({"error_class", "error_classes"} & call["expect"].keys())
                     and "error_class" not in call["expect"].get("json_subset", {})):
                 positives.add(call["tool"])
-    canonical = {name for name in tools if name.startswith("oracle_")}
+    canonical = {name for name, metadata in tools.items() if not metadata.get("alias_of")}
     missing = sorted(canonical - positives)
     return {"registered": len(tools), "canonical": len(canonical),
             "positive_covered": len(canonical & positives),
@@ -1220,6 +1224,9 @@ def load_cases():
         require(isinstance(data, list), f"{path.name}: family must be an array")
         for value in data:
             case = validate_case(value, path.name)
+            optional = case.get("skip_when_capability_missing", {})
+            require(isinstance(optional, dict) and set(optional) <= set(case.get("environment_skips", []))
+                    and set(optional.values()) <= vocabulary, f"{case['case_id']}: invalid capability skip")
             require(set(case["requires"]) <= vocabulary,
                     f"{case['case_id']}: unknown capability requirement")
             require(case["case_id"] not in seen, f"duplicate case_id {case['case_id']}")
@@ -1231,6 +1238,31 @@ def load_cases():
         seen.add(case["case_id"])
         cases.append(case)
     return cases
+
+
+def verify_tier_c_skips(lane, skips, reported):
+    """Only a case's declared, absent lane capability can excuse an optional skip."""
+    require(isinstance(skips, list), "tier-C optional skips must be a list")
+    if not skips:
+        return
+    matrix = json.loads(CAPABILITIES.read_text())
+    declared = declared_capabilities(matrix["lanes"][lane])
+    require(isinstance(reported, list) and all(isinstance(item, str) for item in reported)
+            and set(reported) <= set(matrix["vocabulary"])
+            and {key for key in declared if key.startswith(("version:", "edition:"))} <= set(reported),
+            f"{lane}: optional skip lacks matching lane capabilities")
+    cases = {case["case_id"]: case for case in load_cases()}
+    seen = set()
+    for row in skips:
+        require(isinstance(row, dict) and set(row) == {"case_id", "transport", "code"}
+                and all(isinstance(value, str) for value in row.values()), "invalid tier-C skip record")
+        key = (row["case_id"], row["transport"])
+        case = cases.get(key[0])
+        require(key not in seen and case and key[1] in case["transports"], f"invalid tier-C skip {key}")
+        seen.add(key)
+        capability = case.get("skip_when_capability_missing", {}).get(row["code"])
+        require(capability and capability not in declared and capability not in reported,
+                f"{key}: {row['code']} is not a declared absent capability on {lane}")
 
 
 def contract_baselines(cases):
@@ -4401,6 +4433,7 @@ def _run_lane(args, output):
         if case["case_id"] in release_ids:
             case["test_id"] = release_ids[case["case_id"]]
     rows, descriptors, fixture_runs, selected_case_ids = [], None, {}, set()
+    check_coverage = args.coverage_report or not (args.contract_only or args.case or args.alias_contracts_only)
     timeout_calibrations = {}
     output.update({"checkout_sha": checkout_sha,
                    "binary_source_sha": args.binary_source_sha or (checkout_sha if built_here else None),
@@ -4523,9 +4556,17 @@ def _run_lane(args, output):
                     "name": "oracle_set_session_level", "arguments": {"action": "drop"}}))
                 require(dropped.get("structuredContent", {}).get("session", {}).get("current_level") == "READ_ONLY",
                         "could not return to READ_ONLY after discovery")
-                generated_aliases = aliases.generated_cases(sys.modules[__name__], discovered,
-                    json.loads(subprocess.check_output([str(binary), "--json", "robot-docs", "tools"], text=True)),
-                    expanded_family, args.lane, fixture_id, transport) if fixture_id and not args.contract_only else []
+                generated_aliases = []
+                if check_coverage or (fixture_id and not args.contract_only):
+                    document = json.loads(subprocess.check_output(
+                        [str(binary), "--json", "robot-docs", "tools"], text=True))
+                    index = aliases.registry_index(sys.modules[__name__], discovered, document)
+                    if check_coverage:
+                        verify_coverage({name: index.get(name, {}) for name in discovered}, family_cases,
+                                        base / "coverage.json" if args.coverage_report else None)
+                    if fixture_id and not args.contract_only:
+                        generated_aliases = aliases.generated_cases(sys.modules[__name__], index,
+                            expanded_family, args.lane, fixture_id, transport)
                 generated_cases = generated_aliases + list(generic_contract_cases(
                     discovered, args.lane, contract_baselines(expanded_family)))
                 available_here = {case["case_id"] for case in expanded_family + generated_cases}
@@ -4664,15 +4705,9 @@ def _run_lane(args, output):
         persist_run_results(base, output)
         failed = [row["case_id"] for row in rows if row["verdict"] not in {"pass", "skip"}]
         require(verdict != "fail", f"red W4 cases: {', '.join(failed[:12])} ({len(failed)} total)")
-        if args.coverage_report:
-            (base / "coverage.json").write_text(json.dumps(
-                coverage_status(descriptors, family_cases), indent=2, sort_keys=True) + "\n")
         if not args.contract_only and not args.case and not args.alias_contracts_only and shard is None:
             for transport in selected_transports(args):
                 enforce_manifest(results_path, args.lane, transport, capabilities)
-        if ((not args.contract_only and not args.case and not args.alias_contracts_only)
-                or args.coverage_report):
-            verify_coverage(descriptors, family_cases)
         print(compact({"lane": args.lane, "registry_count": len(descriptors),
                        "cases": len(rows), "verdict": verdict, "results": str(results_path)}))
     finally:
@@ -6382,6 +6417,13 @@ def selftest():
     rejected("goldens_not_exactly_two", lambda: verify_expect_shape(
         {"goldens": ["issue49-cancel-read.free23.json"]}))
     rejected("missing_positive_case", lambda: verify_coverage({"oracle_query": {}}, []))
+    rejected("uncovered_canonical_without_prefix", lambda: verify_coverage({"new_tool": {}}, []))
+    api = sys.modules[__name__]
+    descriptors = {"query": {}, "oracle_capabilities": {}}
+    document = {"ok": True, "tools": [{"name": "query", "argument_aliases": [], "alias_of": None}]}
+    aliases.registry_index(api, descriptors, document)
+    rejected("unregistered_served_tool", lambda: aliases.registry_index(
+        api, {**descriptors, "planted_unregistered": {}}, document))
     manifest_enforcement_integration()
     left, right = [], []
     pool = BarrierPool()

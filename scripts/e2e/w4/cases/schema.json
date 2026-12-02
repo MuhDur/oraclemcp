@@ -8,6 +8,7 @@
     "additionalProperties": false,
     "required": ["case_id", "tool", "level", "transports", "requires", "setup", "call", "expect", "db_reread", "audit_expect", "on_unsupported"],
     "properties": {
+      "skip_when_capability_missing": {"type": "object", "additionalProperties": {"type": "string"}},
       "case_id": {"type": "string", "pattern": "^(w4|rel012)_([a-z0-9_]+)$"},
       "tool": {"type": "string", "minLength": 1},
       "test_id": {"type": "string", "pattern": "^w4_[a-z0-9_]+$"},

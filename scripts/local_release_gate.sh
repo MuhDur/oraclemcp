@@ -34,8 +34,10 @@ Options:
                    With --dry-run, runs the lane's offline --selftest instead
   --w4-tier-c      also run the XE18, XE21, and FREE 23ai W4 release runner
                    (scripts/rig/tier_c.sh) for the checked-out release SHA;
-                   its signed-off summary is consumed fail-closed here
-  --commit-proof   write the sanitized synthetic proof under tests/artifacts/local_gate
+                   embed its validated summary in the release proof
+  --commit-proof   write the sanitized proof under tests/artifacts/local_gate;
+                   consume target/e2e/tier_c/<full SHA>/summary.json from the
+                   RC rehearsal, or use --w4-tier-c to produce it locally
   --proof-dir DIR  override the synthetic proof output directory
 USAGE
   e2e_usage_common
@@ -105,12 +107,14 @@ proof_scan() {
 write_synthetic_proof() {
   local out="$1"
   local source_sha="$2"
+  local w4="$3"
   local created_at
   created_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
   mkdir -p "$(dirname "$out")"
   jq -n \
     --arg created_at "$created_at" \
     --arg source_sha "$source_sha" \
+    --argjson w4 "$w4" \
     '{
       schema_version: 1,
       gate: "D3.2 local pre-tag release gate",
@@ -134,7 +138,7 @@ write_synthetic_proof() {
           ]
         }
       ]
-    }' >"$out"
+    } + (if $w4 != null then {tested_candidate_sha: $w4.sha, tier_c: {w4: $w4}} else {} end)' >"$out"
   proof_scan "$out"
   e2e_log_event "proof_written" "assert" "pass" 0 "$out"
   echo "local-release-gate proof: $out"
@@ -144,6 +148,13 @@ need git
 need jq
 
 source_sha="${ORACLEMCP_LOCAL_GATE_SHA:-$(git rev-parse --short=12 HEAD)}"
+candidate_sha="$(git rev-parse HEAD)"
+if [ "$commit_proof" = true ] || [ "$run_w4_tier_c" = true ]; then
+  [ "$(git rev-parse --verify "$source_sha^{commit}")" = "$candidate_sha" ] ||
+    e2e_finish_fail "release proof must name the checked-out candidate SHA"
+fi
+tier_c_summary="$ROOT/target/e2e/tier_c/$candidate_sha/summary.json"
+w4=null
 if [ -z "$proof_dir" ]; then
   if [ "$commit_proof" = true ]; then
     proof_dir="$ROOT/tests/artifacts/local_gate"
@@ -157,12 +168,6 @@ e2e_log_event "scenario_start" "setup" "running" 0 "D3.2 local pre-tag gate: syn
 
 if ! e2e_run_cargo_capped "act" test -p oraclemcp-core --test oci_tcps_e2e profile_wallet_and_iam_token_reach_local_tcps_terminator -- --nocapture; then
   e2e_finish_fail "synthetic OCI/TCPS proof failed"
-fi
-
-if [ "$E2E_DRY_RUN" = "1" ]; then
-  e2e_log_event "proof_dry_run" "assert" "skipped" 0 "$proof_path"
-else
-  write_synthetic_proof "$proof_path" "$source_sha"
 fi
 
 if [ "$run_real_adb" = true ]; then
@@ -193,26 +198,34 @@ else
 fi
 
 if [ "$run_w4_tier_c" = true ]; then
-  tier_c_args=(--sha "$source_sha")
+  tier_c_args=(--sha "$candidate_sha")
   [ "$E2E_DRY_RUN" = "1" ] && tier_c_args+=(--dry-run)
   if ! e2e_run_command "act" bash scripts/rig/tier_c.sh "${tier_c_args[@]}"; then
     e2e_finish_fail "tier-C W4 runner failed"
   fi
-  tier_c_summary="$ROOT/target/e2e/tier_c/$(git rev-parse HEAD)/summary.json"
   if [ "$E2E_DRY_RUN" = "1" ]; then
     e2e_run_command "assert" bash scripts/rig/tier_c.sh --selftest
     e2e_log_event "w4_tier_c_dry_run" "assert" "skipped" 0 "$tier_c_summary"
-  elif ! bash scripts/rig/tier_c.sh --check "$tier_c_summary" --sha "$(git rev-parse HEAD)"; then
-    e2e_finish_fail "tier-C W4 summary does not prove XE 18, XE 21 and FREE 23ai passed for this clean SHA: $tier_c_summary"
-  else
-    e2e_log_event "w4_tier_c_consumed" "assert" "pass" 0 "$tier_c_summary"
   fi
-else
+elif [ "$commit_proof" != true ]; then
   e2e_log_event "w4_tier_c_deferred" "assert" "skipped" 0 "tier-C W4 runner runs only with --w4-tier-c (release candidate SHA)"
 fi
 
+if [ "$E2E_DRY_RUN" = 1 ]; then
+  e2e_log_event "proof_dry_run" "assert" "skipped" 0 "$proof_path"
+else
+  if [ "$run_w4_tier_c" = true ] || [ "$commit_proof" = true ]; then
+    [ "$(git rev-parse HEAD)" = "$candidate_sha" ] || e2e_finish_fail "release candidate changed"
+    w4="$(bash scripts/rig/tier_c.sh --check "$tier_c_summary" --sha "$candidate_sha")" ||
+      e2e_finish_fail "missing or failed tier-C W4 summary for $candidate_sha"
+    e2e_log_event "w4_tier_c_consumed" "assert" "pass" 0 "$tier_c_summary"
+  fi
+  write_synthetic_proof "$proof_path" "$source_sha" "$w4"
+fi
+
 if [ "$commit_proof" = true ] && [ "$E2E_DRY_RUN" != "1" ]; then
-  bash "$ROOT/scripts/local_release_gate_check.sh" --proof "$proof_path" --source-sha "$source_sha" --require
+  RELEASE_REQUIRE_LOCAL_GATE=true bash "$ROOT/scripts/local_release_gate_check.sh" \
+    --proof "$proof_path" --source-sha "$source_sha" --require
 fi
 
 e2e_finish_pass

@@ -18,6 +18,10 @@ on:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
+      candidate_sha:
+        description: "Full candidate commit SHA, required for the full tier-C rehearsal."
+        type: string
+        required: false
       artifact_rehearsal:
         description: "Build, measure and execute the seven archives and local release image on a candidate branch."
         type: boolean
@@ -251,10 +255,16 @@ jobs:
     needs: web-build
     runs-on: ubuntu-latest
     timeout-minutes: 150
+    env:
+      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Require the selected release candidate
+        run: |
+          test "$CANDIDATE_SHA" = "$GITHUB_SHA"
+          test "$CANDIDATE_SHA" = "$(git rev-parse HEAD)"
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           name: oraclemcp-dashboard-dist
@@ -276,10 +286,8 @@ jobs:
           python3 -m pip install --disable-pip-version-check --no-index \
             --find-links "$wheelhouse" --require-hashes \
             -r containers/python-oracledb-requirements.lock
-      # The client snippet proofs run against the release binary.
-      - run: cargo build --release -p oraclemcp --bin oraclemcp --features dashboard-bundle
       - name: Tier-C W4 on XE 18, XE 21 and FREE 23ai
-        run: bash scripts/rig/tier_c.sh --sha "$GITHUB_SHA"
+        run: bash scripts/rig/tier_c.sh --sha "$CANDIDATE_SHA"
       - name: Verify the tier-C summary
         run: bash scripts/rig/tier_c.sh --check "target/e2e/tier_c/$GITHUB_SHA/summary.json" --sha "$GITHUB_SHA"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

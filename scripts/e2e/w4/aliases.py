@@ -724,6 +724,10 @@ def registry_index(api, descriptors, document):
     rows = document["tools"]
     api.require(len({row["name"] for row in rows}) == len(rows), "duplicate robot-docs tool")
     index = {row["name"]: row for row in rows}
+    # The MCP server itself supplies oracle_capabilities in addition to the
+    # dispatch registry. The base fixture has no operator-defined tools.
+    unexpected = set(descriptors) - index.keys() - {"oracle_capabilities"}
+    api.require(not unexpected, f"unregistered tools in tools/list: {sorted(unexpected)}")
     for name, row in index.items():
         api.require(name in descriptors, f"documented tool absent from tools/list: {name}")
         schema = descriptors[name].get("inputSchema", {})
@@ -867,8 +871,7 @@ def _argument_target(api, prototype, canonical, invoked, field, rule):
     return target, position
 
 
-def generated_cases(api, descriptors, document, family, lane, fixture_id, transport):
-    index = registry_index(api, descriptors, document)
+def generated_cases(api, index, family, lane, fixture_id, transport):
     rules = api.expand_case(load_rules(api), fixture_id, transport, lane)
     sources = {case["case_id"]: case for case in family}
     generated = []

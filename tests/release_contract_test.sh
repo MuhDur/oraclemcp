@@ -181,6 +181,45 @@ record_dev_pin_case() {
     --argjson exit "$status" '{case:$case,expected:$expected,actual:$actual,exit:$exit}' >>"$dev_pin_log"
 }
 
+# A tag consumes the W4 result for the tested commit, including when the proof
+# is added in its direct child. Exercise the same projection the release writer embeds.
+w4_fixture="$(new_dev_pin_fixture w4-candidate)"
+mkdir -p "$w4_fixture/scripts/rig" "$w4_fixture/scripts/e2e"
+ln -s "$ROOT/scripts/e2e/w4" "$w4_fixture/scripts/e2e/w4"
+cp "$ROOT/scripts/rig/tier_c.sh" "$w4_fixture/scripts/rig/"
+cp "$ROOT/scripts/local_release_gate.sh" "$w4_fixture/scripts/"
+cp "$ROOT/scripts/e2e/lib.sh" "$w4_fixture/scripts/e2e/"
+# This contract exercises proof assembly. Supply the unrelated TCPS check's
+# success at its command boundary; the original TCPS test runs in its own gate.
+cat >>"$w4_fixture/scripts/e2e/lib.sh" <<'SH'
+e2e_run_cargo_capped() {
+  test "$*" = "act test -p oraclemcp-core --test oci_tcps_e2e profile_wallet_and_iam_token_reach_local_tcps_terminator -- --nocapture"
+}
+SH
+candidate="$(git -C "$w4_fixture" rev-parse HEAD)"
+short_candidate="$(git -C "$w4_fixture" rev-parse --short=12 HEAD)"
+w4_proof="$w4_fixture/tests/artifacts/local_gate/results-$short_candidate.json"
+producer=(env -u ORACLEMCP_LOCAL_GATE_SHA E2E_DRY_RUN=0 bash "$w4_fixture/scripts/local_release_gate.sh" --commit-proof)
+assert_fails_with 'missing or failed tier-C W4 summary' "${producer[@]}"
+[ ! -e "$w4_proof" ] || fail "proof was written before W4 passed"
+bash "$w4_fixture/scripts/rig/tier_c.sh" --selftest
+mkdir -p "$w4_fixture/target/e2e/tier_c/$candidate"
+jq --arg sha "$candidate" '.sha = $sha' "$w4_fixture/target/e2e/tier_c/selftest/optional.json" \
+  >"$w4_fixture/target/e2e/tier_c/$candidate/summary.json"
+"${producer[@]}"
+jq -e '.tier_c.w4.lanes[0].optional_skips[0].code == "AWR_LICENSE_NOT_ATTESTED"' "$w4_proof" >/dev/null
+tag_check=(env GITHUB_REF_TYPE=tag bash "$w4_fixture/scripts/local_release_gate_check.sh")
+"${tag_check[@]}"
+git -C "$w4_fixture" add -- "tests/artifacts/local_gate/results-$short_candidate.json"
+git -C "$w4_fixture" -c user.name=release-contract -c user.email=release-contract.invalid commit -qm proof
+"${tag_check[@]}"
+for fault in 'del(.tier_c.w4)' '.tested_candidate_sha = ("a" * 40)' '.tier_c.w4.sha = ("b" * 40)' \
+    '.tier_c.w4.lanes[1].verdict = "fail"' 'del(.tier_c.w4.lanes[1])' \
+    '.tier_c.w4.lanes[0].optional_skips[0].code = "AWR_NO_SNAPSHOTS"'; do
+  jq "$fault" "$w4_proof" >"$w4_fixture/short-proof.json"
+  assert_fails_with 'lacks passing tier-C W4' "${tag_check[@]}" --proof "$w4_fixture/short-proof.json" --source-sha "$short_candidate"
+done
+
 run_dev_pin_case() {
   local fixture="$1" case_name="$2" expected="$3" mode="$4" needle="$5"
   shift 5

@@ -203,6 +203,19 @@ schema_version="$(jq -r '.schema_version // empty' "$proof")"
 json_sha="$(jq -r '.source_sha // empty' "$proof")"
 [ "$json_sha" = "$source_sha" ] || fail "$proof source_sha '$json_sha' does not match expected '$source_sha'"
 
+if [ "$tag_context" = true ] || [ "${RELEASE_REQUIRE_LOCAL_GATE:-false}" = true ] ||
+    jq -e 'has("tier_c") or has("tested_candidate_sha")' "$proof" >/dev/null; then
+  candidate_sha="$(git rev-parse --verify "$source_sha^{commit}")" || fail "unknown release candidate"
+  if [ "$candidate_sha" != "$(git rev-parse HEAD)" ]; then
+    if [ "$candidate_sha" != "$(git rev-parse --verify HEAD^)" ] ||
+        ! git diff --quiet "$candidate_sha" HEAD -- . ':(exclude)tests/artifacts/local_gate/**'; then
+      fail "release proof must name HEAD or the parent of an evidence-only commit"
+    fi
+  fi
+  bash "$ROOT/scripts/rig/tier_c.sh" --check-release-proof "$proof" --sha "$candidate_sha" >/dev/null ||
+    fail "release proof lacks passing tier-C W4 results for $candidate_sha"
+fi
+
 server_subject="$(jq -r '.confidentiality.server_certificate_subject // empty' "$proof")"
 [ "$server_subject" = "CN=oracle-test.invalid" ] || fail "$proof must use only CN=oracle-test.invalid"
 
