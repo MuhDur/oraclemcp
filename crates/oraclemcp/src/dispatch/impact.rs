@@ -1770,7 +1770,7 @@ impl<'a> SqlPrefix<'a> {
 
     fn quoted_identifier(&mut self) -> Result<RawNamePart, UnavailableReason> {
         self.position += 1;
-        let mut value = String::new();
+        let mut value = Vec::new();
         loop {
             let Some(byte) = self.source.get(self.position).copied() else {
                 return Err(UnavailableReason::UnsupportedDmlShape);
@@ -1778,12 +1778,15 @@ impl<'a> SqlPrefix<'a> {
             self.position += 1;
             match byte {
                 b'"' if self.source.get(self.position) == Some(&b'"') => {
-                    value.push('"');
+                    value.push(b'"');
                     self.position += 1;
                 }
-                b'"' => return Ok(RawNamePart::quoted(value)),
-                byte if byte.is_ascii() => value.push(char::from(byte)),
-                _ => return Err(UnavailableReason::UnsupportedDmlShape),
+                b'"' => {
+                    let name = String::from_utf8(value)
+                        .map_err(|_| UnavailableReason::UnsupportedDmlShape)?;
+                    return Ok(RawNamePart::quoted(name));
+                }
+                byte => value.push(byte),
             }
         }
     }

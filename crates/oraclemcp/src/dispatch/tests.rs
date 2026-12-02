@@ -3247,6 +3247,7 @@ type ImpactCatalogReads = std::collections::BTreeMap<&'static str, Result<Vec<Or
 
 struct ExecState {
     conditional_ddl_server_version: Mutex<Option<String>>,
+    create_target_dba_binds: Mutex<Vec<Vec<OracleBind>>>,
     impact_schema_epoch: AtomicUsize,
     impact_catalog_reads: Mutex<ImpactCatalogReads>,
     mutation_catalog_unreadable: AtomicBool,
@@ -3287,6 +3288,7 @@ impl Default for ExecState {
     fn default() -> Self {
         Self {
             conditional_ddl_server_version: Mutex::default(),
+            create_target_dba_binds: Mutex::default(),
             impact_schema_epoch: Default::default(),
             impact_catalog_reads: Default::default(),
             mutation_catalog_unreadable: Default::default(),
@@ -3732,6 +3734,13 @@ impl OracleConnection for ExecRecordingMock {
             .push(sql.to_owned());
         if self.state.wire_lost.load(Ordering::SeqCst) {
             return Err(killed_wire());
+        }
+        if sql == CatalogQueryId::CreateTargetDbaObject.spec().sql {
+            self.state
+                .create_target_dba_binds
+                .lock()
+                .unwrap()
+                .push(binds.to_vec());
         }
         if let Some(result) = self.state.impact_catalog_reads.lock().unwrap().get(sql) {
             return result.clone();
@@ -20421,6 +20430,60 @@ fn conditional_ddl_named_indexes_bind_the_index_on_preview_and_apply() {
                 "{sql}"
             );
         }
+    }
+}
+
+#[test]
+fn conditional_ddl_quoted_multibyte_index_preserves_dictionary_binds() {
+    for (owner, name) in [("Elsewhere", "Café"), ("Équipe", "Cafe\u{301}")] {
+        let sql =
+            format!(r#"CREATE UNIQUE INDEX IF NOT EXISTS "{owner}"."{name}" ON "{owner}"."T" (N)"#);
+        let (state, dispatcher) = absent_create_dispatcher();
+        *state.conditional_ddl_server_version.lock().unwrap() = Some("23.4.0.0.0".into());
+        let check_dictionary_binds = || {
+            let reads = std::mem::take(&mut *state.create_target_dba_binds.lock().unwrap());
+            assert!(!reads.is_empty(), "expected an authoritative index lookup");
+            for binds in reads {
+                assert_eq!(
+                    binds,
+                    [
+                        OracleBind::from(owner),
+                        OracleBind::from(name),
+                        OracleBind::from("INDEX")
+                    ]
+                );
+            }
+        };
+        let preview = dispatcher
+            .dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}))
+            .unwrap();
+        check_dictionary_binds();
+        let objects = preview["impact"]["binding"]["decisive"]["objects"]["value"]
+            .as_array()
+            .unwrap();
+        assert_eq!(objects.len(), 1);
+        let identity: Value =
+            serde_json::from_str(objects[0]["identity"]["value"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            identity,
+            json!({"owner":owner,"name":name,"object_type":"INDEX","absent":true})
+        );
+        assert!(executed_statements(&state).is_empty());
+        let token = preview["execute_confirmation"]["confirm"].as_str().unwrap();
+        dispatcher
+            .dispatch(
+                "oracle_execute",
+                json!({"sql":sql,"commit":true,"confirm":token}),
+            )
+            .unwrap();
+        check_dictionary_binds();
+        assert_eq!(
+            executed_statements(&state)
+                .iter()
+                .filter(|sent| sent.ends_with(&sql))
+                .count(),
+            1
+        );
     }
 }
 
