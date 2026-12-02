@@ -3245,6 +3245,7 @@ impl OracleConnection for PingFailingMock {
 type ImpactCatalogReads = std::collections::BTreeMap<&'static str, Result<Vec<OracleRow>, DbError>>;
 
 struct ExecState {
+    conditional_ddl_server_version: Mutex<Option<String>>,
     impact_schema_epoch: AtomicUsize,
     impact_catalog_reads: Mutex<ImpactCatalogReads>,
     mutation_catalog_unreadable: AtomicBool,
@@ -3284,6 +3285,7 @@ struct ExecState {
 impl Default for ExecState {
     fn default() -> Self {
         Self {
+            conditional_ddl_server_version: Mutex::default(),
             impact_schema_epoch: Default::default(),
             impact_catalog_reads: Default::default(),
             mutation_catalog_unreadable: Default::default(),
@@ -3698,6 +3700,12 @@ impl OracleConnection for ExecRecordingMock {
             db_unique_name: Some("ORCL23A".to_owned()),
             service_name: Some("freepdb1".to_owned()),
             instance_name: Some("free".to_owned()),
+            server_version: self
+                .state
+                .conditional_ddl_server_version
+                .lock()
+                .unwrap()
+                .clone(),
             current_schema: Some("APP".to_owned()),
             session_user: Some("APP".to_owned()),
             current_user: Some("APP".to_owned()),
@@ -20329,56 +20337,40 @@ fn create_absent_target_mints_and_applies_with_bound_identity() {
 }
 
 #[test]
-fn conditional_create_preserves_catalog_identity_and_dispatch_refusal() {
+fn conditional_ddl_create_binds_exact_identity_and_executes_original_sql() {
     let sql = "CREATE TABLE IF /* condition */ NOT EXISTS other.\"Inventory\" (N NUMBER)";
-    let (recorded, dispatcher) = absent_create_dispatcher();
+    let (state, dispatcher) = absent_create_dispatcher();
+    *state.conditional_ddl_server_version.lock().unwrap() = Some("23.26.2.0.0".into());
     let preview = dispatcher
         .dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}))
         .unwrap();
-    assert_eq!(preview["gate_decision"], "blocked");
-    assert!(preview["execute_confirmation"].is_null());
+    let objects = preview["impact"]["binding"]["decisive"]["objects"]["value"]
+        .as_array()
+        .unwrap();
+    assert_eq!(objects.len(), 1);
+    let identity: Value =
+        serde_json::from_str(objects[0]["identity"]["value"].as_str().unwrap()).unwrap();
     assert_eq!(
-        preview["impact"]["binding"]["decisive"]["objects"],
-        json!({"status":"unavailable","reason":"not_collected"})
+        identity,
+        json!({"owner":"OTHER","name":"Inventory","object_type":"TABLE","absent":true})
     );
-    assert!(executed_statements(&recorded).is_empty());
-
-    oraclemcp_core::block_on_lane_bridge(async {
-        let cx = Cx::current().unwrap();
-        let state = dispatcher.state.lock(&cx).await.unwrap();
-        let dispatch_context = DispatchContext::default();
-        let binding = grant_binding_for_context(&state, dispatch_context);
-        let context = impact_grants::FactProbeContext {
-            cx: &cx,
-            conn: state.conn.as_ref(),
-            binding: &binding,
-            generations: impact_grants::impact_generations(&state, dispatch_context),
-            policy: None,
-            policy_provider: None,
-            current_schema: Some("APP"),
-            scoped_grants: &state.scoped_grants,
-            active_profile: state.active_profile.as_deref(),
-            is_preview: true,
-            dependency_budget: DEFAULT_REQUEST_TIMEOUT,
-            require_impact: false,
-            named_target: None,
-            quarantine: &dispatcher.quarantine,
-        };
-        let impact =
-            impact_grants::BoundImpact::capture(context, sql, "envelope", &[], None, None, None)
-                .await
-                .unwrap();
-        let facts = serde_json::to_value(impact.binding.decisive.objects).unwrap();
-        let objects = facts["value"].as_array().unwrap();
-        assert_eq!(objects.len(), 1);
-        let identity: Value =
-            serde_json::from_str(objects[0]["identity"]["value"].as_str().unwrap()).unwrap();
-        assert_eq!(
-            identity,
-            json!({"owner":"OTHER","name":"Inventory","object_type":"TABLE","absent":true})
-        );
-    });
-    let reads = recorded.queried.lock().unwrap();
+    assert!(executed_statements(&state).is_empty());
+    let token = preview["execute_confirmation"]["confirm"].as_str().unwrap();
+    let applied = dispatcher
+        .dispatch(
+            "oracle_execute",
+            json!({"sql":sql,"commit":true,"confirm":token}),
+        )
+        .unwrap();
+    assert_eq!(applied["committed"], true);
+    assert_eq!(
+        executed_statements(&state)
+            .iter()
+            .filter(|sent| sent.contains(sql))
+            .count(),
+        1
+    );
+    let reads = state.queried.lock().unwrap();
     assert!(
         reads
             .iter()
@@ -20389,6 +20381,126 @@ fn conditional_create_preserves_catalog_identity_and_dispatch_refusal() {
             .iter()
             .any(|q| q == CatalogQueryId::CreateTargetUserObject.spec().sql)
     );
+}
+
+#[test]
+fn conditional_ddl_view_preserves_compile_proof_and_named_identity() {
+    let sql = "CREATE VIEW IF NOT EXISTS OTHER.NEW_V AS SELECT 1 N FROM SYS.DUAL";
+    let (state, dispatcher) = absent_create_dispatcher();
+    *state.conditional_ddl_server_version.lock().unwrap() = Some("23.4.0.0.0".into());
+    let result = dispatcher.dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}));
+    #[cfg(feature = "plsql-intelligence")]
+    {
+        let preview = result.unwrap();
+        let decisive = &preview["impact"]["binding"]["decisive"];
+        assert_eq!(
+            decisive["compile_parse_closure_digest"]["status"],
+            "computed"
+        );
+        let identity: Value = serde_json::from_str(
+            decisive["objects"]["value"][0]["identity"]["value"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            identity,
+            json!({"owner":"OTHER","name":"NEW_V","object_type":"VIEW","absent":true})
+        );
+        assert!(preview["execute_confirmation"]["confirm"].is_string());
+    }
+    #[cfg(not(feature = "plsql-intelligence"))]
+    assert_engine_free_compile_error(
+        &result.expect_err("the static SELECT requires compile proof"),
+    );
+    assert!(executed_statements(&state).is_empty());
+}
+
+#[test]
+fn conditional_ddl_drop_binds_and_rechecks_the_named_existing_table() {
+    let sql = "DROP TABLE IF EXISTS other.\"Inventory\"";
+    let state = Arc::new(ExecState::default());
+    let dispatcher = OracleDispatcher::new_with_profile_level(
+        Box::new(ExecRecordingMock::new(Arc::clone(&state))),
+        Some("dev".into()),
+        ddl_level(),
+    );
+    *state.conditional_ddl_server_version.lock().unwrap() = Some("23.0.0.0.0".into());
+    let preview = dispatcher
+        .dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}))
+        .unwrap();
+    let objects = preview["impact"]["binding"]["decisive"]["objects"]["value"]
+        .as_array()
+        .unwrap();
+    assert_eq!(objects.len(), 1);
+    let identity: Value =
+        serde_json::from_str(objects[0]["identity"]["value"].as_str().unwrap()).unwrap();
+    assert_eq!(identity[0], "OTHER");
+    assert_eq!(identity[1], "Inventory");
+    assert_eq!(identity[2], "TABLE");
+    assert!(identity[3].as_u64().unwrap() > 0);
+    let token = preview["execute_confirmation"]["confirm"].as_str().unwrap();
+    assert!(executed_statements(&state).is_empty());
+    let applied = dispatcher
+        .dispatch(
+            "oracle_execute",
+            json!({"sql":sql,"commit":true,"confirm":token}),
+        )
+        .unwrap();
+    assert_eq!(applied["committed"], true);
+    assert_eq!(
+        executed_statements(&state)
+            .iter()
+            .filter(|sent| sent.contains(sql))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn conditional_ddl_requires_supported_server_on_preview_and_apply() {
+    let sql = "CREATE TABLE IF NOT EXISTS other.inventory (N NUMBER)";
+    for version in [
+        None,
+        Some("19.24.0.0.0"),
+        Some("21.3.0.0.0"),
+        Some("unknown"),
+        Some("23oops"),
+    ] {
+        let (state, dispatcher) = absent_create_dispatcher();
+        *state.conditional_ddl_server_version.lock().unwrap() = version.map(str::to_owned);
+        let err = dispatcher
+            .dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}))
+            .expect_err("unproven server version");
+        assert_eq!(err.error_class, ErrorClass::RuntimeStateRequired);
+        assert!(
+            serde_json::to_value(err)
+                .unwrap()
+                .to_string()
+                .contains("conditional_ddl_requires_23ai")
+        );
+        assert!(executed_statements(&state).is_empty());
+        assert_eq!(state.commits.load(Ordering::SeqCst), 0);
+    }
+    let (state, dispatcher) = absent_create_dispatcher();
+    *state.conditional_ddl_server_version.lock().unwrap() = Some("Oracle Database 23ai".into());
+    let preview = dispatcher
+        .dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}))
+        .unwrap();
+    let token = preview["execute_confirmation"]["confirm"].as_str().unwrap();
+    *state.conditional_ddl_server_version.lock().unwrap() = Some("21.3.0".into());
+    let error = dispatcher
+        .dispatch(
+            "oracle_execute",
+            json!({"sql":sql,"commit":true,"confirm":token}),
+        )
+        .expect_err("recheck the server on apply");
+    assert_eq!(
+        error.statement_outcome,
+        Some(oraclemcp_error::StatementOutcome::NotStarted)
+    );
+    assert!(executed_statements(&state).is_empty());
+    assert_eq!(state.commits.load(Ordering::SeqCst), 0);
 }
 
 #[test]

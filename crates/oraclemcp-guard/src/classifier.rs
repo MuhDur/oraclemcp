@@ -53,6 +53,7 @@ use sqlparser::tokenizer::{Token, Tokenizer};
 
 use oraclemcp_error::ReasonCategory;
 
+pub use crate::classifier_grammar::conditional_ddl_analysis_sql;
 use crate::classifier_grammar::normalize_vector_embedding_for_parser;
 use crate::edition_lifecycle::{EditionLifecycleParse, parse_edition_lifecycle_sql};
 use crate::enforcement::alter_session_policy;
@@ -1319,6 +1320,16 @@ pub struct BatchShape {
 /// never counted because they are inside a single string/identifier token.
 #[must_use]
 pub fn analyze_batch(sql: &str) -> BatchShape {
+    if let Some(analysis) = conditional_ddl_analysis_sql(sql) {
+        let shape = analyze_batch_inner(&analysis);
+        if shape.balanced && shape.statement_count == 1 {
+            return shape;
+        }
+    }
+    analyze_batch_inner(sql)
+}
+
+fn analyze_batch_inner(sql: &str) -> BatchShape {
     let dialect = OracleDialect {};
     let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize() else {
         // Tokenization failure (e.g. an unterminated literal) is fail-closed:
@@ -4487,6 +4498,16 @@ impl Classifier {
     /// attached. Keeping this private makes it impossible for callers to obtain
     /// an enforced decision without the certificate from the same call.
     fn classify_raw(&self, sql: &str, verified_local_vector_embedding: bool) -> GuardDecision {
+        let analysis = conditional_ddl_analysis_sql(sql);
+        let original = sql;
+        let sql = analysis.as_deref().unwrap_or(sql);
+        if analysis.is_some() && analyze_batch_inner(sql).statement_count != 1 {
+            return forbidden_decision("conditional DDL requires one statement".into())
+                .categorized(
+                    ReasonCategory::MultiStatementBatch,
+                    Some("conditional DDL".into()),
+                );
+        }
         let trimmed = sql.trim();
         if trimmed.is_empty() {
             return GuardDecision {
@@ -4676,7 +4697,23 @@ impl Classifier {
 
         let has_sequence_nextval = !sequence_nextval_refs(sql).is_empty();
 
-        match stage_a(sql, &self.config) {
+        // Never inherit an exact allow-list entry from a parser projection.
+        // Operator block patterns apply to both spellings of a conditional DDL.
+        let stage = if analysis.is_some() {
+            if let Some(pattern) = self
+                .config
+                .block_patterns
+                .iter()
+                .find(|p| p.is_match(original) || p.is_match(sql))
+            {
+                StageA::BlockListed(pattern.as_str().to_owned())
+            } else {
+                stage_a(sql, &ClassifierConfig::default())
+            }
+        } else {
+            stage_a(sql, &self.config)
+        };
+        match stage {
             // A human's exact-statement allow-list can never turn a governed
             // edition create/drop into a READ_ONLY statement. These operations
             // must retain their normal DDL floor and dispatcher preflight.
@@ -7643,6 +7680,92 @@ mod tests {
             ),
             None,
             "control-flow segments are intentionally not flattened into bare SQL"
+        );
+    }
+
+    #[test]
+    fn conditional_ddl_matches_unconditional_effect_and_keeps_original_certificate() {
+        for (head, target_and_body) in [
+            ("CREATE TABLE", "APP.T (N NUMBER)"),
+            ("DROP TABLE", "\"MiX\".\"a.b\" PURGE"),
+            ("ALTER TABLE", "APP.T ADD (N NUMBER)"),
+            ("CREATE UNIQUE INDEX", "APP.I ON APP.T (N)"),
+            ("DROP MATERIALIZED VIEW", "APP.MV"),
+            ("CREATE VIEW", "APP.V AS SELECT 1 N FROM DUAL"),
+            ("CREATE PACKAGE", "APP.P AS PROCEDURE X; END P;"),
+            (
+                "CREATE PACKAGE BODY",
+                "APP.P AS PROCEDURE X IS BEGIN NULL; END; END P;",
+            ),
+            ("CREATE SEQUENCE", "APP.S START WITH 1"),
+            ("DROP SYNONYM", "APP.S"),
+            ("ALTER PROCEDURE", "APP.P COMPILE"),
+            ("DROP USER", "USR"),
+        ] {
+            let modifier = if head.starts_with("CREATE") {
+                "IF NOT EXISTS"
+            } else {
+                "IF EXISTS"
+            };
+            let plain = format!("{head} {target_and_body}");
+            let qualified = format!("{head} {modifier} {target_and_body}");
+            let expected = classify(&plain);
+            assert!(
+                expected
+                    .required_level
+                    .is_some_and(|level| level >= OperatingLevel::Ddl),
+                "{plain}: {expected:?}"
+            );
+            let actual = classify(&qualified);
+            assert_eq!(actual, expected, "{qualified}");
+            assert_ne!(
+                actual.verdict_certificate().stmt_digest,
+                expected.verdict_certificate().stmt_digest
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_ddl_only_changes_the_named_header() {
+        let sql = "/* λ */ CrEaTe TABLE if /* λ */ nOt\nExIsTs \"If\".\"é\"\"x\" (n NUMBER DEFAULT 'IF NOT EXISTS')";
+        assert_eq!(
+            conditional_ddl_analysis_sql(sql).unwrap(),
+            "/* λ */ CrEaTe TABLE \"If\".\"é\"\"x\" (n NUMBER DEFAULT 'IF NOT EXISTS')"
+        );
+        for sql in [
+            "CREATE TABLE IF EXISTS t (n NUMBER)",
+            "DROP TABLE IF NOT EXISTS t",
+            "TRUNCATE TABLE IF EXISTS t",
+            "DROP TABLE IF EXISTS",
+            "DROP TABLE IF EXISTS app.t@r",
+            "CREATE OR REPLACE VIEW IF NOT EXISTS v AS SELECT 1 FROM dual",
+            "DROP EDITION IF EXISTS e",
+            "ALTER SESSION IF EXISTS s",
+            "ALTER TABLE IF EXISTS t MOVE",
+            "ALTER TABLE IF EXISTS t ADD PARTITION p",
+            "ALTER MATERIALIZED VIEW IF EXISTS mv COMPILE",
+            "BEGIN IF EXISTS THEN NULL; END;",
+            "CREATE TABLE t (n NUMBER); DROP TABLE IF EXISTS t",
+        ] {
+            assert!(conditional_ddl_analysis_sql(sql).is_none(), "{sql}");
+            assert_eq!(classify(sql).danger, DangerLevel::Forbidden, "{sql}");
+        }
+        assert_eq!(
+            classify("DROP TABLE IF EXISTS t; SELECT 1 FROM dual").danger,
+            DangerLevel::Forbidden
+        );
+        let sql = "DROP TABLE IF EXISTS APP.T";
+        for pattern in ["IF EXISTS", "^DROP TABLE APP[.]T$"] {
+            let classifier = Classifier::new(ClassifierConfig::new().with_block_pattern(pattern));
+            assert_eq!(
+                classifier.classify(sql).reason_category,
+                Some(ReasonCategory::BlockListed)
+            );
+        }
+        let classifier = Classifier::new(ClassifierConfig::new().with_allow("DROP TABLE APP.T"));
+        assert_eq!(
+            classifier.classify(sql).required_level,
+            Some(OperatingLevel::Ddl)
         );
     }
 

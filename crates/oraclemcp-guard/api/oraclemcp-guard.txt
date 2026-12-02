@@ -986,6 +986,7 @@ pub const oraclemcp_guard::classifier::VERDICT_CERTIFICATE_REGISTRY_GENERATION: 
 pub fn oraclemcp_guard::classifier::analyze_batch(&str) -> oraclemcp_guard::classifier::BatchShape
 pub fn oraclemcp_guard::classifier::builtin_only_virtual_column_expression(&str, &str) -> bool
 pub fn oraclemcp_guard::classifier::compile_static_sql_relations(&str) -> core::result::Result<alloc::vec::Vec<oraclemcp_guard::resolver::RawName>, oraclemcp_guard::PlanMismatch>
+pub fn oraclemcp_guard::classifier::conditional_ddl_analysis_sql(&str) -> core::option::Option<alloc::string::String>
 pub fn oraclemcp_guard::classifier::function_free_virtual_column_expression(&str) -> bool
 pub fn oraclemcp_guard::classifier::hard_parse_sql_routine_calls(&str) -> core::result::Result<alloc::vec::Vec<oraclemcp_guard::purity::ObjectRef>, oraclemcp_guard::PlanMismatch>
 pub fn oraclemcp_guard::classifier::hard_parse_user_calls(&str) -> core::result::Result<alloc::vec::Vec<oraclemcp_guard::purity::ObjectRef>, oraclemcp_guard::PlanMismatch>

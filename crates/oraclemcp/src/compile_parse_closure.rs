@@ -336,7 +336,8 @@ fn header(sql: &str) -> Result<Option<CompileHeader>, ErrorEnvelope> {
 }
 
 pub(crate) fn is_compile_ddl(sql: &str) -> Result<bool, ErrorEnvelope> {
-    header(sql).map(|header| header.is_some())
+    let analysis = oraclemcp_guard::classifier::conditional_ddl_analysis_sql(sql);
+    header(analysis.as_deref().unwrap_or(sql)).map(|header| header.is_some())
 }
 
 async fn current_schema(cx: &Cx, conn: &dyn OracleConnection) -> Result<String, ErrorEnvelope> {
@@ -533,6 +534,27 @@ async fn prepare_compile(
     prepare_compile_for_schema(cx, conn, sql, None, require_security_feature_evidence).await
 }
 
+fn conditional_ddl_version_supported(version: &str) -> bool {
+    let version = version.trim();
+    let release = if let Some(banner) = version.strip_prefix("Oracle Database ") {
+        let Some(first) = banner.split_whitespace().next() else {
+            return false;
+        };
+        first
+            .strip_suffix("ai")
+            .or_else(|| first.strip_suffix('c'))
+            .unwrap_or(first)
+    } else {
+        version
+    };
+    let mut parts = release.split('.');
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    parts
+        .next()
+        .is_some_and(|major| number(major) && major.parse::<u16>().is_ok_and(|n| n >= 23))
+        && parts.all(number)
+}
+
 /// A definer-rights routine resolves its literal DDL in its own schema. Keep
 /// that explicit identity in the same compile proof and its fresh recheck.
 pub(crate) async fn prepare_compile_for_schema(
@@ -542,7 +564,33 @@ pub(crate) async fn prepare_compile_for_schema(
     resolution_schema: Option<&str>,
     require_security_feature_evidence: bool,
 ) -> Result<Option<PreparedCompileParse>, ErrorEnvelope> {
-    let Some(header) = header(sql)? else {
+    let analysis = oraclemcp_guard::classifier::conditional_ddl_analysis_sql(sql);
+    if analysis.is_some() {
+        let version = conn
+            .describe(cx)
+            .await
+            .map_err(|err| {
+                err.into_envelope()
+                    .with_statement_outcome(StatementOutcome::NotStarted)
+            })?
+            .server_version;
+        if !version
+            .as_deref()
+            .is_some_and(conditional_ddl_version_supported)
+        {
+            return Err(ErrorEnvelope::new(
+                ErrorClass::RuntimeStateRequired,
+                "conditional DDL requires Oracle Database 23ai or later on this profile",
+            )
+            .with_structured_reason(
+                StructuredReason::new(ReasonCategory::Other)
+                    .with_offending_construct("conditional_ddl_requires_23ai"),
+            )
+            .with_statement_outcome(StatementOutcome::NotStarted));
+        }
+    }
+    let analysis_sql = analysis.as_deref().unwrap_or(sql);
+    let Some(header) = header(analysis_sql)? else {
         return Ok(None);
     };
     let owner = match header.owner {
@@ -555,7 +603,7 @@ pub(crate) async fn prepare_compile_for_schema(
     let mut sources = Vec::new();
     let mut target_commitments = Vec::new();
     if !header.recompile {
-        sources.push(sql.to_owned());
+        sources.push(analysis_sql.to_owned());
     } else {
         sources.push(stored_source(cx, conn, &owner, &header.name, &header.kind).await?);
         if !header.spec_only && matches!(header.kind.as_str(), "PACKAGE" | "TYPE") {

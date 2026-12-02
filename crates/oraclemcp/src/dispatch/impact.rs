@@ -516,6 +516,8 @@ pub(super) fn ddl_dependency_target(sql: &str) -> Option<DdlDependencyTarget> {
     if sql.is_empty() || sql.len() > MAX_IMPACT_SQL_BYTES {
         return None;
     }
+    let analysis = oraclemcp_guard::classifier::conditional_ddl_analysis_sql(sql);
+    let sql = analysis.as_deref().unwrap_or(sql);
     let tokens = Tokenizer::new(&OracleDialect {}, sql).tokenize().ok()?;
     // A second DDL verb cannot be silently reduced to the first target. String
     // literals and quoted identifiers never count as statement verbs.
@@ -573,20 +575,7 @@ pub(super) fn ddl_dependency_target(sql: &str) -> Option<DdlDependencyTarget> {
         oraclemcp_guard::QuoteSemantics::Quoted => part.text,
         oraclemcp_guard::QuoteSemantics::Unquoted => part.text.to_ascii_uppercase(),
     };
-    let mut first = cursor.identifier().ok()?;
-    if verb == "CREATE"
-        && first.quoting == oraclemcp_guard::QuoteSemantics::Unquoted
-        && first.text.eq_ignore_ascii_case("IF")
-    {
-        if cursor.consume_word("NOT").ok()? {
-            if !cursor.consume_word("EXISTS").ok()? {
-                return None;
-            }
-            first = cursor.identifier().ok()?;
-        } else if cursor.consume_word("EXISTS").ok()? {
-            return None;
-        }
-    }
+    let first = cursor.ddl_target_identifier().ok()?;
     let first = canonical(first);
     let (owner, name) = if cursor.consume_punct(b'.').ok()? {
         (Some(first), canonical(cursor.identifier().ok()?))
@@ -1522,6 +1511,8 @@ fn parse_single_ddl_target(sql: &str) -> Result<RawName, UnavailableReason> {
     {
         return Err(UnavailableReason::Truncated);
     }
+    let analysis = oraclemcp_guard::classifier::conditional_ddl_analysis_sql(sql);
+    let sql = analysis.as_deref().unwrap_or(sql);
     let mut cursor = SqlPrefix::new(sql);
     let statement = cursor
         .word()
@@ -1554,7 +1545,7 @@ fn parse_single_ddl_target(sql: &str) -> Result<RawName, UnavailableReason> {
         return Err(UnavailableReason::Truncated);
     }
     let first = cursor
-        .identifier()
+        .ddl_target_identifier()
         .map_err(|_| UnavailableReason::Truncated)?;
     let mut parts = vec![first];
     if cursor
@@ -1639,6 +1630,19 @@ struct SqlPrefix<'a> {
 }
 
 impl<'a> SqlPrefix<'a> {
+    // At this point any supported modifier has already been consumed. An
+    // incomplete modifier cannot stand in for the object in a catalog lookup.
+    fn ddl_target_identifier(&mut self) -> Result<RawNamePart, UnavailableReason> {
+        let part = self.identifier()?;
+        if part.quoting == oraclemcp_guard::QuoteSemantics::Unquoted
+            && part.text.eq_ignore_ascii_case("IF")
+            && (self.consume_word("NOT")? || self.consume_word("EXISTS")?)
+        {
+            return Err(UnavailableReason::Truncated);
+        }
+        Ok(part)
+    }
+
     const fn new(source: &'a str) -> Self {
         Self {
             source: source.as_bytes(),
@@ -2364,6 +2368,35 @@ mod tests {
                 Some((None, "IF".into(), "TABLE".into()))
             );
         }
+    }
+
+    #[test]
+    fn conditional_ddl_drop_and_alter_bind_the_real_dependency_and_lock_target() {
+        for (verb, tail) in [("DROP", ""), ("ALTER", " ADD n NUMBER")] {
+            let plain = format!("{verb} TABLE \"MiX\".\"I.F\"{tail}");
+            let sql = format!("{verb} TABLE if /* target */ EXISTS \"MiX\".\"I.F\"{tail}");
+            assert_eq!(
+                dependency_target_prefix(&sql),
+                Some((Some("MiX".into()), "I.F".into(), "TABLE".into()))
+            );
+            assert_eq!(
+                parse_single_ddl_target(&sql).unwrap(),
+                parse_single_ddl_target(&plain).unwrap()
+            );
+            assert!(!ddl_dependency_target(&sql).unwrap().creates_object);
+        }
+        for sql in [
+            "DROP TABLE IF EXISTS",
+            "DROP TABLE IF NOT EXISTS t",
+            "ALTER TABLE IF EXISTS a.b.c",
+        ] {
+            assert!(dependency_target_prefix(sql).is_none(), "{sql}");
+            assert!(parse_single_ddl_target(sql).is_err(), "{sql}");
+        }
+        assert_eq!(
+            dependency_target_prefix("DROP TABLE \"IF\""),
+            Some((None, "IF".into(), "TABLE".into()))
+        );
     }
 
     #[test]
