@@ -24,7 +24,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not compile native cargo recorder' }
 $env:PATH = $scratch + [IO.Path]::PathSeparator + $env:PATH
 
 $env:RUSTFLAGS = '--cfg caller_cfg -C debuginfo=1'
-$encoded = '--cfg' + [char]31 + 'caller_cfg' + [char]31 + '--remap-path-prefix=/some path=/mapped'
+$remap = '--remap-path-prefix=/some path --cfg=curve25519_dalek_backend="simd"=/mapped'
+$encoded = '--cfg' + [char]31 + 'caller_cfg' + [char]31 + $remap
 $serial = '--cfg=curve25519_dalek_backend="serial"'
 foreach ($mode in 'plain', 'encoded') {
     $env:CARGO_ENCODED_RUSTFLAGS = if ($mode -eq 'encoded') { $encoded } else { $null }
@@ -39,4 +40,18 @@ foreach ($mode in 'plain', 'encoded') {
     if ($seen[1] -cne $plainFlags -or $seen[2] -cne $encodedFlags) {
         throw "PowerShell source install lost caller flags or serial in $mode mode"
     }
+}
+$conflict = 'curve25519_dalek_backend="simd"'
+foreach ($selector in ("--cfg=$conflict"), ('--cfg' + [char]31 + $conflict)) {
+    $env:CARGO_ENCODED_RUSTFLAGS = $selector
+    Set-Content -LiteralPath cargo-argv-env -Value 'Cargo did not run'
+    try { & $command }
+    catch {
+        if ($_.Exception.Message -notlike '*conflicting curve25519-dalek backend*') { throw }
+        if ((Get-Content -LiteralPath cargo-argv-env) -cne 'Cargo did not run') {
+            throw 'A conflicting backend reached Cargo'
+        }
+        continue
+    }
+    throw 'PowerShell source install accepted a conflicting encoded backend'
 }

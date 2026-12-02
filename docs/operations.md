@@ -171,9 +171,20 @@ if ($cargo.EnvironmentVariables.ContainsKey('CARGO_ENCODED_RUSTFLAGS')) {
     $separator = [char]31
 }
 $flags = $cargo.EnvironmentVariables[$name]
-$other = $flags -creplace 'curve25519_dalek_backend="serial"', ''
-if ($other -cmatch '(^|[\s\x1f])--cfg(=|[\s\x1f]+)(r#)?curve25519_dalek_backend(\W|$)') {
-    throw "$name selects a conflicting curve25519-dalek backend. Source installs require serial."
+$nextIsCfg = $false
+foreach ($flag in ([string]$flags).Split([char]$separator)) {
+    if ($name -eq 'RUSTFLAGS') {
+        $flag = $flag.Trim()
+        if (!$flag) { continue }
+    }
+    if ($nextIsCfg) { $cfg = $flag; $nextIsCfg = $false }
+    elseif ($flag -ceq '--cfg') { $nextIsCfg = $true; continue }
+    elseif ($flag -clike '--cfg=*') { $cfg = $flag.Substring(6) }
+    else { continue }
+    if ($cfg -cmatch '^\s*(r#)?curve25519_dalek_backend(\W|$)' -and
+        $cfg -cnotmatch '^\s*(r#)?curve25519_dalek_backend\s*=\s*"serial"\s*$') {
+        throw "$name selects a conflicting curve25519-dalek backend. Source installs require serial."
+    }
 }
 if ($flags) { $flags += $separator }
 $cargo.EnvironmentVariables[$name] = $flags + '--cfg=curve25519_dalek_backend="serial"'

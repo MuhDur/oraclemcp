@@ -1139,12 +1139,13 @@ FAKE_BINARY
 chmod +x "$root/bin/oraclemcp"
 FAKE_CARGO
 chmod +x "$FAKE_CARGO_DIR/cargo"
+source_installer="$ROOT/install.sh"
 capture_source_install() (
   cd /
   env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
     HOME="$HOME_DIR" XDG_CONFIG_HOME="$CONFIG_HOME" TMPDIR="$TMP_DIR" \
     PATH="$FAKE_CARGO_DIR:/usr/bin:/bin" ORACLEMCP_FAKE_CARGO_LOG="$FAKE_CARGO_LOG" \
-    "$@" bash "$ROOT/install.sh" \
+    "$@" bash "$source_installer" \
     --source \
     --version "$SMOKE_VERSION" \
     --target x86_64-unknown-linux-musl \
@@ -1183,6 +1184,20 @@ if capture_source_install 'RUSTFLAGS=--cfg curve25519_dalek_backend="simd"' 2>"$
 fi
 contains "$(cat "$FAKE_CARGO_DIR/conflict.log")" "conflicting curve25519-dalek backend"
 cmp "$ROOT/install.sh" "$ROOT/crates/oraclemcp/install.sh" || fail "packaged source installer drifted"
+remap='--remap-path-prefix=/some path --cfg=curve25519_dalek_backend="simd"=/mapped'
+conflict='curve25519_dalek_backend="simd"'
+for source_installer in "$ROOT/install.sh" "$ROOT/crates/oraclemcp/install.sh"; do
+  for selector in "--cfg=$conflict" "--cfg"$'\x1f'"$conflict"; do
+    if capture_source_install "CARGO_ENCODED_RUSTFLAGS=$selector" \
+      "ORACLEMCP_FAKE_CARGO_LOG=$FAKE_CARGO_DIR/refused-argv" 2>"$FAKE_CARGO_DIR/conflict.log"; then
+      fail "$source_installer accepted a conflicting encoded backend"
+    fi
+    contains "$(cat "$FAKE_CARGO_DIR/conflict.log")" "conflicting curve25519-dalek backend"
+    [ ! -e "$FAKE_CARGO_DIR/refused-argv" ] || fail "a conflicting backend reached Cargo"
+  done
+  capture_source_install "CARGO_ENCODED_RUSTFLAGS=$remap"
+  [ "$(cat "$FAKE_CARGO_LOG.encoded")" = "$remap"$'\x1f'"$serial_flag" ] || fail "source install altered a remap path containing --cfg"
+done
 log_pass "source install preserves effective caller flags and requires serial"
 
 if command -v pwsh >/dev/null 2>&1; then

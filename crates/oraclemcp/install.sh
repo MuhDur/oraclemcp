@@ -1397,10 +1397,29 @@ install_source() {
     flags=$CARGO_ENCODED_RUSTFLAGS
     separator=$'\x1f'
   fi
-  local other_flags=${flags//curve25519_dalek_backend=\"serial\"/}
-  local backend_selector='(^|[[:space:][:cntrl:]])--cfg(=|[[:space:][:cntrl:]]+)(r#)?curve25519_dalek_backend([^[:alnum:]_]|$)'
-  [[ ! "$other_flags" =~ $backend_selector ]] ||
-    fail "$flags_var selects a conflicting curve25519-dalek backend; source installs require serial"
+  local flag cfg next_is_cfg=0
+  local backend='^[[:space:]]*(r#)?curve25519_dalek_backend([^[:alnum:]_]|$)'
+  local serial='^[[:space:]]*(r#)?curve25519_dalek_backend[[:space:]]*=[[:space:]]*"serial"[[:space:]]*$'
+  while IFS= read -r -d "$separator" flag; do
+    if [ "$flags_var" = RUSTFLAGS ]; then
+      # Cargo trims and drops empty plain arguments after splitting on space.
+      [[ "$flag" =~ ^[[:space:]]*(.*[^[:space:]])[[:space:]]*$ ]] || continue
+      flag=${BASH_REMATCH[1]}
+    fi
+    if (( next_is_cfg )); then
+      cfg=$flag
+      next_is_cfg=0
+    else
+      case "$flag" in
+        --cfg) next_is_cfg=1; continue ;;
+        --cfg=*) cfg=${flag#--cfg=} ;;
+        *) continue ;;
+      esac
+    fi
+    if [[ "$cfg" =~ $backend && ! "$cfg" =~ $serial ]]; then
+      fail "$flags_var selects a conflicting curve25519-dalek backend; source installs require serial"
+    fi
+  done < <(printf '%s%s' "$flags" "$separator")
   env "$flags_var=${flags:+$flags$separator}$DALEK_SERIAL_FLAG" cargo "${args[@]}"
 }
 
