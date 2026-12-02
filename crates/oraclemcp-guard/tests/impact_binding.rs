@@ -207,6 +207,25 @@ fn matrix_actions() -> Vec<ActionKind> {
     ]
 }
 
+fn matrix_context(bits: u8) -> DecisiveMatrixContext {
+    DecisiveMatrixContext {
+        dml_rows_supported: bits & 1 != 0,
+        has_ddl_event: bits & 2 != 0,
+        statement_scoped: bits & 4 != 0,
+        require_impact: bits & 8 != 0,
+    }
+}
+
+fn distinct_matrix_rows() -> impl Iterator<Item = (ActionKind, &'static [DecisiveField])> {
+    matrix_actions().into_iter().flat_map(|action| {
+        let rows: std::collections::BTreeSet<_> = (0..16)
+            .map(|bits| DecisiveFieldMatrixV1::required(&action, matrix_context(bits)))
+            .collect();
+        rows.into_iter()
+            .map(move |required| (action.clone(), required))
+    })
+}
+
 fn complete_matrix_binding() -> ImpactBindingV1 {
     use DecisiveField::*;
     let mut binding = sample();
@@ -599,12 +618,7 @@ fn decisive_matrix_exact_required_fields_for_every_context() {
     ];
     for (action, columns) in contracts {
         for (bits, expected) in columns.into_iter().enumerate() {
-            let context = DecisiveMatrixContext {
-                dml_rows_supported: bits & 1 != 0,
-                has_ddl_event: bits & 2 != 0,
-                statement_scoped: bits & 4 != 0,
-                require_impact: bits & 8 != 0,
-            };
+            let context = matrix_context(bits as u8);
             let required = DecisiveFieldMatrixV1::required(&action, context);
             let expected: BTreeSet<_> = expected.iter().copied().collect();
             let actual: BTreeSet<_> = required.iter().copied().collect();
@@ -620,34 +634,52 @@ fn decisive_matrix_exact_required_fields_for_every_context() {
 
 #[test]
 fn decisive_unavailable_refuses_for_each_row_field() {
-    for has_ddl_event in [false, true] {
-        for dml_rows_supported in [false, true] {
-            let context = DecisiveMatrixContext {
-                dml_rows_supported,
-                has_ddl_event,
-                ..Default::default()
-            };
-            for action in matrix_actions() {
-                let required = DecisiveFieldMatrixV1::required(&action, context);
-                for &field in required {
-                    for status in [
-                        Noncomputed::Timeout,
-                        Noncomputed::Truncated,
-                        Noncomputed::Estimated,
-                        Noncomputed::NotApplicable,
-                    ] {
-                        let mut binding = complete_matrix_binding();
-                        degrade_field(&mut binding, field, status);
-                        assert_eq!(
-                            check_decisive(&binding, required),
-                            Err(DecisiveRefusal {
-                                field,
-                                reason: status.reason()
-                            }),
-                            "{action:?}"
-                        );
-                    }
-                }
+    use oraclemcp_error::{ErrorClass, StatementOutcome};
+    use oraclemcp_guard::impact_binding::DecisiveRevalidationRefusal;
+    let approved = complete_matrix_binding();
+    let material = oraclemcp_guard::GrantMaterial::new("matrix test", &approved).unwrap();
+    for (action, required) in distinct_matrix_rows() {
+        check_decisive(&approved, required).unwrap();
+        material.revalidate(&approved, required).unwrap();
+        for &field in required {
+            for status in [
+                Noncomputed::Timeout,
+                Noncomputed::Truncated,
+                Noncomputed::Estimated,
+                Noncomputed::NotApplicable,
+            ] {
+                let mut binding = approved.clone();
+                degrade_field(&mut binding, field, status);
+                let refusal = check_decisive(&binding, required).expect_err("mint must refuse");
+                assert_eq!(
+                    refusal,
+                    DecisiveRefusal {
+                        field,
+                        reason: status.reason()
+                    },
+                    "{action:?}/{field:?}"
+                );
+                let wire = refusal.into_envelope();
+                let (class, reason) = match status {
+                    Noncomputed::Timeout => (ErrorClass::ImpactDecisiveUnavailable, "timeout"),
+                    Noncomputed::Truncated => (ErrorClass::ImpactDecisiveTruncated, "truncated"),
+                    Noncomputed::Estimated => (ErrorClass::ImpactDecisiveUnavailable, "estimated"),
+                    Noncomputed::NotApplicable => (
+                        ErrorClass::ImpactDecisiveUnavailable,
+                        "not_applicable:no_effect",
+                    ),
+                };
+                assert_eq!(wire.error_class, class);
+                assert_eq!(wire.statement_outcome, Some(StatementOutcome::NotStarted));
+                assert_eq!(
+                    json!(wire.impact_decisive),
+                    json!({"field":field, "reason":reason})
+                );
+                assert_eq!(
+                    material.revalidate(&binding, required),
+                    Err(DecisiveRevalidationRefusal::Changed { field }),
+                    "{action:?}/{field:?}"
+                );
             }
         }
     }
@@ -898,18 +930,12 @@ fn decisive_unknown_binding_version_refuses_even_with_computed_fields() {
 
 #[test]
 fn decisive_revalidation_compares_each_required_value() {
-    use oraclemcp_guard::impact_binding::check_decisive_revalidation;
+    use oraclemcp_guard::impact_binding::{
+        DecisiveRevalidationRefusal, check_decisive_revalidation,
+    };
     let approved = complete_matrix_binding();
-    for action in matrix_actions() {
-        let required = DecisiveFieldMatrixV1::required(
-            &action,
-            DecisiveMatrixContext {
-                dml_rows_supported: true,
-                has_ddl_event: true,
-                require_impact: true,
-                ..Default::default()
-            },
-        );
+    let material = oraclemcp_guard::GrantMaterial::new("matrix test", &approved).unwrap();
+    for (action, required) in distinct_matrix_rows() {
         check_decisive_revalidation(&approved, &approved, required).unwrap();
         for &field in required {
             let mut current = approved.clone();
@@ -951,12 +977,29 @@ fn decisive_revalidation_compares_each_required_value() {
                         .insert(field, computed([9; 32]));
                 }
             }
-            let failure = check_decisive_revalidation(&approved, &current, required).unwrap_err();
-            assert_eq!(
-                failure.into_envelope().error_class,
-                oraclemcp_error::ErrorClass::RepreviewRequired,
-                "{action:?}/{field:?}"
-            );
+            for failure in [
+                check_decisive_revalidation(&approved, &current, required).unwrap_err(),
+                material.revalidate(&current, required).unwrap_err(),
+            ] {
+                assert_eq!(
+                    failure,
+                    DecisiveRevalidationRefusal::Changed { field },
+                    "{action:?}/{field:?}"
+                );
+                let wire = failure.into_envelope();
+                assert_eq!(
+                    wire.error_class,
+                    oraclemcp_error::ErrorClass::RepreviewRequired
+                );
+                assert_eq!(
+                    wire.statement_outcome,
+                    Some(oraclemcp_error::StatementOutcome::NotStarted)
+                );
+                assert_eq!(
+                    json!(wire.impact_decisive),
+                    json!({"field":field, "reason":"changed"})
+                );
+            }
         }
     }
 }

@@ -88,15 +88,17 @@ impl GrantMaterial {
         required: &[crate::impact_binding::DecisiveField],
     ) -> Result<(), crate::impact_binding::DecisiveRevalidationRefusal> {
         use crate::impact_binding::*;
-        if self.authority != authority_fingerprint(current) {
-            return Err(DecisiveRevalidationRefusal::Changed {
-                field: DecisiveField::Envelope,
-            });
-        }
         for &field in required.iter().chain(self.computed_observations.iter()) {
             if self.fields.get(&field).copied() != field_fingerprint(current, field) {
                 return Err(DecisiveRevalidationRefusal::Changed { field });
             }
+        }
+        // Scope is also part of execution authority. A grant row names it
+        // explicitly; other changes to immutable authority belong to Envelope.
+        if self.authority != authority_fingerprint(current) {
+            return Err(DecisiveRevalidationRefusal::Changed {
+                field: DecisiveField::Envelope,
+            });
         }
         check_decisive(current, required)?;
         Ok(())
