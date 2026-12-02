@@ -69,6 +69,7 @@ proc-macro2 = "1"
 # Compile-fail fixture for the R1 routine-argument gate: OracleRoutineArg must
 # never become deserializable as an agent-facing tool argument.
 trybuild = "1.0"
+rustversion = "1"
 
 [[bench]]
 name = "page_serialization"

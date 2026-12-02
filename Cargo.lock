@@ -2787,6 +2787,7 @@ dependencies = [
  "proc-macro2",
  "regex",
  "rustls",
+ "rustversion",
  "serde",
  "serde_json",
  "sha2 0.11.0",
