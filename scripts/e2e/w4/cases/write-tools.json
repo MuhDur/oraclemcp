@@ -727,6 +727,7 @@
     "requires": [],
     "setup": [],
     "call": {
+      "impact_probe_audit": "before_write",
       "arguments": {
         "sql": "UPDATE ${owner}.T_PARENT_${run_id} SET LABEL = 'w4-updated' WHERE ID = 1"
       },
@@ -756,6 +757,10 @@
       }
     ],
     "audit_expect": [
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING",
+       "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED",
+       "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {
         "tool": "oracle_execute",
         "decision": "ALLOWED",

@@ -503,6 +503,11 @@ def impact_probe_audit_selftest():
     # Each tuple identifies one RPC's phase and start within the complete case.
     for name, phases in {
         "w4_execute_update_confirmed_commit": [("only", 0), ("before_write", 2)],
+        # The diff fixture previews and commits its setup UPDATE between its
+        # two SCNs. The final diff contributes no records to this slice.
+        "w4_diff_as_of_scn_detects_change": [("only", 0), ("before_write", 2)],
+        # Rollback-by-default executes directly and collects its COUNT once.
+        "w4_execute_update_rollback_default": [("before_write", 0)],
         "w4_execute_token_replay_refused": [("only", 0), ("before_write", 2)],
         "w4_backstop_elevated_write_succeeds": [("only", 2), ("before_write", 4)],
         "w4_preview_dml_row_estimate_matches_reread": [("before_write", 0)],

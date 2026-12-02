@@ -617,6 +617,14 @@
       }
     ],
     "audit_expect": [
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING",
+       "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED",
+       "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING",
+       "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED",
+       "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {
         "tool": "oracle_execute",
         "decision": "ALLOWED",
@@ -643,6 +651,7 @@
         "external_scn_capture": "scn_a"
       },
       {
+        "impact_probe_audit": "only",
         "tool": "oracle_preview_sql",
         "arguments": {
           "sql": "UPDATE T_PARENT_${run_id} SET LABEL='parent-5' WHERE ID=1",
@@ -658,6 +667,7 @@
         }
       },
       {
+        "impact_probe_audit": "before_write",
         "tool": "oracle_execute",
         "arguments": {
           "sql": "UPDATE T_PARENT_${run_id} SET LABEL='parent-5' WHERE ID=1",
