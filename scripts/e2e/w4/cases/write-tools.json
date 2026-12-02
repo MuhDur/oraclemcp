@@ -3039,5 +3039,49 @@
     "on_unsupported": {
       "error_class": "INVALID_ARGUMENTS"
     }
+  },
+  {
+    "case_id": "w4_preview_upper_stored_expression_insert_update",
+    "tool": "oracle_preview_sql", "level": "READ_WRITE", "transports": ["stdio", "http"],
+    "requires": [], "setup_phase": "before_server",
+    "setup": [
+      {"sql": "CREATE TABLE ${owner}.T_UPPER_${run_id} (ID NUMBER PRIMARY KEY, LABEL VARCHAR2(40))"},
+      {"sql": "INSERT INTO ${owner}.T_UPPER_${run_id} (ID,LABEL) VALUES (1,'original')"},
+      {"sql": "CREATE INDEX ${owner}.IX_FBI_${run_id} ON ${owner}.T_UPPER_${run_id}(UPPER(LABEL))"}
+    ],
+    "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.T_UPPER_${run_id}",
+    "steps": [
+      {"tool": "oracle_preview_sql", "arguments": {"sql": "INSERT INTO ${owner}.T_UPPER_${run_id} (ID,LABEL) VALUES (2,'new')", "commit": true},
+       "expect": {"json_subset": {"execute_confirmation": {"tool": "oracle_execute", "commit": true}}}, "capture": {"insert_token": "/execute_confirmation/confirm"}}
+    ],
+    "call": {"arguments": {"sql": "UPDATE ${owner}.T_UPPER_${run_id} SET LABEL='changed' WHERE ID=1", "commit": true}},
+    "expect": {"json_subset": {"execute_confirmation": {"tool": "oracle_execute", "commit": true}}},
+    "db_reread": [
+      {"sql": "SELECT ID,LABEL FROM ${owner}.T_UPPER_${run_id} ORDER BY ID", "rows": [[1,"original"]]},
+      {"sql": "SELECT COUNT(*) FROM SYS.ALL_IND_EXPRESSIONS WHERE INDEX_OWNER='${owner}' AND INDEX_NAME='IX_FBI_${run_id}' AND TABLE_NAME='T_UPPER_${run_id}'", "rows": [[1]]}
+    ],
+    "audit_expect": [], "on_unsupported": {"error_class": "INVALID_ARGUMENTS"}
+  },
+  {
+    "case_id": "w4_preview_stats_stored_expression_insert_update",
+    "tool": "oracle_preview_sql", "level": "READ_WRITE", "transports": ["stdio", "http"],
+    "requires": [], "setup_phase": "before_server",
+    "setup": [
+      {"sql": "CREATE TABLE ${owner}.T_STATS_${run_id} (ID NUMBER PRIMARY KEY, LABEL VARCHAR2(40))"},
+      {"sql": "INSERT INTO ${owner}.T_STATS_${run_id} (ID,LABEL) VALUES (1,'original')"},
+      {"sql": "DECLARE n VARCHAR2(128); BEGIN n := SYS.DBMS_STATS.CREATE_EXTENDED_STATS('${owner}','T_STATS_${run_id}','(LABEL,ID)'); END;"}
+    ],
+    "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.T_STATS_${run_id}",
+    "steps": [
+      {"tool": "oracle_preview_sql", "arguments": {"sql": "INSERT INTO ${owner}.T_STATS_${run_id} (ID,LABEL) VALUES (2,'new')", "commit": true},
+       "expect": {"json_subset": {"execute_confirmation": {"tool": "oracle_execute", "commit": true}}}, "capture": {"insert_token": "/execute_confirmation/confirm"}}
+    ],
+    "call": {"arguments": {"sql": "UPDATE ${owner}.T_STATS_${run_id} SET LABEL='changed' WHERE ID=1", "commit": true}},
+    "expect": {"json_subset": {"execute_confirmation": {"tool": "oracle_execute", "commit": true}}},
+    "db_reread": [
+      {"sql": "SELECT ID,LABEL FROM ${owner}.T_STATS_${run_id} ORDER BY ID", "rows": [[1,"original"]]},
+      {"sql": "SELECT COUNT(*) FROM SYS.ALL_STAT_EXTENSIONS WHERE OWNER='${owner}' AND TABLE_NAME='T_STATS_${run_id}'", "rows": [[1]]}
+    ],
+    "audit_expect": [], "on_unsupported": {"error_class": "INVALID_ARGUMENTS"}
   }
 ]

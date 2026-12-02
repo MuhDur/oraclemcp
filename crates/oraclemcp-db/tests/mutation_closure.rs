@@ -452,17 +452,18 @@ fn mutation_closure_function_index_uses_its_owner_and_storage_identity() {
             "ROOT",
             vec![index("OTHER", "IX_F", "FUNCTION-BASED NORMAL")],
         );
+        let mut expression = row(&[
+            ("INDEX_OWNER", Some("OTHER")),
+            ("INDEX_NAME", Some("IX_F")),
+            ("TABLE_OWNER", Some("APP")),
+            ("TABLE_NAME", Some("ROOT")),
+            ("COLUMN_POSITION", Some("1")),
+            ("COLUMN_EXPRESSION", Some("FX(C1)")),
+        ]);
         c.rows(
             CatalogQueryId::MutationIndexExpressions,
             "ROOT",
-            vec![row(&[
-                ("INDEX_OWNER", Some("OTHER")),
-                ("INDEX_NAME", Some("IX_F")),
-                ("TABLE_OWNER", Some("APP")),
-                ("TABLE_NAME", Some("ROOT")),
-                ("COLUMN_POSITION", Some("1")),
-                ("COLUMN_EXPRESSION", Some("FX(C1)")),
-            ])],
+            vec![expression.clone()],
         );
         let closure = collect(
             &cx,
@@ -482,6 +483,38 @@ fn mutation_closure_function_index_uses_its_owner_and_storage_identity() {
             fact.mechanism,
             MutationMechanism::FunctionBasedIndex { position: 1 }
         )));
+
+        let cell = &mut expression
+            .columns
+            .iter_mut()
+            .find(|(k, _)| k == "COLUMN_EXPRESSION")
+            .unwrap()
+            .1;
+        cell.source_length = Some(50);
+        c.rows(
+            CatalogQueryId::MutationIndexExpressions,
+            "ROOT",
+            vec![expression],
+        );
+        let partial = collect(
+            &cx,
+            &c,
+            &Effects::default(),
+            MutationStatementKind::Update,
+            MutationColumns::All,
+        )
+        .await;
+        assert_eq!(partial.admit(), Err(MutationClosureRefusal::Incomplete));
+        assert!(
+            partial
+                .observations
+                .iter()
+                .any(|o| o.source == MutationCatalogSource::Indexes
+                    && o.computation
+                        == MutationComputation::Unavailable {
+                            reason: MutationUnavailableReason::CatalogIncomplete
+                        })
+        );
     });
 }
 

@@ -544,6 +544,8 @@ pub enum CatalogQueryId {
     MutationIndexes,
     /// Full virtual/default expressions and column identities.
     MutationColumns,
+    /// Bind one system-generated virtual column to its registered statistics extension.
+    MutationColumnGroup,
     /// Full function-based index expressions.
     MutationIndexExpressions,
     /// All statement flags and check options for target VPD policies.
@@ -839,7 +841,7 @@ pub enum ReadQueryProvenance {
 
 impl CatalogQueryId {
     /// Every query ID, used by exhaustive contract tests.
-    pub const ALL: [Self; 209] = [
+    pub const ALL: [Self; 210] = [
         Self::SessionContext,
         Self::SessionRoles,
         Self::PolicyObservationSessionContext,
@@ -1041,6 +1043,7 @@ impl CatalogQueryId {
         Self::MutationForeignKeys,
         Self::MutationIndexes,
         Self::MutationColumns,
+        Self::MutationColumnGroup,
         Self::MutationIndexExpressions,
         Self::MutationVpdPolicies,
         Self::MutationFgaPolicies,
@@ -3044,6 +3047,19 @@ order by owner, name, referenced_owner, referenced_name"#
                  FROM SYS.ALL_TAB_COLS WHERE owner=:1 AND table_name=:2 AND ROWNUM <= :3",
                 TTI,
                 "collect full column expressions and defaults",
+                InternalProof,
+                ReadPurity,
+            ),
+            Self::MutationColumnGroup => (
+                "SELECT c.owner, c.table_name, c.column_name, c.virtual_column, c.hidden_column, \
+                   c.user_generated, c.default_length, c.data_default, \
+                   SYS.DBMS_LOB.GETLENGTH(e.extension) AS extension_length, \
+                   SYS.DBMS_LOB.SUBSTR(e.extension, 4000, 1) AS column_group \
+                 FROM SYS.ALL_TAB_COLS c JOIN SYS.ALL_STAT_EXTENSIONS e \
+                   ON e.owner=c.owner AND e.table_name=c.table_name AND e.extension_name=c.column_name \
+                 WHERE c.owner=:1 AND c.table_name=:2 AND c.column_name=:3 AND ROWNUM <= 2",
+                TTT,
+                "bind one stored hash to its exact optimizer column group",
                 InternalProof,
                 ReadPurity,
             ),

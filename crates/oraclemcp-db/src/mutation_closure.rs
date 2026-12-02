@@ -541,7 +541,9 @@ impl Collector<'_> {
             if !seen_expressions.insert((owner.to_owned(), name.to_owned(), position)) {
                 return Err(MutationUnavailableReason::CatalogIncomplete);
             }
-            let expression = required(row, "COLUMN_EXPRESSION")?;
+            let expression = optional(row, "COLUMN_EXPRESSION")?
+                .filter(|text| !text.is_empty())
+                .ok_or(MutationUnavailableReason::SourceUnavailable)?;
             let fact = Self::fact(
                 scope,
                 row,
@@ -549,7 +551,7 @@ impl Collector<'_> {
                 name,
                 MutationMechanism::FunctionBasedIndex { position },
             );
-            self.expression_fact(fact, expression, columns).await;
+            self.expression_fact(fact, &expression, columns).await;
         }
         if function_based.iter().any(|(owner, name)| {
             !seen_expressions

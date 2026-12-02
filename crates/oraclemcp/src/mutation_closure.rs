@@ -33,8 +33,8 @@ use sha2::{Digest, Sha256};
 mod package_spec;
 pub(crate) use package_spec::{bodyless_package, revalidate_bodyless_package};
 
-/// Analyze fresh collector sources with the actual PL/SQL engine. There is no
-/// source-text purity fallback; incomplete or unsupported analysis is Unknown.
+/// Prove dictionary-sourced scalar SQL with its Oracle bindings and analyze
+/// stored routine calls with the PL/SQL engine. Incomplete evidence is Unknown.
 pub struct EngineMutationEffects;
 
 type Unknown = MutationUnavailableReason;
@@ -1334,6 +1334,42 @@ fn mutations(
     Ok(mutations.into_values().collect())
 }
 
+mod stored_expression;
+
+async fn analyzed_effects(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    sources: &Sources,
+) -> Result<(oraclemcp_guard::RoutineEffectsV1, Vec<MutationRequest>), Unknown> {
+    let (run, closure) = analyze(sources)?;
+    let mut reference = routine(&sources.root);
+    if sources.root.object_type == "PACKAGE BODY" {
+        // Source fetching required exactly one catalog member with this name;
+        // the engine must independently have exactly one source unit too.
+        reference.overload = None;
+    }
+    let effects =
+        crate::plsql_tools::PlsqlSideEffectOracle::from_live_source(&run, &sources.sql_columns)
+            .routine_effects(&reference);
+    if effects
+        .iter()
+        .any(|effect| effect == RoutineEffect::Unknown)
+    {
+        return Err(Unknown::EffectProofUnavailable);
+    }
+    if effects
+        .iter()
+        .any(|effect| matches!(effect, RoutineEffect::ReadDb | RoutineEffect::Dml))
+    {
+        prove_read_dependencies(cx, conn, sources).await?;
+    }
+    let mutations = mutations(sources, &run, &closure)?;
+    if effects.iter().any(|effect| effect == RoutineEffect::Dml) && mutations.is_empty() {
+        return Err(Unknown::EffectProofUnavailable);
+    }
+    Ok((effects, mutations))
+}
+
 #[async_trait::async_trait(?Send)]
 impl MutationEffectOracle for EngineMutationEffects {
     async fn prove_source(
@@ -1346,37 +1382,18 @@ impl MutationEffectOracle for EngineMutationEffects {
             .await
             .map_err(|_| Unknown::CatalogUnreadable)?;
         let sources = load_sources(cx, conn, source).await?;
-        let (run, closure) = analyze(&sources)?;
-        let mut reference = routine(&sources.root);
-        if sources.root.object_type == "PACKAGE BODY" {
-            // Source fetching required exactly one catalog member with this name;
-            // the engine must independently have exactly one source unit too.
-            reference.overload = None;
-        }
-        let effects =
-            crate::plsql_tools::PlsqlSideEffectOracle::from_live_source(&run, &sources.sql_columns)
-                .routine_effects(&reference);
-        if effects
-            .iter()
-            .any(|effect| effect == RoutineEffect::Unknown)
-        {
-            return Err(Unknown::EffectProofUnavailable);
-        }
-        if effects
-            .iter()
-            .any(|effect| matches!(effect, RoutineEffect::ReadDb | RoutineEffect::Dml))
-        {
-            prove_read_dependencies(cx, conn, &sources).await?;
-        }
-        let mutations = mutations(&sources, &run, &closure)?;
-        if effects.iter().any(|effect| effect == RoutineEffect::Dml) && mutations.is_empty() {
-            return Err(Unknown::EffectProofUnavailable);
-        }
+        let binding = stored_expression::binding(cx, conn, source, &sources).await?;
+        let (effects, mutations) = if binding.is_some() {
+            (oraclemcp_guard::RoutineEffectsV1::default(), Vec::new())
+        } else {
+            analyzed_effects(cx, conn, &sources).await?
+        };
         let current = load_sources(cx, conn, source).await?;
         if encoded(&sources.members) != encoded(&current.members)
             || sources.dependencies != current.dependencies
             || sources.sql_columns != current.sql_columns
             || sources.bodyless_specs != current.bodyless_specs
+            || stored_expression::binding(cx, conn, source, &current).await? != binding
             || read_closure_database_identity(cx, conn)
                 .await
                 .map_err(|_| Unknown::CatalogUnreadable)?
@@ -1398,6 +1415,11 @@ impl MutationEffectOracle for EngineMutationEffects {
             &sources.sql_columns,
             &sources.bodyless_specs,
         );
+        let fingerprint = if let Some(binding) = binding {
+            digest(&encoded(&("mutation-stored-sql/v1", fingerprint, binding)))
+        } else {
+            fingerprint
+        };
         Ok(MutationRoutineProof {
             use_context: source.use_context,
             source_sha256: source.source_sha256.clone(),
