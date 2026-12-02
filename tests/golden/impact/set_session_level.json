@@ -1,0 +1,194 @@
+{
+  "binding": {
+    "decisive": {
+      "action_fields": {
+        "oauth_ceiling": {
+          "status": "computed",
+          "value": [
+            196,
+            187,
+            48,
+            16,
+            149,
+            157,
+            139,
+            254,
+            63,
+            146,
+            254,
+            32,
+            44,
+            15,
+            212,
+            24,
+            32,
+            10,
+            170,
+            150,
+            241,
+            38,
+            27,
+            246,
+            43,
+            127,
+            33,
+            171,
+            116,
+            255,
+            38,
+            237
+          ]
+        },
+        "profile_ceiling": {
+          "status": "computed",
+          "value": [
+            234,
+            119,
+            63,
+            114,
+            76,
+            72,
+            146,
+            94,
+            57,
+            158,
+            122,
+            98,
+            154,
+            161,
+            49,
+            142,
+            215,
+            124,
+            43,
+            170,
+            229,
+            13,
+            245,
+            98,
+            177,
+            228,
+            223,
+            80,
+            98,
+            52,
+            242,
+            163
+          ]
+        }
+      },
+      "bind_hmac": {
+        "reason": "not_collected",
+        "status": "unavailable"
+      },
+      "compile_parse_closure_digest": {
+        "reason": "not_collected",
+        "status": "unavailable"
+      },
+      "compiler_facts": {
+        "reason": "catalog_unavailable",
+        "status": "unavailable"
+      },
+      "current_schema": {
+        "reason": "catalog_unavailable",
+        "status": "unavailable"
+      },
+      "db_identity": {
+        "reason": "catalog_unavailable",
+        "status": "unavailable"
+      },
+      "edition": {
+        "reason": "catalog_unavailable",
+        "status": "unavailable"
+      },
+      "effective_plan_digest": {
+        "reason": "not_collected",
+        "status": "unavailable"
+      },
+      "engine_version": {
+        "reason": "not_collected",
+        "status": "unavailable"
+      },
+      "envelope_digest": {
+        "status": "computed",
+        "value": "<run_digest>"
+      },
+      "lane_generation": {
+        "status": "computed",
+        "value": 1
+      },
+      "matched_policy_rule_ids": {
+        "reason": "not_collected",
+        "status": "unavailable"
+      },
+      "objects": {
+        "reason": "catalog_unavailable",
+        "status": "unavailable"
+      },
+      "policy_ruleset_digest": {
+        "reason": "not_collected",
+        "status": "unavailable"
+      },
+      "policy_schema_digest": {
+        "reason": "not_collected",
+        "status": "unavailable"
+      },
+      "profile_generation": {
+        "status": "computed",
+        "value": 1
+      },
+      "rewrite_algorithm_version": {
+        "reason": "not_collected",
+        "status": "unavailable"
+      },
+      "ruleset_digest": {
+        "reason": "not_collected",
+        "status": "unavailable"
+      },
+      "scope_digest": {
+        "reason": "not_collected",
+        "status": "unavailable"
+      },
+      "statement_digest": {
+        "reason": "not_collected",
+        "status": "unavailable"
+      }
+    },
+    "observations": {
+      "cost": null,
+      "rows": null,
+      "scn_bounds": null,
+      "statuses": {},
+      "timings": {}
+    },
+    "version": 1
+  },
+  "cost": {
+    "reason": "not_collected",
+    "status": "unavailable"
+  },
+  "dependents": {
+    "reason": "not_collected",
+    "status": "unavailable"
+  },
+  "effects": {
+    "reason": "not_collected",
+    "status": "unavailable"
+  },
+  "locks": {
+    "reason": "not_collected",
+    "status": "unavailable"
+  },
+  "reversibility": {
+    "reason": "not_collected",
+    "status": "unavailable"
+  },
+  "rows": {
+    "reason": "not_collected",
+    "status": "unavailable"
+  },
+  "sast": {
+    "reason": "not_collected",
+    "status": "unavailable"
+  }
+}

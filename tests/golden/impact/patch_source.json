@@ -1,0 +1,557 @@
+{
+  "binding": {
+    "decisive": {
+      "action_fields": {
+        "ddl_effect_closure": {
+          "status": "computed",
+          "value": "<run_digest>"
+        },
+        "dependents": {
+          "reason": "unresolved_dependency",
+          "status": "unavailable"
+        },
+        "predicted_invalid_set": {
+          "reason": "unresolved_dependency",
+          "status": "unavailable"
+        },
+        "reversibility": {
+          "status": "computed",
+          "value": [
+            176,
+            221,
+            53,
+            123,
+            203,
+            196,
+            88,
+            244,
+            88,
+            224,
+            219,
+            103,
+            114,
+            146,
+            2,
+            53,
+            229,
+            60,
+            48,
+            60,
+            5,
+            204,
+            189,
+            82,
+            243,
+            21,
+            83,
+            111,
+            126,
+            19,
+            167,
+            169
+          ]
+        },
+        "source_effects": {
+          "status": "computed",
+          "value": "<run_digest>"
+        }
+      },
+      "bind_hmac": {
+        "status": "computed",
+        "value": "<run_digest>"
+      },
+      "compile_parse_closure_digest": {
+        "status": "computed",
+        "value": "<run_digest>"
+      },
+      "compiler_facts": {
+        "status": "computed",
+        "value": "b23ff55739e0e6b60566c819da4323115e7300fef78ddcba4a0d210de47a1990"
+      },
+      "current_schema": {
+        "status": "computed",
+        "value": "SYSTEM"
+      },
+      "db_identity": {
+        "status": "computed",
+        "value": {
+          "con_uid": "<database_id>",
+          "dbid": "<database_id>"
+        }
+      },
+      "edition": {
+        "status": "computed",
+        "value": "ORA$BASE"
+      },
+      "effective_plan_digest": {
+        "reason": "not_collected",
+        "status": "unavailable"
+      },
+      "engine_version": {
+        "status": "computed",
+        "value": "0.7.0"
+      },
+      "envelope_digest": {
+        "status": "computed",
+        "value": "<run_digest>"
+      },
+      "lane_generation": {
+        "status": "computed",
+        "value": 1
+      },
+      "matched_policy_rule_ids": {
+        "status": "computed",
+        "value": []
+      },
+      "objects": {
+        "status": "computed",
+        "value": [
+          {
+            "dependency_hash": {
+              "status": "estimated",
+              "value": "<run_digest>"
+            },
+            "identity": {
+              "status": "computed",
+              "value": [
+                "W4O_<run_id>",
+                "F_IMPACT_<run_id>",
+                "FUNCTION",
+                "<object_id>"
+              ]
+            },
+            "source_hash": {
+              "status": "computed",
+              "value": "<run_digest>"
+            },
+            "status": {
+              "status": "computed",
+              "value": "VALID"
+            },
+            "trigger_hash": {
+              "status": "estimated",
+              "value": [
+                5,
+                70,
+                124,
+                173,
+                43,
+                130,
+                78,
+                235,
+                141,
+                16,
+                0,
+                62,
+                38,
+                206,
+                174,
+                45,
+                42,
+                120,
+                201,
+                234,
+                83,
+                54,
+                255,
+                167,
+                85,
+                163,
+                112,
+                251,
+                240,
+                119,
+                231,
+                117
+              ]
+            }
+          }
+        ]
+      },
+      "policy_ruleset_digest": {
+        "status": "computed",
+        "value": [
+          116,
+          35,
+          78,
+          152,
+          175,
+          231,
+          73,
+          143,
+          181,
+          218,
+          241,
+          243,
+          106,
+          194,
+          215,
+          138,
+          204,
+          51,
+          148,
+          100,
+          249,
+          80,
+          112,
+          59,
+          140,
+          1,
+          152,
+          146,
+          249,
+          130,
+          185,
+          11
+        ]
+      },
+      "policy_schema_digest": {
+        "status": "computed",
+        "value": [
+          180,
+          7,
+          17,
+          168,
+          140,
+          112,
+          57,
+          117,
+          111,
+          184,
+          167,
+          56,
+          39,
+          234,
+          190,
+          44,
+          15,
+          229,
+          160,
+          52,
+          108,
+          167,
+          224,
+          161,
+          4,
+          173,
+          192,
+          252,
+          118,
+          79,
+          82,
+          141
+        ]
+      },
+      "profile_generation": {
+        "status": "computed",
+        "value": 1
+      },
+      "rewrite_algorithm_version": {
+        "status": "computed",
+        "value": 2
+      },
+      "ruleset_digest": {
+        "status": "computed",
+        "value": [
+          162,
+          93,
+          95,
+          163,
+          168,
+          114,
+          20,
+          25,
+          253,
+          221,
+          190,
+          64,
+          244,
+          71,
+          44,
+          47,
+          188,
+          165,
+          220,
+          144,
+          118,
+          96,
+          244,
+          249,
+          211,
+          230,
+          92,
+          108,
+          99,
+          189,
+          67,
+          162
+        ]
+      },
+      "scope_digest": {
+        "status": "computed",
+        "value": null
+      },
+      "statement_digest": {
+        "status": "computed",
+        "value": "<run_digest>"
+      }
+    },
+    "observations": {
+      "cost": null,
+      "rows": null,
+      "scn_bounds": null,
+      "statuses": {},
+      "timings": {}
+    },
+    "version": 1
+  },
+  "cost": {
+    "reason": "no_effect",
+    "status": "not_applicable"
+  },
+  "dependents": {
+    "status": "estimated",
+    "value": {
+      "caps": {
+        "max_count": 1000,
+        "max_depth": 10
+      },
+      "dependency_hash": "<run_digest>",
+      "edges": [
+        {
+          "dependency_type": "HARD",
+          "dependent": {
+            "name": "F_IMPACT_<run_id>",
+            "object_type": "FUNCTION",
+            "owner": "W4O_<run_id>"
+          },
+          "referenced": {
+            "name": "STANDARD",
+            "object_type": "PACKAGE",
+            "owner": "SYS"
+          },
+          "referenced_link_name": null,
+          "referenced_object_id": "<object_id>"
+        },
+        {
+          "dependency_type": "HARD",
+          "dependent": {
+            "name": "F_IMPACT_<run_id>",
+            "object_type": "FUNCTION",
+            "owner": "W4O_<run_id>"
+          },
+          "referenced": {
+            "name": "SYS_STUB_FOR_PURITY_ANALYSIS",
+            "object_type": "PACKAGE",
+            "owner": "SYS"
+          },
+          "referenced_link_name": null,
+          "referenced_object_id": null
+        },
+        {
+          "dependency_type": "HARD",
+          "dependent": {
+            "name": "F_IMPACT_<run_id>",
+            "object_type": "FUNCTION",
+            "owner": "W4O_<run_id>"
+          },
+          "referenced": {
+            "name": "T_PARENT_<run_id>",
+            "object_type": "TABLE",
+            "owner": "W4O_<run_id>"
+          },
+          "referenced_link_name": null,
+          "referenced_object_id": "<object_id>"
+        }
+      ],
+      "nodes": [],
+      "predicted_invalid_count": null,
+      "predicted_invalid_set": [],
+      "prediction_mode": "LiveSnapshot",
+      "requested_roots": [
+        {
+          "name": "F_IMPACT_<run_id>",
+          "object_type": "FUNCTION",
+          "owner": "W4O_<run_id>"
+        }
+      ],
+      "roots": [
+        {
+          "depth": 0,
+          "last_ddl_time": "<ddl_time>",
+          "object": {
+            "name": "F_IMPACT_<run_id>",
+            "object_type": "FUNCTION",
+            "owner": "W4O_<run_id>"
+          },
+          "object_id": "<object_id>",
+          "source_hash": {
+            "sha256": "<run_digest>",
+            "status": "computed"
+          },
+          "status": "VALID"
+        }
+      ],
+      "truncated": false,
+      "truncation": [],
+      "uncertainties": [
+        {
+          "object": {
+            "name": "F_IMPACT_<run_id>",
+            "object_type": "FUNCTION",
+            "owner": "W4O_<run_id>"
+          },
+          "reason": "unresolved_target",
+          "source": "catalog"
+        }
+      ]
+    }
+  },
+  "effects": {
+    "status": "computed",
+    "value": {
+      "added": [
+        "Dml"
+      ],
+      "after": [
+        "ReadDb",
+        "Dml"
+      ],
+      "before": [
+        "ReadDb"
+      ],
+      "before_status": "computed",
+      "contract": "RoutineEffectsV1",
+      "engine_version": "0.7.0",
+      "removed": [],
+      "ruleset_digest": "a25d5fa3a8721419fdddbe40f4472c2fbca5dc907660f4f9d3e65c6c63bd43a2",
+      "unknown_reasons": {
+        "after": [],
+        "before": []
+      }
+    }
+  },
+  "locks": {
+    "reason": "truncated",
+    "status": "unavailable"
+  },
+  "reversibility": {
+    "status": "computed",
+    "value": "irreversible"
+  },
+  "rows": {
+    "reason": "not_collected",
+    "status": "unavailable"
+  },
+  "sast": {
+    "status": "estimated",
+    "value": {
+      "complete": false,
+      "engine_version": "0.7.0",
+      "findings": [],
+      "ruleset_digest": "a25d5fa3a8721419fdddbe40f4472c2fbca5dc907660f4f9d3e65c6c63bd43a2",
+      "skipped_rules": [
+        {
+          "detail": "no facts of required kind CrossSchemaWrite",
+          "reason": "missing_flow_facts",
+          "rule": "DEP001"
+        },
+        {
+          "detail": "no facts of required kind CursorForLoop",
+          "reason": "missing_flow_facts",
+          "rule": "PERF001"
+        },
+        {
+          "detail": "no facts of required kind CursorForLoop",
+          "reason": "missing_flow_facts",
+          "rule": "PERF002"
+        },
+        {
+          "detail": "no facts of required kind IsNullOnIndexedColumn",
+          "reason": "missing_flow_facts",
+          "rule": "PERF003"
+        },
+        {
+          "detail": "no facts of required kind ExceptionHandler",
+          "reason": "missing_flow_facts",
+          "rule": "QUAL001"
+        },
+        {
+          "detail": "no facts of required kind LogWithoutReraise",
+          "reason": "missing_flow_facts",
+          "rule": "QUAL002"
+        },
+        {
+          "detail": "no facts of required kind UnboundedBulkCollect",
+          "reason": "missing_flow_facts",
+          "rule": "QUAL003"
+        },
+        {
+          "detail": "no facts of required kind ExceptionHandler",
+          "reason": "missing_flow_facts",
+          "rule": "QUAL004"
+        },
+        {
+          "detail": "no facts of required kind DeprecatedFeature",
+          "reason": "missing_flow_facts",
+          "rule": "QUAL005"
+        },
+        {
+          "detail": "no facts of required kind MutatingTableTrigger",
+          "reason": "missing_flow_facts",
+          "rule": "QUAL006"
+        },
+        {
+          "detail": "no facts of required kind DmlInFunction",
+          "reason": "missing_flow_facts",
+          "rule": "QUAL007"
+        },
+        {
+          "detail": "no facts of required kind DeterministicMisuse",
+          "reason": "missing_flow_facts",
+          "rule": "QUAL008"
+        },
+        {
+          "detail": "no facts of required kind DynamicSqlEvidence",
+          "reason": "missing_flow_facts",
+          "rule": "SEC001"
+        },
+        {
+          "detail": "no facts of required kind Opacity",
+          "reason": "missing_flow_facts",
+          "rule": "SEC002"
+        },
+        {
+          "detail": "no facts of required kind HardcodedCredential",
+          "reason": "missing_flow_facts",
+          "rule": "SEC003"
+        },
+        {
+          "detail": "no facts of required kind InvokerRights",
+          "reason": "missing_flow_facts",
+          "rule": "SEC004"
+        },
+        {
+          "detail": "no facts of required kind SensitivePublicSynonym",
+          "reason": "missing_flow_facts",
+          "rule": "SEC005"
+        },
+        {
+          "detail": "rule requires catalog; analysis ran without one",
+          "reason": "precondition_unmet",
+          "rule": "SEC006"
+        },
+        {
+          "detail": "no facts of required kind RefCursorReturn",
+          "reason": "missing_flow_facts",
+          "rule": "SEC007"
+        },
+        {
+          "detail": "no facts of required kind MissingInstrumentation",
+          "reason": "missing_flow_facts",
+          "rule": "STYLE001"
+        }
+      ]
+    }
+  }
+}

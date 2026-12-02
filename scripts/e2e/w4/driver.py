@@ -35,6 +35,7 @@ from fixture import (admin_password, connect_admin, kill_session_sql, limited_na
                      set_flashback_grant, setup as fixture_setup, teardown as fixture_teardown)
 from scrub import scrub
 import aliases
+import impact
 import plsql
 
 
@@ -992,7 +993,10 @@ def validate_case(case, filename):
         workers = case["call"]["parallel"]
         require(isinstance(workers, list) and 2 <= len(workers) <= 8,
                 "parallel call requires 2..8 workers")
-        require(case["transports"] == ["http"], "parallel calls require HTTP transport")
+        require(case["transports"] == ["http"]
+                or (case["case_id"] == "w4_impact_cost_interleaved_ids"
+                    and case["tool"] == "oracle_explain_plan" and case["transports"] == ["stdio", "http"]),
+                "parallel calls require separate client sessions")
         require(all(isinstance(worker, dict)
                     and set(worker) in ({"arguments", "expect"},
                                        {"arguments", "expect", "plan_contains"})
@@ -1237,7 +1241,14 @@ def load_cases():
         require(case["case_id"] not in seen, f"duplicate case_id {case['case_id']}")
         seen.add(case["case_id"])
         cases.append(case)
-    return cases
+    # Preview-only goldens run before their source scenarios create the same targets.
+    additions = [*impact.goldens(cases), *impact.differential_cases(cases)]
+    for case in additions:
+        validate_case(case, "impact")
+        require(case["case_id"] not in seen and set(case["requires"]) <= vocabulary,
+                f"duplicate or unsupported impact case {case['case_id']}")
+        seen.add(case["case_id"])
+    return additions + cases
 
 
 def verify_tier_c_skips(lane, skips, reported):
@@ -2123,9 +2134,9 @@ def audit_verify(binary, path, env):
     return result.get("ok") is True and result.get("anchor", {}).get("status") in {"match", "behind"}
 
 
-def parallel_http_call(client, case, barriers):
+def parallel_http_call(client, case, barriers, worker_calls=None):
     workers = case["call"]["parallel"]
-    sessions = [client.new_session() for _ in workers]
+    sessions = [] if worker_calls else [client.new_session() for _ in workers]
     if case["level"] != "READ_ONLY":
         for session_id in sessions:
             preview = tool_payload(client.session_rpc(session_id, "tools/call", {
@@ -2145,9 +2156,11 @@ def parallel_http_call(client, case, barriers):
     def invoke(index):
         try:
             barriers.wait(case["case_id"], len(workers))
-            replies[index] = client.session_rpc(
-                sessions[index], "tools/call",
-                {"name": case["tool"], "arguments": workers[index]["arguments"]})
+            params = {"name": case["tool"], "arguments": workers[index]["arguments"]}
+            if worker_calls is None:
+                replies[index] = client.session_rpc(sessions[index], "tools/call", params)
+            else:
+                replies[index] = worker_calls[index]("tools/call", params)
         except Exception as exc:
             errors.append(f"worker {index}: {type(exc).__name__}: {exc}")
 
@@ -3066,8 +3079,11 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
             require(level and level.get("db_evidence"), "missing pinned session identity from elevation")
             served = level["db_evidence"]
             before_preview = served_roundtrips(connection, served)
+        impact_before = impact.observe(case, connection) if supported else None
         captures = (run_steps(client, case, row, binary, audit_path, env, connection)
                     if "steps" in case else {})
+        if supported and case["case_id"].startswith("w4_impact_token_"):
+            impact.between_preview_and_apply(sys.modules[__name__], connection, case, row)
         if check_roundtrips:
             preview_records = audit_records(audit_path)[before:]
             require(len(preview_records) == 1 and preview_records[0]["subject"] == level["subject"]
@@ -3129,6 +3145,8 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
         elif "session_busy" in case["call"] and supported:
             reply, busy_actual = session_busy_call(client, case, connection)
             row["session_busy"] = busy_actual
+        elif case["case_id"] == "w4_impact_cost_interleaved_ids" and supported:
+            reply = impact.interleaved_plans(sys.modules[__name__], client, case, transport, lane, binary, env)
         elif "parallel" in case["call"] and supported:
             require(transport == "http", "parallel case requires HTTP transport")
             reply = parallel_http_call(client, case, barriers)
@@ -3307,6 +3325,14 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
                             for record in records),
                     "FGA refusal produced an allowed or succeeded audit record")
             row["audit_zero_executions"] = True
+        if supported and case["case_id"] == "w4_impact_bind_redaction_canary":
+            impact.verify_redaction(sys.modules[__name__], case, audit_records(audit_path)[before:],
+                                    binary, env, audit_path)
+        if supported and case["case_id"] == "w4_impact_bind_dictionary_attack_fails":
+            impact.verify_independent_bind_key(sys.modules[__name__], case, row, client, binary, env, lane)
+        if supported and (impact_before is not None or case["case_id"].startswith(impact.GOLDEN_PREFIX)):
+            records = audit_records(audit_path)[before:] if impact_before and "marker" in impact_before else []
+            impact.verify(case, row, connection, impact_before, records)
         row["verdict"] = "pass"
     except Exception as exc:
         if "queued_read" in case["call"] and hasattr(client, "last_queued_read"):
@@ -4646,6 +4672,7 @@ def _run_lane(args, output):
                     record_case_progress(base, row)
                     cancelled_mutation = case["call"].get("cancel_mutation_audit") is True
                     if ("kill_served_session_dml_user" in case["call"] or cancelled_mutation
+                            or case["case_id"] == "w4_impact_decisive_timeout_ddl_refused"
                             or "queued_read" in case["call"]):
                         # A killed session, and every cancelled mutation whose wire outcome
                         # dispatch quarantined, cannot service the normal level drop. Restart
@@ -5946,6 +5973,7 @@ def current_row_lock_wait_selftest():
 
 
 def selftest():
+    impact.selftest()
     current_row_lock_wait_selftest()
     ci_verdict_selftest()
     alias_and_refusal_verifiers_selftest()

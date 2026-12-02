@@ -1,0 +1,354 @@
+{
+  "binding": {
+    "decisive": {
+      "action_fields": {
+        "mutation_effect_closure": {
+          "status": "computed",
+          "value": "<run_digest>"
+        },
+        "reversibility": {
+          "status": "computed",
+          "value": [
+            249,
+            38,
+            2,
+            2,
+            165,
+            239,
+            57,
+            252,
+            6,
+            171,
+            184,
+            239,
+            78,
+            39,
+            29,
+            165,
+            157,
+            10,
+            114,
+            53,
+            104,
+            202,
+            216,
+            248,
+            133,
+            7,
+            226,
+            205,
+            163,
+            9,
+            31,
+            2
+          ]
+        },
+        "rows": {
+          "status": "computed",
+          "value": "<run_digest>"
+        }
+      },
+      "bind_hmac": {
+        "status": "computed",
+        "value": "<run_digest>"
+      },
+      "compile_parse_closure_digest": {
+        "reason": "not_collected",
+        "status": "unavailable"
+      },
+      "compiler_facts": {
+        "reason": "no_source",
+        "status": "not_applicable"
+      },
+      "current_schema": {
+        "status": "computed",
+        "value": "W4O_<run_id>"
+      },
+      "db_identity": {
+        "status": "computed",
+        "value": {
+          "con_uid": "<database_id>",
+          "dbid": "<database_id>"
+        }
+      },
+      "edition": {
+        "status": "computed",
+        "value": "ORA$BASE"
+      },
+      "effective_plan_digest": {
+        "reason": "not_collected",
+        "status": "unavailable"
+      },
+      "engine_version": {
+        "status": "computed",
+        "value": "0.7.0"
+      },
+      "envelope_digest": {
+        "status": "computed",
+        "value": "<run_digest>"
+      },
+      "lane_generation": {
+        "status": "computed",
+        "value": 1
+      },
+      "matched_policy_rule_ids": {
+        "status": "computed",
+        "value": []
+      },
+      "objects": {
+        "status": "computed",
+        "value": [
+          {
+            "dependency_hash": {
+              "status": "computed",
+              "value": "<run_digest>"
+            },
+            "identity": {
+              "status": "computed",
+              "value": [
+                "W4O_<run_id>",
+                "T_RUN_<run_id>",
+                "TABLE",
+                "<object_id>"
+              ]
+            },
+            "source_hash": {
+              "reason": "no_source",
+              "status": "not_applicable"
+            },
+            "status": {
+              "status": "computed",
+              "value": "VALID"
+            },
+            "trigger_hash": {
+              "status": "computed",
+              "value": [
+                119,
+                153,
+                19,
+                99,
+                41,
+                45,
+                1,
+                68,
+                116,
+                124,
+                169,
+                121,
+                53,
+                238,
+                120,
+                76,
+                169,
+                144,
+                245,
+                103,
+                249,
+                80,
+                143,
+                153,
+                38,
+                248,
+                79,
+                184,
+                60,
+                51,
+                161,
+                15
+              ]
+            }
+          }
+        ]
+      },
+      "policy_ruleset_digest": {
+        "status": "computed",
+        "value": [
+          116,
+          35,
+          78,
+          152,
+          175,
+          231,
+          73,
+          143,
+          181,
+          218,
+          241,
+          243,
+          106,
+          194,
+          215,
+          138,
+          204,
+          51,
+          148,
+          100,
+          249,
+          80,
+          112,
+          59,
+          140,
+          1,
+          152,
+          146,
+          249,
+          130,
+          185,
+          11
+        ]
+      },
+      "policy_schema_digest": {
+        "status": "computed",
+        "value": [
+          180,
+          7,
+          17,
+          168,
+          140,
+          112,
+          57,
+          117,
+          111,
+          184,
+          167,
+          56,
+          39,
+          234,
+          190,
+          44,
+          15,
+          229,
+          160,
+          52,
+          108,
+          167,
+          224,
+          161,
+          4,
+          173,
+          192,
+          252,
+          118,
+          79,
+          82,
+          141
+        ]
+      },
+      "profile_generation": {
+        "status": "computed",
+        "value": 1
+      },
+      "rewrite_algorithm_version": {
+        "status": "computed",
+        "value": 2
+      },
+      "ruleset_digest": {
+        "status": "computed",
+        "value": [
+          162,
+          93,
+          95,
+          163,
+          168,
+          114,
+          20,
+          25,
+          253,
+          221,
+          190,
+          64,
+          244,
+          71,
+          44,
+          47,
+          188,
+          165,
+          220,
+          144,
+          118,
+          96,
+          244,
+          249,
+          211,
+          230,
+          92,
+          108,
+          99,
+          189,
+          67,
+          162
+        ]
+      },
+      "scope_digest": {
+        "status": "computed",
+        "value": null
+      },
+      "statement_digest": {
+        "status": "computed",
+        "value": "<run_digest>"
+      }
+    },
+    "observations": {
+      "cost": null,
+      "rows": null,
+      "scn_bounds": null,
+      "statuses": {},
+      "timings": {}
+    },
+    "version": 1
+  },
+  "cost": {
+    "status": "estimated",
+    "value": {
+      "bytes": 26,
+      "cardinality": 1,
+      "max_query_cost": null,
+      "note": "cost and cardinality are the Oracle optimizer's RELATIVE estimates for ranking candidate plans (derived from the current statistics), not wall-clock time and not a guarantee of runtime; any of cost/cardinality/bytes may be null when statistics are absent or under RULE-mode optimization",
+      "statement_id": "<statement_id>",
+      "total_cost": 2,
+      "within_max_query_cost": null
+    }
+  },
+  "dependents": {
+    "reason": "no_effect",
+    "status": "not_applicable"
+  },
+  "effects": {
+    "reason": "no_source",
+    "status": "not_applicable"
+  },
+  "locks": {
+    "status": "estimated",
+    "value": {
+      "kind": "dml_target_tables",
+      "locks": [
+        {
+          "mode": "row_exclusive",
+          "object": "T_RUN_<run_id>",
+          "owner": "W4O_<run_id>"
+        }
+      ]
+    }
+  },
+  "reversibility": {
+    "status": "computed",
+    "value": "rolled_back_by_default"
+  },
+  "rows": {
+    "status": "estimated",
+    "value": {
+      "kind": "snapshot_estimate",
+      "profile_generation": 1,
+      "scn": {
+        "kind": "window",
+        "scn_after": "<scn>",
+        "scn_before": "<scn>"
+      },
+      "value": 1
+    }
+  },
+  "sast": {
+    "reason": "no_source",
+    "status": "not_applicable"
+  }
+}
