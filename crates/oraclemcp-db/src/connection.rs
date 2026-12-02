@@ -3955,33 +3955,8 @@ mod driver {
         let mut rows = std::mem::take(&mut result.rows);
         let mut previous_row = rows.last().cloned();
         let has_parent_result = !columns.is_empty();
-        if has_parent_result
-            && rows.is_empty()
-            && cursor_id != 0
-            && columns_require_define(&columns)
-        {
-            let timeout_ms =
-                limits.effective_timeout_ms(cx, "oracle_db.query_rows.define_fetch")?;
-            let fetch_result = bounded_fetch_batch(
-                timeout_ms,
-                pending.inner.define_and_fetch_rows_with_columns(
-                    cx,
-                    cursor_id,
-                    FETCH_BATCH_ROWS,
-                    &columns,
-                    None,
-                ),
-            )
-            .await;
-            let fetched = resolve_fetch_batch(cx, pending.inner, fetch_result, opts).await?;
-            pending.track_result(&fetched);
-            if !fetched.columns.is_empty() {
-                columns = fetched.columns.clone();
-            }
-            previous_row = fetched.rows.last().cloned();
-            rows.extend(fetched.rows);
-            result.more_rows = fetched.more_rows;
-        }
+        // A cached execute can already report EOF for a LOB with no matching row.
+        // Only a live result needs its next batch, even when it requires a define.
         while has_parent_result && result.more_rows && cursor_id != 0 {
             let timeout_ms = limits.effective_timeout_ms(cx, "oracle_db.query_rows.fetch")?;
             let fetch_result = if columns_require_define(&columns) {
@@ -4084,34 +4059,6 @@ mod driver {
                 .map(|column| column.name().to_owned())
                 .collect();
             let mut builder = QueryPageBuilder::new(caps, offset, column_names);
-
-            if has_parent_result
-                && rows.is_empty()
-                && cursor_id != 0
-                && columns_require_define(&columns)
-            {
-                let timeout_ms =
-                    limits.effective_timeout_ms(cx, "oracle_db.query_bounded_page.define_fetch")?;
-                let fetch = bounded_fetch_batch(
-                    timeout_ms,
-                    pending.inner.define_and_fetch_rows_with_columns(
-                        cx,
-                        cursor_id,
-                        BOUNDED_PAGE_FETCH_ROWS,
-                        &columns,
-                        None,
-                    ),
-                )
-                .await;
-                let fetched = resolve_fetch_batch(cx, pending.inner, fetch, opts).await?;
-                pending.track_result(&fetched);
-                if !fetched.columns.is_empty() {
-                    columns = fetched.columns.clone();
-                }
-                previous_row = fetched.rows.last().cloned();
-                rows.extend(fetched.rows);
-                result.more_rows = fetched.more_rows;
-            }
 
             loop {
                 while let Some(row) = rows.pop_front() {
@@ -6192,6 +6139,84 @@ mod driver {
                 password: Some(std::env::var("ORACLEMCP_TEST_PASSWORD").ok()?),
                 ..Default::default()
             })
+        }
+
+        #[cfg(feature = "live-xe")]
+        fn cached_clob_key_lookup(bounded: bool) {
+            use crate::OracleConnection;
+            let mut opts =
+                live_opts_from_env().expect("explicit disposable Oracle account required");
+            opts.statement_cache_size = Some(20);
+            let owner = opts.username.clone().unwrap();
+            let mode = if bounded { "PAGE" } else { "ROWS" };
+            let table = format!("OMCP_CLOB_{mode}_{}", std::process::id());
+            let sql = crate::query::read_lob_sql(&owner, &table, "C_VAL", "ID").unwrap();
+            let reactor = asupersync::runtime::reactor::create_reactor().unwrap();
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .with_reactor(reactor)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let cx = Cx::current().unwrap();
+                let conn = RustOracleConnection::connect(&cx, opts).await.unwrap();
+                conn.execute(
+                    &cx,
+                    &format!("CREATE TABLE {table} (ID NUMBER PRIMARY KEY, C_VAL CLOB)"),
+                    &[],
+                )
+                .await
+                .unwrap();
+                let observed: Result<Vec<usize>, DbError> = async {
+                    conn.execute(
+                        &cx,
+                        &format!("INSERT INTO {table} VALUES (1, TO_CLOB('fixture'))"),
+                        &[],
+                    )
+                    .await?;
+                    let mut counts = Vec::new();
+                    // Warm the same statement before the missing-key execute, then reuse it again.
+                    for key in ["1", "1", "999", "1"] {
+                        let binds = [OracleBind::String(key.into())];
+                        let rows = if bounded {
+                            conn.query_bounded_page(
+                                &cx,
+                                &sql,
+                                &binds,
+                                QueryCaps::default(),
+                                0,
+                                &SerializeOptions::default(),
+                            )
+                            .await?
+                            .expect("native driver supports bounded paging")
+                            .row_count
+                        } else {
+                            conn.query_rows(&cx, &sql, &binds).await?.len()
+                        };
+                        counts.push(rows);
+                    }
+                    Ok(counts)
+                }
+                .await;
+                conn.execute(&cx, &format!("DROP TABLE {table} PURGE"), &[])
+                    .await
+                    .unwrap();
+                conn.close(&cx).await.unwrap();
+                assert_eq!(observed.unwrap(), [1, 1, 0, 1]);
+            });
+        }
+
+        #[cfg(feature = "live-xe")]
+        #[test]
+        #[ignore = "requires a disposable Oracle account with CREATE TABLE"]
+        fn cached_clob_key_lookup_returns_empty_rows_after_eof() {
+            cached_clob_key_lookup(false);
+        }
+
+        #[cfg(feature = "live-xe")]
+        #[test]
+        #[ignore = "requires a disposable Oracle account with CREATE TABLE"]
+        fn cached_clob_key_lookup_returns_empty_page_after_eof() {
+            cached_clob_key_lookup(true);
         }
 
         #[cfg(feature = "live-xe")]
