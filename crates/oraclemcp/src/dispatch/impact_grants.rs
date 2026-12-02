@@ -500,7 +500,7 @@ pub(super) struct FactProbeContext<'a> {
 struct DecisiveFactProbe {
     root: Option<DependentObject>,
     ddl: bool,
-    creates_object: bool,
+    permits_absent_target: bool,
     no_schema_object: bool,
 }
 
@@ -713,9 +713,9 @@ impl DecisiveFactProbe {
 
     fn for_sql(sql: &str) -> Self {
         let ddl_target = impact::ddl_dependency_target(sql);
-        let creates_object = ddl_target
+        let permits_absent_target = ddl_target
             .as_ref()
-            .is_some_and(|target| target.creates_object);
+            .is_some_and(|target| target.permits_absent_target);
         let ddl =
             ddl_target.is_some() || sql.trim_start().to_ascii_uppercase().starts_with("ALTER ");
         let root = ddl_target.map(|target| target.root).or_else(|| {
@@ -756,7 +756,7 @@ impl DecisiveFactProbe {
         Self {
             root,
             ddl,
-            creates_object,
+            permits_absent_target,
             no_schema_object: statement_scoped,
         }
     }
@@ -875,9 +875,9 @@ impl DecisiveFactProbe {
             OracleBind::String(root.object_type.clone()),
             OracleBind::I64(2),
         ];
-        let own_create =
-            self.creates_object && session_user.as_deref() == Some(root.owner.as_str());
-        let (catalog, binds) = if own_create {
+        let own_absence_lookup =
+            self.permits_absent_target && session_user.as_deref() == Some(root.owner.as_str());
+        let (catalog, binds) = if own_absence_lookup {
             (CatalogQueryId::CreateTargetUserObject, &object_binds[1..3])
         } else {
             (CatalogQueryId::ClosureMemberObject, &object_binds[..])
@@ -885,7 +885,7 @@ impl DecisiveFactProbe {
         let mut metadata = self.read(context, catalog, binds, &mut queries).await?;
         // ALL_OBJECTS can establish presence in another schema, but only
         // DBA_OBJECTS can establish absence there in the current edition.
-        if self.creates_object && !own_create && metadata.as_deref() == Some(&[]) {
+        if self.permits_absent_target && !own_absence_lookup && metadata.as_deref() == Some(&[]) {
             metadata = self
                 .read(
                     context,
@@ -905,7 +905,7 @@ impl DecisiveFactProbe {
             [row] => Some(row),
             _ => None,
         });
-        let absent = self.creates_object && metadata.as_deref() == Some(&[]);
+        let absent = self.permits_absent_target && metadata.as_deref() == Some(&[]);
         let identity = if absent {
             computed(json!({
                 "owner": root.owner, "name": root.name, "object_type": root.object_type, "absent": true
@@ -922,8 +922,8 @@ impl DecisiveFactProbe {
                 })
         };
         // Dependency traversal cannot supply a missing or ambiguous exact
-        // CREATE target identity. Leave that decisive field unavailable.
-        if self.creates_object && !matches!(&identity, FieldStatus::Computed { .. }) {
+        // target identity for CREATE or conditional DROP. Leave that decisive field unavailable.
+        if self.permits_absent_target && !matches!(&identity, FieldStatus::Computed { .. }) {
             decisive.objects = unknown();
             return Ok(Some(queries));
         }
@@ -1749,7 +1749,7 @@ impl BoundImpact {
             probe: DecisiveFactProbe {
                 root: None,
                 ddl: false,
-                creates_object: false,
+                permits_absent_target: false,
                 no_schema_object: false,
             },
             query_count: Some(0),
@@ -1804,7 +1804,7 @@ impl BoundImpact {
             |root| DecisiveFactProbe {
                 root: Some(root.clone()),
                 ddl: true,
-                creates_object: false,
+                permits_absent_target: false,
                 no_schema_object: false,
             },
         );

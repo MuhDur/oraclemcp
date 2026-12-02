@@ -14,6 +14,9 @@
       "name": "T_COND_CREATE",
       "object_type": "TABLE"
     },
+    "cleanup": [
+      {"sql": "DROP TABLE IF EXISTS \"${owner}\".\"T_COND_CREATE\" PURGE"}
+    ],
     "setup": [],
     "call": {
       "arguments": {
@@ -93,6 +96,9 @@
       "name": "Café.Index",
       "object_type": "INDEX"
     },
+    "cleanup": [
+      {"sql": "DROP TABLE IF EXISTS \"${owner}\".\"T_COND_INDEX_BASE\" PURGE"}
+    ],
     "setup": [
       {
         "sql": "CREATE TABLE \"${owner}\".\"T_COND_INDEX_BASE\" (N NUMBER)"
@@ -212,6 +218,9 @@
       "name": "T_COND_DROP_PRESENT",
       "object_type": "TABLE"
     },
+    "cleanup": [
+      {"sql": "DROP TABLE IF EXISTS \"${owner}\".\"T_COND_DROP_PRESENT\" PURGE"}
+    ],
     "setup": [
       {
         "sql": "CREATE TABLE \"${owner}\".\"T_COND_DROP_PRESENT\" (ID NUMBER)"

@@ -505,7 +505,7 @@ pub(super) fn dependency_target_prefix(sql: &str) -> Option<(Option<String>, Str
 
 pub(super) struct DdlDependencyTarget {
     pub(super) root: DependentObject,
-    pub(super) creates_object: bool,
+    pub(super) permits_absent_target: bool,
 }
 
 pub(super) fn ddl_dependency_target(sql: &str) -> Option<DdlDependencyTarget> {
@@ -593,7 +593,7 @@ pub(super) fn ddl_dependency_target(sql: &str) -> Option<DdlDependencyTarget> {
             name,
             object_type: kind.to_owned(),
         },
-        creates_object: verb == "CREATE",
+        permits_absent_target: verb == "CREATE" || (verb == "DROP" && analysis.is_some()),
     })
 }
 
@@ -2414,7 +2414,11 @@ mod tests {
                 parse_single_ddl_target(&sql).unwrap(),
                 parse_single_ddl_target(&plain).unwrap()
             );
-            assert!(!ddl_dependency_target(&sql).unwrap().creates_object);
+            assert_eq!(
+                ddl_dependency_target(&sql).unwrap().permits_absent_target,
+                verb == "DROP"
+            );
+            assert!(!ddl_dependency_target(&plain).unwrap().permits_absent_target);
         }
         for sql in [
             "DROP TABLE IF EXISTS",

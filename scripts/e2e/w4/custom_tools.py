@@ -119,6 +119,7 @@ class PackageLane:
         self.driver, self.binary, self.connection = driver, binary, connection
         self.lane, self.transport, self.client = lane, transport, None
         self.owner = "W4O_" + fixture_id
+        self.sequence = "SEQ_W4_" + fixture_id
         self.marker = "W4_MASK_" + secrets.token_hex(18)
         self.marker_seen = threading.Event()
         driver.require(re.fullmatch(r"W4O_W4[0-9]{4}[A-F0-9]{6}", self.owner), "invalid package fixture owner")
@@ -146,7 +147,6 @@ class PackageLane:
         statements = [
             f"CREATE TABLE {owner}.W4_PKG_ROWS (ID NUMBER PRIMARY KEY)",
             f"CREATE TABLE {owner}.W4_PKG_MASK (SECRET_TEXT VARCHAR2(100))",
-            f"CREATE SEQUENCE {owner}.W4_PKG_SEQ START WITH 1 NOCACHE",
         ]
         # ALL_DEPENDENCIES is per package. A refused SYS dependency in a
         # sibling fixture must not change the proof of the pure function.
@@ -158,6 +158,7 @@ class PackageLane:
         connection.cursor().execute(f"INSERT INTO {owner}.W4_PKG_MASK VALUES (:1)", [self.marker])
         connection.commit()
         initial_state = self.snapshot()
+        driver.require(initial_state["sequence"] == 100, "package sequence observer must start before its first NEXTVAL")
         ids = dict(connection.cursor().execute(
             "SELECT procedure_name,subprogram_id FROM all_procedures WHERE owner=:1 AND object_name='W4_PACKAGE_' || procedure_name "
             "AND procedure_name IS NOT NULL", [owner]).fetchall())
@@ -253,7 +254,7 @@ class PackageLane:
                              "AND object_name IN ('W4_PKG_CREATED','W4_PKG_MIXED','W4_PKG_VARIABLE') "
                              "ORDER BY object_name", [self.owner]).fetchall()
         sequence, = cur.execute("SELECT last_number FROM all_sequences WHERE sequence_owner=:1 "
-                                "AND sequence_name='W4_PKG_SEQ'", [self.owner]).fetchone()
+                                "AND sequence_name=:2", [self.owner, self.sequence]).fetchone()
         transactions, = cur.execute("SELECT COUNT(*) FROM v$transaction t JOIN v$session s ON s.taddr=t.addr "
                                     "WHERE s.username=:1", [self.owner]).fetchone()
         return {"processed": int(processed), "tables": [name for name, in tables],
@@ -280,6 +281,7 @@ class PackageLane:
                 d.require(d.tool_payload(switched).get("isError") is not True, "package profile switch failed")
                 self.current_profile = profile
             before = self.snapshot()
+            d.require(before["sequence"] == 100, "package sequence observer has already allocated its first cache")
             findings = self.masked_findings if tool in MASKED else self.findings
             checks = [f for f in findings if f["name"] == tool]
             if reason:

@@ -20222,6 +20222,7 @@ fn anonymous_approval_binds_by_statement_digest_with_no_object_identity() {
 
 fn absent_create_dispatcher() -> (Arc<ExecState>, OracleDispatcher) {
     let state = Arc::new(ExecState::default());
+    *state.conditional_ddl_server_version.lock().unwrap() = Some("23.0.0.0.0".into());
     for id in [
         CatalogQueryId::ClosureMemberObject,
         CatalogQueryId::CreateTargetUserObject,
@@ -20262,7 +20263,7 @@ fn create_absent_view_requires_compile_proof_before_confirmation() {
 }
 
 #[test]
-fn create_absent_target_mints_and_applies_with_bound_identity() {
+fn ddl_absent_target_mints_and_applies_with_bound_identity() {
     for (sql, owner, name, kind, authority) in [
         (
             "CREATE TABLE new_t (N NUMBER)",
@@ -20283,6 +20284,20 @@ fn create_absent_target_mints_and_applies_with_bound_identity() {
             "CREATE TABLE OTHER.NEW_T (N NUMBER)",
             "OTHER",
             "NEW_T",
+            "TABLE",
+            CatalogQueryId::CreateTargetDbaObject,
+        ),
+        (
+            "DROP TABLE IF EXISTS new_t",
+            "APP",
+            "NEW_T",
+            "TABLE",
+            CatalogQueryId::CreateTargetUserObject,
+        ),
+        (
+            "DROP TABLE IF EXISTS OTHER.\"New_T\"",
+            "OTHER",
+            "New_T",
             "TABLE",
             CatalogQueryId::CreateTargetDbaObject,
         ),
@@ -20777,7 +20792,23 @@ fn conditional_ddl_requires_supported_server_on_preview_and_apply() {
 }
 
 #[test]
-fn create_absent_target_appearing_before_apply_requires_repreview() {
+fn ddl_absent_target_does_not_authorize_an_unconditional_drop() {
+    let (state, dispatcher) = absent_create_dispatcher();
+    let error = dispatcher
+        .dispatch(
+            "oracle_preview_sql",
+            json!({"sql":"DROP TABLE APP.NEW_T", "commit":true}),
+        )
+        .expect_err("ordinary DROP requires an existing target");
+    assert_eq!(error.error_class, ErrorClass::ImpactDecisiveUnavailable);
+    assert_eq!(error.impact_decisive.unwrap().field, "object_identities");
+    assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+    assert!(executed_statements(&state).is_empty());
+    assert_eq!(state.commits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn ddl_absent_target_appearing_before_apply_requires_repreview() {
     let assert_repreview = |sql: &str| {
         let (state, dispatcher) = absent_create_dispatcher();
         let preview = dispatcher
@@ -20806,12 +20837,14 @@ fn create_absent_target_appearing_before_apply_requires_repreview() {
         assert_eq!(state.commits.load(Ordering::SeqCst), 0);
     };
     assert_repreview("CREATE TABLE APP.NEW_T (N NUMBER)");
+    assert_repreview("DROP TABLE IF EXISTS APP.NEW_T");
+    assert_repreview("DROP TABLE IF EXISTS OTHER.NEW_T");
     #[cfg(feature = "plsql-intelligence")]
     assert_repreview(ABSENT_VIEW);
 }
 
 #[test]
-fn create_absent_target_requires_unambiguous_authoritative_lookup() {
+fn ddl_absent_target_requires_unambiguous_authoritative_lookup() {
     for (sql, catalog) in [
         (
             "CREATE TABLE OTHER.NEW_T (N NUMBER)",
@@ -20823,6 +20856,18 @@ fn create_absent_target_requires_unambiguous_authoritative_lookup() {
         ),
         #[cfg(feature = "plsql-intelligence")]
         (ABSENT_OTHER_VIEW, CatalogQueryId::CreateTargetDbaObject),
+        (
+            "DROP TABLE IF EXISTS APP.NEW_T",
+            CatalogQueryId::CreateTargetUserObject,
+        ),
+        (
+            "DROP TABLE IF EXISTS OTHER.NEW_T",
+            CatalogQueryId::ClosureMemberObject,
+        ),
+        (
+            "DROP TABLE IF EXISTS OTHER.NEW_T",
+            CatalogQueryId::CreateTargetDbaObject,
+        ),
         (
             "CREATE TABLE NEW_T (N NUMBER)",
             CatalogQueryId::CreateTargetDbaObject,
