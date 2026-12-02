@@ -242,6 +242,41 @@ class PackageLane:
             [self.owner, target]).fetchone()
         return int(count), int(executions)
 
+    def verify_ddl_session_retired(self, elevation_records, execution_records):
+        require = self.driver.require
+        primary_records = [r for r in elevation_records
+                           if r["tool"] == "oracle_set_session_level" and r["outcome"] == "SUCCEEDED"]
+        require(len(primary_records) == 1, "DDL case lacks an unambiguous primary-session step-up")
+        require([r["outcome"] for r in execution_records] == ["PENDING", "SUCCEEDED"],
+                "DDL case lacks its ordered execution audit pair")
+        primary_record, = primary_records
+        pending, succeeded = execution_records
+        require(primary_record["seq"] < pending["seq"] < succeeded["seq"] and primary_record.get("subject")
+                and primary_record["subject"] == pending["subject"] == succeeded["subject"]
+                and pending.get("statement_digest") and pending["statement_digest"] == succeeded.get("statement_digest"),
+                "DDL execution audit pair does not match the step-up subject and confirmed statement")
+
+        def identity(record):
+            evidence = record.get("db_evidence") or {}
+            require(record.get("signature") and evidence.get("availability") == "captured"
+                    and evidence.get("session_user") == self.owner and evidence.get("instance_name")
+                    and evidence.get("sid") and evidence.get("serial_number"),
+                    "DDL audit lacks a signed fixture session identity")
+            return evidence["instance_name"], int(evidence["sid"]), int(evidence["serial_number"])
+
+        primary, execution = identity(primary_record), identity(pending)
+        require(identity(succeeded) == execution, "DDL execution session changed across its audit pair")
+        require(primary != execution, "DDL ran on the primary session")
+        sessions = self.connection.cursor().execute(
+            "SELECT i.instance_name,s.sid,s.serial# FROM gv$session s JOIN gv$instance i ON i.inst_id=s.inst_id "
+            "WHERE (i.instance_name,s.sid,s.serial#) IN ((:1,:2,:3),(:4,:5,:6))",
+            (*primary, *execution)).fetchall()
+        require(sessions.count(primary) == 1, "primary session missing after one-shot DDL")
+        require(execution not in sessions, "one-shot DDL execution session still present after response")
+        return {"primary_audit_seq": primary_record["seq"], "pending_audit_seq": pending["seq"],
+                "terminal_audit_seq": succeeded["seq"], "primary_sessions_after": sessions.count(primary),
+                "execution_sessions_after": sessions.count(execution)}
+
     def snapshot(self):
         # The isolated schema has exactly one observed DML statement. V$SQL retains
         # its execution and row counts across rollback. The harness query uses binds.
@@ -311,9 +346,11 @@ class PackageLane:
                     d.verify_expect({"json_subset": {"error_class": "CHALLENGE_REQUIRED",
                                                      "statement_outcome": "not_started"}}, below, None)
                     d.require(self.snapshot() == before, "below-level request changed the database")
+                elevation_start = len(d.audit_records(self.audit))
                 d.elevate(self.client, case["level"])
                 d.require(tool in d.list_tools(self.client), f"missing signed tool {tool}, findings {checks}")
-                start = len(d.audit_records(self.audit))
+                elevated_records = d.audit_records(self.audit)
+                start = len(elevated_records)
                 reply = self.call(tool, args)
                 if case["level"] != "READ_ONLY":
                     d.verify_expect({"json_subset": {"status": "confirmation_required",
@@ -323,6 +360,10 @@ class PackageLane:
                     reply = self.call(tool, {**args, "confirm": preview["confirmation_token"]})
                 d.verify_expect(case["expect"], reply, None)
                 actual = d.tool_payload(reply)["structuredContent"]
+                records = [r for r in d.audit_records(self.audit)[start:] if r["tool"] == tool]
+                if tool == "w4_pkg_create":
+                    row["one_shot_session"] = self.verify_ddl_session_retired(
+                        elevated_records[elevation_start:], records)
                 after = self.snapshot()
                 proof = actual["routine_effects"]
                 observed = custom_tool_proof_vs_behaviour_differential(d, before, after, proof)
@@ -334,7 +375,6 @@ class PackageLane:
                           and set(before["tables"]) <= set(after["tables"])
                           and new_tables == ({"W4_PKG_CREATED"} if tool == "w4_pkg_create" else set()),
                           f"unexpected package effects: before {before}, after {after}")
-                records = [r for r in d.audit_records(self.audit)[start:] if r["tool"] == tool]
                 d.require(all(any(d.deep_subset(expected, r) for r in records) for expected in case["audit_expect"]),
                           "package audit lacks the required terminal outcome")
                 for r in records:
