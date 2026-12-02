@@ -697,13 +697,7 @@ impl OracleDispatcher {
         // evidence probe is added to the read path. Persist only typed causes;
         // parser messages and bind values must never enter the signed chain.
         if let Some(auditor) = &self.auditor {
-            let mut subject = audit_subject(context, &self.default_audit_subject);
-            if let Some(session_id) = context.http_session_id() {
-                // The transport supplies this identity, never tool arguments.
-                // Retain the principal namespace/id and append its session tag,
-                // just as the stdio broker's subject already does.
-                subject.stable_id = format!("{}:session:{session_id}", subject.stable_id);
-            }
+            let subject = audit_subject(context, &self.default_audit_subject);
             let mut draft = audit_draft(
                 AuditEntryCtx {
                     auditor: Some(auditor),

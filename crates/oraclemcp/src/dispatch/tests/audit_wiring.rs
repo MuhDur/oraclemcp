@@ -1957,10 +1957,7 @@ fn guard_refusals_are_signed_redacted_and_bound_to_transport_identity() {
                     .collect::<String>()
         );
         assert_eq!(record.subject.kind, "oauth");
-        assert_eq!(
-            record.subject.stable_id,
-            "synthetic-principal:session:synthetic-session"
-        );
+        assert_eq!(record.subject.stable_id, "synthetic-principal");
         let cause = record.failure.as_ref().expect("typed refusal cause");
         assert_eq!(
             serde_json::to_value(expected_class).unwrap(),
@@ -2131,10 +2128,7 @@ fn policy_refusals_are_signed_once_redacted_and_never_execute() {
             "POLICY_DENIED"
         );
         assert_eq!(record.subject.kind, "oauth");
-        assert_eq!(
-            record.subject.stable_id,
-            "synthetic-policy-principal:session:synthetic-policy-session"
-        );
+        assert_eq!(record.subject.stable_id, "synthetic-policy-principal");
         let material = args
             .get("sql")
             .and_then(Value::as_str)
@@ -2437,8 +2431,10 @@ fn async_and_stream_guard_refusals_append_once_per_call() {
     });
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let records = sink.records();
-    assert!(records.iter().all(|r| r.decision == AuditDecision::Blocked
-        && r.subject.stable_id == "synthetic-principal:session:synthetic-stream-session"));
+    assert!(
+        records.iter().all(|r| r.decision == AuditDecision::Blocked
+            && r.subject.stable_id == "synthetic-principal")
+    );
     assert!(
         !serde_json::to_string(&records)
             .unwrap()
@@ -2510,6 +2506,174 @@ fn structured_compile_refusal_hashes_statement_identity_without_auth_material() 
     let key = SigningKey::new("test-key", b"0123456789abcdef0123456789abcdef".to_vec()).unwrap();
     assert_eq!(
         verify_records(&records, &[key]),
+        VerifyOutcome::Ok {
+            records: records.len()
+        }
+    );
+}
+
+#[test]
+fn http_oauth_elevation_and_guard_refusal_sign_the_same_subject() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use oraclemcp_core::{HttpRequest, HttpTransportConfig, OAuthEnforcement, handle_http_request};
+
+    let (auditor, sink) = auditor_with_sink();
+    let dispatcher = dispatcher_with_conn(
+        Box::new(ExecRecordingMock::new(Arc::new(ExecState::default()))),
+        escalatable_read_only(),
+        auditor,
+    );
+    let registry = tool_registry();
+    let capabilities = oraclemcp_core::CapabilitiesReport::new(
+        "test",
+        registry.tools.clone(),
+        OperatingLevel::ReadOnly,
+        oraclemcp_core::FeatureTiers {
+            live_db: true,
+            engine: false,
+            http_transport: true,
+        },
+    );
+    let server =
+        oraclemcp_core::OracleMcpServer::new("test", registry, capabilities, Arc::new(dispatcher));
+    let issuer = "https://issuer.test";
+    let resource = "http://127.0.0.1/mcp";
+    let key = b"synthetic-http-test-signing-key-only";
+    let config = HttpTransportConfig {
+        allowed_hosts: vec!["127.0.0.1".into()],
+        json_response: true,
+        stateful: true,
+        session_store: Some(Arc::default()),
+        oauth: Some(Arc::new(OAuthEnforcement {
+            config: oraclemcp_auth::ResourceServerConfig {
+                resource: resource.into(),
+                allowed_issuers: vec![issuer.into()],
+                authorization_servers: vec![issuer.into()],
+                required_scopes: vec![],
+            },
+            verifier: Arc::new(oraclemcp_auth::Hs256Verifier::new(key.to_vec()).unwrap()),
+            metadata_url: format!("{issuer}/metadata"),
+        })),
+        ..Default::default()
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claims = json!({"iss":issuer,"aud":resource,"sub":"auditor","client_id":"test-client",
+        "scope":"oracle:admin","jti":"audit-session-test","iat":now,"exp":now+300});
+    let unsigned = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"at+jwt"}"#),
+        URL_SAFE_NO_PAD.encode(claims.to_string())
+    );
+    let bearer = format!(
+        "Bearer {unsigned}.{}",
+        URL_SAFE_NO_PAD.encode(oraclemcp_audit::hmac_sha256(key, unsigned.as_bytes()))
+    );
+    let post = |id, method, params: Value, session: Option<&str>| {
+        let mut headers = vec![
+            ("host", "127.0.0.1"),
+            ("content-type", "application/json"),
+            ("accept", "application/json, text/event-stream"),
+            ("authorization", bearer.as_str()),
+        ];
+        if let Some(session) = session {
+            headers.extend([
+                ("mcp-session-id", session),
+                ("mcp-protocol-version", oraclemcp_core::PROTOCOL_VERSION),
+            ]);
+        }
+        let body = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        let response = handle_http_request(
+            &server,
+            &config,
+            HttpRequest::new("POST", "/mcp", headers, body.to_string().into_bytes())
+                .with_peer_loopback(true),
+        );
+        assert_eq!(
+            response.status,
+            200,
+            "HTTP {method}: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+        response
+    };
+    let init = post(
+        1,
+        "initialize",
+        json!({"protocolVersion":oraclemcp_core::PROTOCOL_VERSION,"capabilities":{},"clientInfo":{"name":"audit-test","version":"1"}}),
+        None,
+    );
+    let session = init.header("mcp-session-id").unwrap();
+    let call = |id, name, args| {
+        let r = post(
+            id,
+            "tools/call",
+            json!({"name":name,"arguments":args}),
+            Some(session),
+        );
+        let body = std::str::from_utf8(&r.body).unwrap();
+        let reply = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str::<Value>(data).unwrap())
+            .find(|message| message["id"] == json!(id))
+            .expect("stateful HTTP response event");
+        reply["result"]["structuredContent"].clone()
+    };
+    let preview = call(
+        2,
+        "oracle_set_session_level",
+        json!({"level":"READ_WRITE","ttl_seconds":60}),
+    );
+    let confirm = preview["confirmation"]["confirm"]
+        .as_str()
+        .expect("elevation preview");
+    let applied = call(
+        3,
+        "oracle_set_session_level",
+        json!({"level":"READ_WRITE","ttl_seconds":60,"execute":true,"confirm":confirm}),
+    );
+    assert_eq!(
+        applied["session"]["current_level"], "READ_WRITE",
+        "{applied}"
+    );
+    let refused = call(
+        4,
+        "oracle_query",
+        json!({"sql":"DELETE FROM APP.T WHERE ID=1"}),
+    );
+    assert_eq!(refused["isError"], true, "{refused}");
+    let records = sink.records();
+    let successes: Vec<_> = records
+        .iter()
+        .filter(|r| r.tool == "oracle_set_session_level" && r.outcome == AuditOutcome::Succeeded)
+        .collect();
+    let refusals: Vec<_> = records
+        .iter()
+        .filter(|r| r.tool == "oracle_query" && r.decision == AuditDecision::Blocked)
+        .collect();
+    assert_eq!(successes.len(), 1);
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(
+        refusals[0].failure.as_ref().unwrap().error_class(),
+        refused["error_class"].as_str().unwrap()
+    );
+    assert_eq!(refusals[0].subject, successes[0].subject);
+    let subject = &successes[0].subject;
+    assert_eq!(subject.kind, "oauth");
+    let principal = format!("iss={issuer}\nsub=auditor\nclient_id=test-client");
+    assert_eq!(
+        subject.stable_id,
+        oraclemcp_audit::sha256_hex(principal.as_bytes())
+            .strip_prefix("sha256:")
+            .unwrap()
+    );
+    let audit_key =
+        SigningKey::new("test-key", b"0123456789abcdef0123456789abcdef".to_vec()).unwrap();
+    assert_eq!(
+        verify_records(&records, &[audit_key]),
         VerifyOutcome::Ok {
             records: records.len()
         }
