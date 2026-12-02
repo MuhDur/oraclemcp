@@ -3,7 +3,7 @@ use oraclemcp_audit::HmacSha256Key;
 use oraclemcp_db::ExecuteOutcome;
 
 fn output_plan(ty: &str, max_bytes: u32, scalar: bool) -> PackageCallPlan {
-    let mut def = oraclemcp_core::parse_tools_file(&format!(r#"[[tool]]
+    let def = oraclemcp_core::parse_tools_file(&format!(r#"[[tool]]
 name = "app_output"
 description = "Typed bounded output fixture"
 routine = {{ owner = "APP", package = "PKG", member = "F", subprogram_id = 1 }}
@@ -11,6 +11,10 @@ closure_sha256 = "{}"
 args = [{{ oracle_type = "{ty}", direction = "RETURN", bind_name = "result", max_bytes = {max_bytes} }}]
 output = {{ scalar = {scalar}, max_rows = 3, max_bytes = 64 }}
 "#, "a".repeat(64))).unwrap().remove(0);
+    signed_output_plan(def)
+}
+
+fn signed_output_plan(mut def: oraclemcp_core::CustomToolDef) -> PackageCallPlan {
     let key = HmacSha256Key::new(b"package-output-unit-key-0123456789".to_vec()).unwrap();
     def.signature = Some(oraclemcp_core::sign(&def, &key));
     let bindings = def.args.clone();
@@ -43,6 +47,43 @@ fn output_scalar_return() {
     assert_eq!(value["value"], number);
     assert_eq!(value["truncated"], false);
     assert!(value.get("rows").is_none());
+}
+
+#[test]
+fn output_text_obeys_signed_schema_for_returns_and_out_binds() {
+    for ty in ["VARCHAR2", "NVARCHAR2"] {
+        for scalar in [true, false] {
+            let mut plan = output_plan(ty, 3, scalar);
+            if !scalar {
+                let mut def = plan.signed.definition().clone();
+                def.args[0].direction = PackageArgDirection::Out;
+                def.args[0].oracle_name = Some("P_RESULT".into());
+                plan = signed_output_plan(def);
+            }
+            let schema = plan.signed.definition().package_output_schema();
+            let validator = jsonschema::validator_for(&schema).unwrap();
+            for (text, expected) in [(Some("éé".into()), json!("é")), (None, Value::Null)] {
+                let value = result(&plan, OracleCell::new(ty, text));
+                let path = if scalar { "/value" } else { "/rows/0/result" };
+                assert_eq!(value.pointer(path), Some(&expected));
+                assert!(validator.is_valid(&value), "{ty}: {value}");
+            }
+            let raw = ExecuteOutcome::new(0, vec![OracleCell::binary(ty, vec![0xff])]);
+            match package_result(&plan, &raw) {
+                Err(error) => {
+                    assert_eq!(error.error_class, ErrorClass::RuntimeStateRequired);
+                    assert!(error.message.contains(&format!("undecodable text in {ty}")));
+                }
+                Ok(value) => {
+                    assert!(
+                        validator.is_valid(&value),
+                        "{ty} violated its signed schema: {value}"
+                    );
+                    panic!("{ty} returned undecodable text as a successful output");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -542,7 +583,7 @@ fn output_masked_profile_refused_at_execution_for_each_channel() {
 
 #[cfg(feature = "plsql-intelligence")]
 async fn output_dispatch(
-    dispatcher: &OracleDispatcher,
+    dispatcher: &dyn ToolDispatch,
     cx: &Cx,
     name: &str,
     args: Value,
@@ -558,7 +599,7 @@ async fn output_dispatch(
 
 #[cfg(feature = "plsql-intelligence")]
 async fn output_apply(
-    dispatcher: &OracleDispatcher,
+    dispatcher: &dyn ToolDispatch,
     cx: &Cx,
     name: &str,
     mut args: Value,
@@ -657,11 +698,15 @@ fn run_native_output(case: &str) {
             level.set_current_level(OperatingLevel::ReadWrite).unwrap();
             let auditor = Arc::new(Auditor::new(Box::new(MemoryAuditSink::new()), SigningKey::new("native-output", b"native-output-audit-key-0123456789".to_vec()).unwrap()));
             let primary = RustOracleConnection::connect(&cx,options.clone()).await.map_err(|e|e.to_string())?;
-            let dispatcher = OracleDispatcher::new_switchable_with_custom_tools(Box::new(primary),Some("native-output".into()),level,connector,CustomToolCatalog::with_pending(Vec::new(),pending),None).with_auditor(auditor);
+            let oracle = Arc::new(OracleDispatcher::new_switchable_with_custom_tools(Box::new(primary),Some("native-output".into()),level,connector,CustomToolCatalog::with_pending(Vec::new(),pending),None).with_auditor(auditor));
+            let dispatcher = oraclemcp_core::LaneRuntime::spawn_default("signed-package-output", oracle.clone());
             let result: Result<(),String> = Box::pin(async {
-                let surface = dispatcher.surface_state_with_cx(&cx,DispatchContext::default(),McpSurfaceDetail::LevelOnly).await.map_err(|e|e.message)?;
+                let surface = match dispatcher.mcp_surface_state(&cx,DispatchContext::default(),McpSurfaceDetail::LevelOnly).await {
+                    Outcome::Ok(Some(surface)) => surface,
+                    other => return Err(format!("signed output surface lookup failed: {other:?}")),
+                };
                 if surface.custom_catalog.tools.len() != count {
-                    let state = dispatcher.state.lock(&cx).await.unwrap();
+                    let state = oracle.state.lock(&cx).await.unwrap();
                     return Err(format!("output activation missing tools: {:?}",state.custom_catalog.package_plans));
                 }
                 match case {
@@ -701,8 +746,7 @@ fn run_native_output(case: &str) {
                 }
                 Ok(())
             }).await;
-            let state = dispatcher.state.lock(&cx).await.unwrap();
-            close_conn_cleanup(&cx,state.conn.as_ref()).await.map_err(|e|e.to_string())?;
+            ToolDispatch::close(&dispatcher,&cx,oraclemcp_core::DispatchCloseReason::ServerShutdown).await.map_err(|e|e.message)?;
             result
         }).await;
         for sql in [format!("DROP PACKAGE {owner}.{package}"),format!("DROP TABLE {owner}.{table} PURGE")] {

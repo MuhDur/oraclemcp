@@ -96,6 +96,20 @@ fn native_refcursor_output_uses_query_caps_and_number_strings() {
             assert_eq!(bytes.lines, ["é"]);
             assert_eq!(bytes.bytes, 2);
             assert_eq!(bytes.truncation.unwrap().kind, oraclemcp_db::OutputLimitKind::ByteLimit);
+            for line in ["abcd", "abcde"] {
+                conn.execute(&cx, "BEGIN SYS.DBMS_OUTPUT.PUT_LINE(:1); END;",
+                    &[oraclemcp_db::OracleBind::String(line.into())]).await.map_err(|e|e.to_string())?;
+                let output = conn.read_bounded_dbms_output(&cx, 2, 3).await.map_err(|e|e.to_string())?;
+                assert_eq!(output.lines, ["abc"], "{line}");
+                assert_eq!(output.bytes, 3);
+                assert!(output.truncated);
+                assert_eq!(output.truncation.unwrap().kind, oraclemcp_db::OutputLimitKind::ByteLimit);
+            }
+            conn.execute(&cx, "BEGIN SYS.DBMS_OUTPUT.PUT_LINE('a'); SYS.DBMS_OUTPUT.PUT_LINE('bcdef'); END;", &[]).await.map_err(|e|e.to_string())?;
+            let output = conn.read_bounded_dbms_output(&cx, 1, 3).await.map_err(|e|e.to_string())?;
+            assert_eq!(output.lines, ["a"]);
+            assert!(output.truncated);
+            assert_eq!(output.truncation.unwrap().kind, oraclemcp_db::OutputLimitKind::LineLimit);
             Ok(())
         }.await;
         conn.close(&cx).await.unwrap();

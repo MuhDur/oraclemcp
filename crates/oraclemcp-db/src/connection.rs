@@ -768,6 +768,24 @@ pub struct DbmsOutput {
     pub truncated: bool,
 }
 
+impl DbmsOutput {
+    fn push_line(&mut self, mut line: String, max_chars: usize) {
+        let mut chars = line.chars();
+        let kept = chars.by_ref().take(max_chars - self.char_count).count();
+        let omitted_bytes = chars.as_str().len();
+        self.char_count += kept;
+        if omitted_bytes != 0 {
+            self.truncated = true;
+            if kept == 0 {
+                return;
+            }
+            line.truncate(line.len() - omitted_bytes);
+        }
+        self.lines.push(line);
+        self.line_count = self.lines.len();
+    }
+}
+
 /// Byte-accurate diagnostic output with a typed reason for any cap.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundedDbmsOutput {
@@ -785,7 +803,8 @@ pub struct BoundedDbmsOutput {
 fn bound_dbms_output(output: DbmsOutput, max_lines: usize, max_bytes: usize) -> BoundedDbmsOutput {
     use crate::{OutputLimitKind, OutputTruncation};
     let mut bounded = BoundedDbmsOutput::default();
-    for line in output.lines {
+    let captured = output.lines.len();
+    for (index, line) in output.lines.into_iter().enumerate() {
         let (kind, limit, observed) = if bounded.lines.len() == max_lines {
             (
                 OutputLimitKind::LineLimit,
@@ -797,7 +816,12 @@ fn bound_dbms_output(output: DbmsOutput, max_lines: usize, max_bytes: usize) -> 
             while !line.is_char_boundary(end) {
                 end -= 1;
             }
-            let observed = bounded.bytes.checked_add(line.len());
+            // The character drain may have returned only a prefix of its final line.
+            let observed = if output.truncated && index + 1 == captured {
+                None
+            } else {
+                bounded.bytes.checked_add(line.len())
+            };
             bounded.bytes += end;
             if end > 0 {
                 bounded.lines.push(line[..end].to_owned());
@@ -8654,9 +8678,7 @@ mod driver {
         ) -> Result<DbmsOutput, DbError> {
             super::db_checkpoint(cx, "oracle_db.read_dbms_output.before")?;
             let limits = self.wire_limits()?;
-            let mut lines = Vec::new();
-            let mut char_count = 0usize;
-            let mut truncated = false;
+            let mut output = DbmsOutput::default();
             let mut inner = self.lock_inner(cx).await?;
             for _ in 0..max_lines {
                 let timeout =
@@ -8711,25 +8733,15 @@ mod driver {
                     }
                     None => String::new(),
                 };
-                let next_count = char_count.saturating_add(line.chars().count());
-                if next_count > max_chars {
-                    truncated = true;
+                output.push_line(line, max_chars);
+                if output.truncated {
                     break;
                 }
-                char_count = next_count;
-                lines.push(line);
             }
-            if lines.len() == max_lines {
-                truncated = true;
-            }
+            output.truncated |= output.line_count == max_lines;
             drop(inner);
             super::db_checkpoint(cx, "oracle_db.read_dbms_output.after")?;
-            Ok(DbmsOutput {
-                line_count: lines.len(),
-                lines,
-                char_count,
-                truncated,
-            })
+            Ok(output)
         }
 
         async fn commit(&self, cx: &Cx) -> Result<(), DbError> {
@@ -8818,6 +8830,52 @@ mod driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_dbms_output_lookahead_preserves_prefix_and_first_limit() {
+        let bounded = |lines: &[&str], max_lines: usize, max_bytes: usize| {
+            let mut drain = DbmsOutput::default();
+            for line in lines.iter().take(max_lines + 1) {
+                drain.push_line((*line).into(), max_bytes + 1);
+                if drain.truncated {
+                    break;
+                }
+            }
+            bound_dbms_output(drain, max_lines, max_bytes)
+        };
+        for (line, prefix, observed) in [
+            ("abcd", "abc", Some(4)),
+            ("abcde", "abc", None),
+            ("aéxyz", "aé", None),
+        ] {
+            let output = bounded(&[line], 2, 3);
+            assert_eq!(output.lines, [prefix]);
+            assert_eq!(output.bytes, 3);
+            assert!(output.truncated);
+            assert_eq!(
+                output.truncation,
+                Some(crate::OutputTruncation {
+                    kind: crate::OutputLimitKind::ByteLimit,
+                    limit: 3,
+                    observed,
+                })
+            );
+        }
+        let limited = bounded(&["a", "bcdef"], 1, 3);
+        assert_eq!(limited.lines, ["a"]);
+        assert_eq!(
+            limited.truncation.unwrap().kind,
+            crate::OutputLimitKind::LineLimit
+        );
+        let mut chars = DbmsOutput::default();
+        chars.push_line("é".into(), 2);
+        chars.push_line("🌿x".into(), 2);
+        assert_eq!(chars.lines, ["é", "🌿"]);
+        assert_eq!(
+            (chars.line_count, chars.char_count, chars.truncated),
+            (2, 2, true)
+        );
+    }
 
     #[test]
     fn output_dbms_output_bounded_and_flagged_truncated() {

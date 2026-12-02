@@ -82,6 +82,16 @@ pub(super) fn package_result(
         ..Default::default()
     };
     for (slot, cell) in slots.into_iter().zip(result.out_binds()) {
+        if matches!(
+            slot.oracle_type,
+            PackageOracleType::Varchar2 | PackageOracleType::Nvarchar2
+        ) && cell.bytes.is_some()
+        {
+            return Err(package_unavailable(format!(
+                "CUSTOM_TOOL_OUTPUT_UNAVAILABLE: undecodable text in {} output",
+                cell.oracle_type
+            )));
+        }
         let mut cell = cell.clone();
         if slot.oracle_type == PackageOracleType::Boolean
             && cell.oracle_type.eq_ignore_ascii_case("PL/SQL BOOLEAN")
