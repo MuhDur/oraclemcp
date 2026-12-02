@@ -1710,7 +1710,12 @@ pub(super) fn mock_approval_count_rows(sql: &str) -> Option<Vec<OracleRow>> {
         return Some(vec![semantic_row(&[("OBSERVED_SCN", Some("424242"))])]);
     }
     if sql.to_ascii_uppercase().contains("SELECT COUNT(*)") && sql.contains("impact_probe") {
-        return Some(vec![semantic_row(&[("COUNT(*)", Some("0"))])]);
+        return Some(vec![OracleRow {
+            columns: vec![(
+                "COUNT(*)".into(),
+                OracleCell::new("NUMBER", Some("0".into())),
+            )],
+        }]);
     }
     None
 }

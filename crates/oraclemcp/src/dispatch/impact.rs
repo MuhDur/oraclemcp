@@ -156,6 +156,7 @@ pub(super) struct PreparedDmlImpact {
     pub(super) statement_digest: [u8; 32],
     pub(super) bind_hmac: [u8; 32],
     pub(super) rows: FieldStatus<oraclemcp_guard::RowEstimate>,
+    pub(super) masked_rows: Option<oraclemcp_guard::RowEstimate>,
     pub(super) rows_supported: bool,
     pub(super) mutation: Option<oraclemcp_guard::mutation_closure::MutationEffectClosureV1>,
 }
@@ -184,6 +185,7 @@ pub(super) async fn compute_dml_approval_facts(
                 .value_hmac
         })
         .unwrap_or([0; 32]);
+    let mut masked_rows = None;
     let mut rows_supported = false;
     let mut mutation = None;
     let rows = async {
@@ -332,7 +334,8 @@ pub(super) async fn compute_dml_approval_facts(
         if use_as_of {
             count_args["as_of"] = json!({"scn":scn_before});
         }
-        let result = super::GuardedReadExecutor::new(ctx.dispatcher)
+        let count = std::sync::OnceLock::new();
+        let result = super::GuardedReadExecutor::for_impact_count(ctx.dispatcher, &count)
             .run_server_read(
                 cx,
                 ctx.state,
@@ -370,38 +373,30 @@ pub(super) async fn compute_dml_approval_facts(
         {
             return unavailable(UnavailableReason::CatalogUnavailable);
         }
-        let value = response
-            .get("rows")
-            .and_then(Value::as_array)
-            .filter(|rows| rows.len() == 1)
-            .and_then(|rows| rows[0].as_object())
-            .filter(|row| row.len() == 1)
-            .and_then(|row| row.values().next())
-            .and_then(|value| {
-                value
-                    .as_u64()
-                    .or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok()))
-            });
-        let Some(value) = value else {
-            return unavailable(UnavailableReason::CatalogUnavailable);
+        let Some(value) = count.into_inner() else {
+            return unavailable(UnavailableReason::ProbeValueUnparseable);
         };
-        FieldStatus::Estimated {
-            value: oraclemcp_guard::RowEstimate {
-                kind: oraclemcp_guard::RowEstimateKind::SnapshotEstimate,
-                value,
-                scn: oraclemcp_guard::ScnBounds::Window {
-                    scn_before,
-                    scn_after,
-                },
-                profile_generation,
+        let estimate = oraclemcp_guard::RowEstimate {
+            kind: oraclemcp_guard::RowEstimateKind::SnapshotEstimate,
+            value,
+            scn: oraclemcp_guard::ScnBounds::Window {
+                scn_before,
+                scn_after,
             },
+            profile_generation,
+        };
+        if response.get("mask_certificate").is_some() {
+            masked_rows = Some(estimate);
+            return unavailable(UnavailableReason::PolicyDenied);
         }
+        FieldStatus::Estimated { value: estimate }
     }
     .await;
     PreparedDmlImpact {
         statement_digest,
         bind_hmac,
         rows,
+        masked_rows,
         rows_supported,
         mutation,
     }

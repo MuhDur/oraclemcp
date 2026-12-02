@@ -435,6 +435,33 @@ fn row_commitment(
     }
 }
 
+fn masked_row_commitment(
+    value: &oraclemcp_guard::RowEstimate,
+    statement: &FieldStatus<[u8; 32]>,
+    binds: &FieldStatus<[u8; 32]>,
+    grant: &ExecGrantBinding,
+) -> FieldStatus<[u8; 32]> {
+    // The binding is public. Use the server-only HMAC key with a separate
+    // domain so a low-entropy count is opaque and scoped to this execution identity.
+    let message = serde_json::to_vec(&(
+        "oraclemcp:masked-impact-rows:v1",
+        value.kind,
+        value.value,
+        value.profile_generation,
+        statement,
+        binds,
+        &grant.session_id,
+        &grant.lane_id,
+        &grant.subject_id,
+        grant.generation,
+    ))
+    .expect("fact serialization is infallible");
+    computed(oraclemcp_audit::hmac_sha256(
+        &*ACTION_BIND_HMAC_KEY,
+        &message,
+    ))
+}
+
 /// Prediction is labelled Estimated in the UI even when its inputs are fully
 /// observed. Never use that label to hide a truncated or uncertain closure.
 fn dependent_commitments(
@@ -1081,14 +1108,16 @@ impl BoundImpact {
                 .action_fields
                 .insert(DecisiveField::MutationEffectClosure, mutation);
             if rows_supported {
-                self.binding.decisive.action_fields.insert(
-                    DecisiveField::Rows,
-                    row_commitment(
-                        &display.rows,
-                        &self.binding.decisive.statement_digest,
-                        &self.binding.decisive.bind_hmac,
-                    ),
-                );
+                let statement = &self.binding.decisive.statement_digest;
+                let binds = &self.binding.decisive.bind_hmac;
+                let commitment = match dml.and_then(|proof| proof.masked_rows.as_ref()) {
+                    Some(value) => masked_row_commitment(value, statement, binds, context.binding),
+                    None => row_commitment(&display.rows, statement, binds),
+                };
+                self.binding
+                    .decisive
+                    .action_fields
+                    .insert(DecisiveField::Rows, commitment);
             } else {
                 self.binding
                     .decisive

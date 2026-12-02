@@ -61,6 +61,8 @@ pub enum UnavailableReason {
     ImpactDecisiveTruncated,
     /// This optional observation was not collected for the current action.
     NotCollected,
+    /// A completed count probe did not return one unsigned Oracle NUMBER.
+    ProbeValueUnparseable,
 }
 
 impl UnavailableReason {
@@ -140,6 +142,7 @@ impl UnavailableReason {
             Self::ImpactDecisiveUnavailable => 37,
             Self::ImpactDecisiveTruncated => 38,
             Self::NotCollected => 39,
+            Self::ProbeValueUnparseable => 40,
         }
     }
 }

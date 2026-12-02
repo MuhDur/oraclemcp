@@ -169,7 +169,10 @@ fn expression_source(source: &MutationRoutineSource) -> Result<MutationRoutineSo
         };
         parameters.push(format!("\"{name}\" {kind}"));
     }
-    let name = format!("OMCP_MUT_{}", &source.source_sha256[..20]);
+    let name = format!(
+        "OMCP_MUT_{}",
+        source.source_sha256[..20].to_ascii_uppercase()
+    );
     if source.name == name {
         return Err(Unknown::IdentityMismatch);
     }

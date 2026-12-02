@@ -1,5 +1,42 @@
 use super::*;
 
+#[test]
+fn generated_expression_identity_reaches_the_engine_effect_proof() {
+    let text = r#""ID" + 1"#;
+    let expression = MutationRoutineSource {
+        use_context: MutationRoutineUse::ColumnExpression,
+        owner: "APP".into(),
+        name: "T".into(),
+        object_type: "EXPRESSION".into(),
+        member: Some("NEXT_ID".into()),
+        subprogram_id: None,
+        object_id: 42,
+        last_ddl_time: "2026-01-01T00:00:00".into(),
+        compiler_settings: BTreeMap::new(),
+        expression_columns: BTreeMap::from([("ID".into(), "NUMBER".into())]),
+        expression_storage_type: Some("TABLE".into()),
+        source: text.into(),
+        source_sha256: digest(text.as_bytes()),
+        source_line_count: 0,
+    };
+    let root = expression_source(&expression).unwrap();
+    let sources = Sources {
+        members: vec![root.clone()],
+        root,
+        dependencies: Vec::new(),
+        synthetic: true,
+    };
+    let (run, closure) = analyze(&sources).expect("a bound numeric expression has a clean closure");
+    assert!(closure.clean);
+    let effects = crate::plsql_tools::PlsqlSideEffectOracle::from_analysis_run(&run)
+        .routine_effects(&routine(&sources.root));
+    assert_eq!(
+        effects.iter().count(),
+        0,
+        "arithmetic has no routine effects"
+    );
+}
+
 fn custom_output_engine_closure(source: &str) -> plsql_engine::InvocationClosureV1 {
     crate::plsql_tools::on_engine_stack(|| {
         let project = tempfile::tempdir().unwrap();

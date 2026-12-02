@@ -106,6 +106,88 @@ impl ReadUncertaintyConn<'_> {
     }
 }
 
+/// Observe one server-owned COUNT cell before the ordinary page serializer.
+/// The rows still go through the same serializer and masking audit.
+struct ImpactCountConn<'a> {
+    inner: &'a ReadUncertaintyConn<'a>,
+    count: &'a std::sync::OnceLock<u64>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl OracleConnection for ImpactCountConn<'_> {
+    fn backend(&self) -> OracleBackend {
+        self.inner.backend()
+    }
+
+    async fn close(&self, cx: &Cx) -> Result<(), DbError> {
+        self.inner.close(cx).await
+    }
+
+    async fn ping(&self, cx: &Cx) -> Result<(), DbError> {
+        self.inner.ping(cx).await
+    }
+
+    async fn describe(&self, cx: &Cx) -> Result<OracleConnectionInfo, DbError> {
+        self.inner.describe(cx).await
+    }
+
+    async fn query_rows(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        binds: &[OracleBind],
+    ) -> Result<Vec<OracleRow>, DbError> {
+        self.inner.query_rows(cx, sql, binds).await
+    }
+
+    async fn query_rows_with_serialize_options(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        binds: &[OracleBind],
+        options: &SerializeOptions,
+    ) -> Result<Vec<OracleRow>, DbError> {
+        let rows = self
+            .inner
+            .query_rows_with_serialize_options(cx, sql, binds, options)
+            .await?;
+        if let [row] = rows.as_slice()
+            && let [(name, cell)] = row.columns.as_slice()
+            && name == "COUNT(*)"
+            && cell.oracle_type == "NUMBER"
+            && cell.bytes.is_none()
+            && cell.structured.is_none()
+            && cell.structured_contract_version.is_none()
+            && cell.nested_result.is_none()
+            && cell.source_length.is_none()
+            && let Some(text) = cell.text()
+            && text.bytes().all(|byte| byte.is_ascii_digit())
+            && let Ok(value) = text.parse::<u64>()
+        {
+            self.count.set(value).map_err(|_| {
+                DbError::Internal("multiple reads for a single impact count".into())
+            })?;
+        }
+        Ok(rows)
+    }
+
+    async fn execute(&self, cx: &Cx, sql: &str, binds: &[OracleBind]) -> Result<u64, DbError> {
+        self.inner.execute(cx, sql, binds).await
+    }
+
+    async fn commit(&self, _cx: &Cx) -> Result<(), DbError> {
+        Err(DbError::Internal("impact count cannot commit".into()))
+    }
+
+    async fn rollback(&self, cx: &Cx) -> Result<(), DbError> {
+        self.inner.rollback(cx).await
+    }
+
+    async fn flashback_disable(&self, cx: &Cx) -> Result<(), DbError> {
+        self.inner.flashback_disable(cx).await
+    }
+}
+
 /// Count only the generated statement's rows in a plan table whose identity
 /// was verified by `resolve_plan_table`. Object names cannot be bound, so the
 /// private `VerifiedPlanTable` fields are rechecked against Oracle identifier
@@ -1172,6 +1254,7 @@ async fn export_query_to_resource(
 
 pub(super) struct GuardedReadExecutor<'a> {
     dispatcher: &'a OracleDispatcher,
+    impact_count: Option<&'a std::sync::OnceLock<u64>>,
 }
 
 impl std::ops::Deref for GuardedReadExecutor<'_> {
@@ -1184,7 +1267,20 @@ impl std::ops::Deref for GuardedReadExecutor<'_> {
 
 impl<'a> GuardedReadExecutor<'a> {
     pub(super) fn new(dispatcher: &'a OracleDispatcher) -> Self {
-        Self { dispatcher }
+        Self {
+            dispatcher,
+            impact_count: None,
+        }
+    }
+
+    pub(super) fn for_impact_count(
+        dispatcher: &'a OracleDispatcher,
+        count: &'a std::sync::OnceLock<u64>,
+    ) -> Self {
+        Self {
+            dispatcher,
+            impact_count: Some(count),
+        }
     }
 
     /// Apply the profile's opt-in only to the separate metadata pool. The
@@ -2323,11 +2419,16 @@ impl<'a> GuardedReadExecutor<'a> {
                     )?;
                 }
 
+                let count_conn = self.impact_count.map(|count| ImpactCountConn { inner: &read_conn, count });
+                let page_conn: &dyn OracleConnection = match &count_conn {
+                    Some(conn) => conn,
+                    None => &read_conn,
+                };
                 let read = match replay_target.as_ref() {
                     Some(as_of) => {
                         read_query_as_of(
                             cx,
-                            &read_conn,
+                            page_conn,
                             &executed_sql,
                             &binds,
                             caps,
@@ -2340,7 +2441,7 @@ impl<'a> GuardedReadExecutor<'a> {
                     None => {
                         read_query(
                             cx,
-                            &read_conn,
+                            page_conn,
                             &executed_sql,
                             &binds,
                             caps,

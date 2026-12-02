@@ -3272,6 +3272,7 @@ struct ExecState {
     impact_catalog_reads: Mutex<ImpactCatalogReads>,
     mutation_catalog_unreadable: AtomicBool,
     impact_count: Mutex<Option<u64>>,
+    impact_count_text: Mutex<Option<String>>,
     impact_read_error: Mutex<Option<DbError>>,
     impact_scn_error: Mutex<Option<(bool, DbError)>>,
     /// Models a session killed by the DBA: every later round trip fails.
@@ -3310,6 +3311,7 @@ impl Default for ExecState {
             impact_catalog_reads: Default::default(),
             mutation_catalog_unreadable: Default::default(),
             impact_count: Mutex::new(Some(0)),
+            impact_count_text: Mutex::default(),
             impact_read_error: Default::default(),
             impact_scn_error: Default::default(),
             wire_lost: Default::default(),
@@ -3795,10 +3797,16 @@ impl OracleConnection for ExecRecordingMock {
                 if let Some(error) = self.state.impact_read_error.lock().unwrap().as_ref() {
                     return Err(error.clone());
                 }
-                return Ok(vec![semantic_row(&[(
-                    "COUNT(*)",
-                    Some(&count.to_string()),
-                )])]);
+                let value = self
+                    .state
+                    .impact_count_text
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| count.to_string());
+                return Ok(vec![OracleRow {
+                    columns: vec![("COUNT(*)".into(), OracleCell::new("NUMBER", Some(value)))],
+                }]);
             }
         }
         if let Some(rows) = mock_complete_dependencies(sql, binds) {
@@ -14517,6 +14525,9 @@ mod read_only_backstop_wiring {
                     )],
                 }]);
             }
+            if let Some(rows) = mock_approval_count_rows(sql) {
+                return Ok(rows);
+            }
             Ok(vec![OracleRow {
                 columns: vec![(
                     "N".to_owned(),
@@ -19764,6 +19775,69 @@ fn no_preview_reports_not_wired() {
         covered += 1;
     }
     assert!(covered > 0);
+}
+
+fn masked_count_preview(state: &Arc<ExecState>) -> OracleDispatcher {
+    use oraclemcp_audit::{Auditor, MemoryAuditSink, SigningKey};
+    OracleDispatcher::new_with_profile_level(
+        Box::new(ExecRecordingMock::new(Arc::clone(state))),
+        Some("free23".into()),
+        read_write_level(),
+    )
+    .with_result_masking_policy(Some(ResultMaskingPolicy::new(Vec::new(), true)))
+    .with_auditor(Arc::new(Auditor::new(
+        Box::new(MemoryAuditSink::new()),
+        SigningKey::new("impact-test", vec![7; 32]).unwrap(),
+    )))
+}
+
+#[test]
+fn impact_count_probe_binds_masked_number_without_disclosing_it() {
+    let state = Arc::new(ExecState::default());
+    *state.impact_count.lock().unwrap() = Some(731);
+    let dispatcher = masked_count_preview(&state);
+    let args = json!({"sql":"UPDATE APP.T SET C=1 WHERE ID=1","commit":true});
+    let preview = dispatcher
+        .dispatch("oracle_preview_sql", args.clone())
+        .unwrap();
+    assert_eq!(
+        preview["impact"]["rows"],
+        json!({"status":"unavailable","reason":"policy_denied"})
+    );
+    let impact: oraclemcp_guard::ImpactV1 =
+        serde_json::from_value(preview["impact"].clone()).unwrap();
+    assert!(matches!(
+        impact.binding.decisive.action_fields
+            [&oraclemcp_guard::impact_binding::DecisiveField::Rows],
+        FieldStatus::Computed { .. }
+    ));
+    let mut execute = args;
+    execute["confirm"] = preview["execute_confirmation"]["confirm"].clone();
+    assert!(execute["confirm"].is_string());
+    *state.impact_count.lock().unwrap() = Some(732);
+    let drift = dispatcher.dispatch("oracle_execute", execute).unwrap_err();
+    assert_eq!(drift.error_class, ErrorClass::RepreviewRequired);
+    assert_eq!(drift.statement_outcome, Some(StatementOutcome::NotStarted));
+    assert!(executed_statements(&state).is_empty());
+}
+
+#[test]
+fn impact_count_probe_refuses_nonnumeric_number_with_distinct_reason() {
+    let state = Arc::new(ExecState::default());
+    *state.impact_count_text.lock().unwrap() = Some("invalid".into());
+    let dispatcher = masked_count_preview(&state);
+    let error = dispatcher
+        .dispatch(
+            "oracle_preview_sql",
+            json!({"sql":"UPDATE APP.T SET C=1 WHERE ID=1","commit":true}),
+        )
+        .unwrap_err();
+    assert_eq!(error.error_class, ErrorClass::ImpactDecisiveUnavailable);
+    assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+    let detail = error.impact_decisive.unwrap();
+    assert_eq!(detail.field, "rows");
+    assert_eq!(detail.reason, "probe_value_unparseable");
+    assert!(executed_statements(&state).is_empty());
 }
 
 #[test]

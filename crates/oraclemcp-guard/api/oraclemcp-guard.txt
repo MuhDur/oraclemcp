@@ -3051,6 +3051,7 @@ pub oraclemcp_guard::impact_binding::UnavailableReason::NotWired
 pub oraclemcp_guard::impact_binding::UnavailableReason::ObjectNotFound
 pub oraclemcp_guard::impact_binding::UnavailableReason::PlanTableUnverified
 pub oraclemcp_guard::impact_binding::UnavailableReason::PolicyDenied
+pub oraclemcp_guard::impact_binding::UnavailableReason::ProbeValueUnparseable
 pub oraclemcp_guard::impact_binding::UnavailableReason::ReadOnlyTxn
 pub oraclemcp_guard::impact_binding::UnavailableReason::RepreviewRequired
 pub oraclemcp_guard::impact_binding::UnavailableReason::RequestCancelled
@@ -18466,6 +18467,7 @@ pub oraclemcp_guard::UnavailableReason::NotWired
 pub oraclemcp_guard::UnavailableReason::ObjectNotFound
 pub oraclemcp_guard::UnavailableReason::PlanTableUnverified
 pub oraclemcp_guard::UnavailableReason::PolicyDenied
+pub oraclemcp_guard::UnavailableReason::ProbeValueUnparseable
 pub oraclemcp_guard::UnavailableReason::ReadOnlyTxn
 pub oraclemcp_guard::UnavailableReason::RepreviewRequired
 pub oraclemcp_guard::UnavailableReason::RequestCancelled
