@@ -2574,6 +2574,7 @@ pub oraclemcp_guard::exec_grant::GrantMaterial::execute_envelope: core::option::
 pub oraclemcp_guard::exec_grant::GrantMaterial::sql_digest: [u8; 32]
 impl oraclemcp_guard::exec_grant::GrantMaterial
 pub fn oraclemcp_guard::exec_grant::GrantMaterial::digest(&self) -> [u8; 32]
+pub fn oraclemcp_guard::exec_grant::GrantMaterial::matches_execution_identity(&self, [u8; 32]) -> bool
 pub fn oraclemcp_guard::exec_grant::GrantMaterial::new(&str, &oraclemcp_guard::impact_binding::ImpactBindingV1) -> core::result::Result<Self, oraclemcp_guard::impact_binding::ImpactVersionError>
 pub fn oraclemcp_guard::exec_grant::GrantMaterial::revalidate(&self, &oraclemcp_guard::impact_binding::ImpactBindingV1, &[oraclemcp_guard::impact_binding::DecisiveField]) -> core::result::Result<(), oraclemcp_guard::impact_binding::DecisiveRevalidationRefusal>
 pub fn oraclemcp_guard::exec_grant::GrantMaterial::with_impact(&self, &oraclemcp_guard::impact_binding::ImpactBindingV1) -> core::result::Result<Self, oraclemcp_guard::impact_binding::ImpactVersionError>
@@ -20440,6 +20441,7 @@ pub oraclemcp_guard::GrantMaterial::execute_envelope: core::option::Option<(orac
 pub oraclemcp_guard::GrantMaterial::sql_digest: [u8; 32]
 impl oraclemcp_guard::exec_grant::GrantMaterial
 pub fn oraclemcp_guard::exec_grant::GrantMaterial::digest(&self) -> [u8; 32]
+pub fn oraclemcp_guard::exec_grant::GrantMaterial::matches_execution_identity(&self, [u8; 32]) -> bool
 pub fn oraclemcp_guard::exec_grant::GrantMaterial::new(&str, &oraclemcp_guard::impact_binding::ImpactBindingV1) -> core::result::Result<Self, oraclemcp_guard::impact_binding::ImpactVersionError>
 pub fn oraclemcp_guard::exec_grant::GrantMaterial::revalidate(&self, &oraclemcp_guard::impact_binding::ImpactBindingV1, &[oraclemcp_guard::impact_binding::DecisiveField]) -> core::result::Result<(), oraclemcp_guard::impact_binding::DecisiveRevalidationRefusal>
 pub fn oraclemcp_guard::exec_grant::GrantMaterial::with_impact(&self, &oraclemcp_guard::impact_binding::ImpactBindingV1) -> core::result::Result<Self, oraclemcp_guard::impact_binding::ImpactVersionError>

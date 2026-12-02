@@ -203,7 +203,7 @@ pub(super) fn preflight_execute_confirmation(
     args: &mut ExecuteArgs,
     policy: Option<&SqlPolicyConfig>,
     route: ConfirmationRoute,
-) -> Result<(), ErrorEnvelope> {
+) -> Result<Option<GrantMaterial>, ErrorEnvelope> {
     let binding = grant_binding_for_context(state, context);
     let profile = state.active_profile.as_deref();
     if args
@@ -242,10 +242,11 @@ pub(super) fn preflight_execute_confirmation(
             |reference| {
                 resolve_scoped_grant_reference(&state.scoped_grants, &binding, profile, reference)
             },
-        );
+        )
+        .map(|()| None);
     }
     if args.confirm.is_none() && !(args.commit || args.hold || decision.non_transactional_effect) {
-        return Ok(());
+        return Ok(None);
     }
     if let Some(required) = decision.required_level {
         let gate = session.evaluate(Some(required));
@@ -281,7 +282,7 @@ pub(super) fn preflight_execute_confirmation(
             &ActionEnvelopeV1::statement_digest(&args.sql),
         )
         .map_err(|e| confirmation_grant_error(e, "oracle_preview_sql", next))?;
-    let (kind, expected) = approved.execute_envelope.ok_or_else(mismatch)?;
+    let (kind, expected) = approved.execute_envelope.clone().ok_or_else(mismatch)?;
     let accepts_kind = match route {
         ConfirmationRoute::CreateOrReplace => kind == ActionKind::CreateOrReplace,
         ConfirmationRoute::DeployDdl => kind == ActionKind::ExecuteDdlAdmin,
@@ -315,7 +316,7 @@ pub(super) fn preflight_execute_confirmation(
         }
         args.rollback_from_commit_preview = true;
     }
-    Ok(())
+    Ok(Some(approved))
 }
 
 impl std::fmt::Debug for ConsumedApproval {
@@ -452,9 +453,10 @@ use oraclemcp_db::{
 use oraclemcp_guard::{DbIdentity, DecisiveFacts, FieldStatus, ObjectFact, UnavailableReason};
 
 /// Fact reads only: no optimizer, effect analysis, SAST or candidate execution.
-/// Two context reads, one exact identity read, at most fourteen dependency reads, one compiler read,
+/// Session context, privilege-free execution identity and optional dictionary identity,
+/// one exact object lookup, at most fourteen dependency reads, one compiler read,
 /// one trigger list and at most 64 trigger-source reads.
-const MAX_REVALIDATION_QUERIES: usize = 83;
+const MAX_REVALIDATION_QUERIES: usize = 85;
 const MAX_TRIGGER_FACTS: usize = 64;
 
 #[derive(Clone, Copy)]
@@ -703,8 +705,8 @@ impl DecisiveFactProbe {
 
     fn query_bound(&self) -> usize {
         match self.root.as_ref() {
-            None => 2,
-            Some(root) if !self.ddl && root.object_type == "TABLE" => 4 + MAX_TRIGGER_FACTS,
+            None => 4,
+            Some(root) if !self.ddl && root.object_type == "TABLE" => 6 + MAX_TRIGGER_FACTS,
             Some(_) => MAX_REVALIDATION_QUERIES,
         }
     }
@@ -782,9 +784,10 @@ impl DecisiveFactProbe {
     async fn collect(
         &self,
         context: FactProbeContext<'_>,
-        decisive: &mut DecisiveFacts,
+        binding: &mut ImpactBindingV1,
         display: Option<&mut ImpactV1>,
     ) -> Result<Option<usize>, ErrorEnvelope> {
+        let decisive = &mut binding.decisive;
         let mut queries = 0;
         let mut exact_count = true;
         let mut session_user = None;
@@ -801,17 +804,46 @@ impl DecisiveFactProbe {
                 .text("edition_name")
                 .map_or_else(unknown, |value| computed(value.to_owned()));
         }
-        let identity_rows = self
-            .read(context, CatalogQueryId::PdbIdentity, &[], &mut queries)
-            .await?;
-        let physical = identity_rows
-            .as_deref()
-            .and_then(oraclemcp_db::catalog_facts::execution_identity);
+        let identity_rows = match oraclemcp_db::catalog_facts::read_execution_identity_rows(
+            context.cx,
+            context.conn,
+        )
+        .await
+        {
+            Ok((rows, reads)) => {
+                queries += reads;
+                rows
+            }
+            Err(error) if error.is_uncertain_session_state() => {
+                return Err(impact_probe_lost_session(context, &error));
+            }
+            Err(_) => return Err(execution_identity_unavailable()),
+        };
+        if let [row] = identity_rows.as_slice() {
+            let numeric = ["DBID", "CON_DBID"].iter().all(|key| {
+                row.text(key)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|id| id > 0)
+            });
+            if !numeric {
+                binding
+                    .observations
+                    .statuses
+                    .insert("numeric_execution_identity".to_owned(), unknown());
+            }
+        }
+        let physical = oraclemcp_db::catalog_facts::execution_identity(&identity_rows);
         decisive.action_fields.insert(
             DecisiveField::ExecutionIdentity,
             physical.map_or_else(unknown, computed),
         );
-        if let Some([row]) = identity_rows.as_deref() {
+        // The stable CON_UID used by service coordination is a separate fact.
+        // Ordinary connections may lack permission for the dictionary cross-check.
+        if let Some([row]) = self
+            .read(context, CatalogQueryId::PdbIdentity, &[], &mut queries)
+            .await?
+            .as_deref()
+        {
             decisive.db_identity = match (
                 row.text("dbid").and_then(|v| v.trim().parse().ok()),
                 row.text("con_uid").and_then(|v| v.trim().parse().ok()),
@@ -1227,7 +1259,7 @@ pub(super) async fn read_execution_identity(
     cx: &Cx,
     conn: &dyn OracleConnection,
 ) -> Result<[u8; 32], ErrorEnvelope> {
-    let rows = run_catalog_query(cx, conn, CatalogQueryId::PdbIdentity, &[])
+    let (rows, _) = oraclemcp_db::catalog_facts::read_execution_identity_rows(cx, conn)
         .await
         .map_err(|error| {
             if error.is_uncertain_session_state() {
@@ -1654,8 +1686,7 @@ impl BoundImpact {
         );
         let mut display = ImpactV1::default();
         let query_count =
-            match Box::pin(probe.collect(context, &mut binding.decisive, Some(&mut display))).await
-            {
+            match Box::pin(probe.collect(context, &mut binding, Some(&mut display))).await {
                 Ok(count) => count,
                 Err(error)
                     if context.is_preview
@@ -1751,7 +1782,7 @@ impl BoundImpact {
         current.decisive.db_identity = unknown();
         current.decisive.compiler_facts = unknown();
         current.decisive.objects = unknown();
-        Box::pin(self.probe.collect(context, &mut current.decisive, None)).await?;
+        Box::pin(self.probe.collect(context, &mut current, None)).await?;
         if matches!(
             self.binding
                 .decisive

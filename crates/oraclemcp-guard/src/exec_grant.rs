@@ -80,6 +80,20 @@ impl GrantMaterial {
         })
     }
 
+    /// Check the authenticated destination separately, before collecting any target facts.
+    pub fn matches_execution_identity(&self, identity: [u8; 32]) -> bool {
+        use crate::impact_binding::{DecisiveField, FieldStatus, field_fingerprint};
+        let field = DecisiveField::ExecutionIdentity;
+        let mut observed = crate::ImpactBindingV1::default();
+        observed
+            .decisive
+            .action_fields
+            .insert(field, FieldStatus::Computed { value: identity });
+        self.fields
+            .get(&field)
+            .is_some_and(|expected| field_fingerprint(&observed, field).as_ref() == Some(expected))
+    }
+
     /// A fresh binding may differ in advisory observations. Required fields
     /// and the original execution/policy authority must still match.
     pub fn revalidate(

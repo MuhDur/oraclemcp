@@ -57,10 +57,20 @@ fn catalog_row(columns: &[(&str, Option<&str>)]) -> OracleRow {
 fn sample_rows_catalog(sql: &str, binds: &[OracleBind]) -> Option<Vec<OracleRow>> {
     // Approval revalidation observes the closed catalog before the deliberately
     // uncertain sample read. Those observations must not consume its fault.
-    if sql == oraclemcp_db::CatalogQueryId::PdbIdentity.spec().sql {
+    if [
+        oraclemcp_db::CatalogQueryId::ExecutionIdentity,
+        oraclemcp_db::CatalogQueryId::PdbIdentity,
+    ]
+    .iter()
+    .any(|id| id.spec().sql == sql)
+    {
         return Some(vec![catalog_row(&[
             ("DBID", Some("424242")),
             ("CON_UID", Some("3")),
+            ("DB_UNIQUE_NAME", Some("FREE")),
+            ("CON_DBID", Some("3")),
+            ("CON_ID", Some("3")),
+            ("CON_NAME", Some("FREEPDB1")),
             ("INSTANCE_NAME", Some("free")),
             ("INSTANCE_NUMBER", Some("1")),
         ])]);

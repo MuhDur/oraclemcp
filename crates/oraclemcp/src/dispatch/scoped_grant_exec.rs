@@ -229,7 +229,11 @@ pub(super) async fn collect_target(
     };
     let facts = read_grant_target_facts(cx, conn, &target.owner, &target.name)
         .await
-        .map_err(|_| absent())?;
+        .map_err(|failure| {
+            failure
+                .into_envelope()
+                .with_statement_outcome(StatementOutcome::NotStarted)
+        })?;
     if facts.target.object_id != target.identity.object_id
         || facts.target.object_edition != target.identity.edition
     {

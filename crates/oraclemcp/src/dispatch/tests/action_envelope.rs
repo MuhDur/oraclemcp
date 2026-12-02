@@ -56,7 +56,7 @@ fn elevated_dml_and_ddl_confirmations_bind_the_execution_identity() {
                 .lock()
                 .unwrap()
                 .iter()
-                .all(|q| q != CatalogQueryId::PdbIdentity.spec().sql)
+                .all(|q| q != CatalogQueryId::ExecutionIdentity.spec().sql)
         );
         let identity = execution_identity_row;
         let observe = |rows| {
@@ -64,7 +64,7 @@ fn elevated_dml_and_ddl_confirmations_bind_the_execution_identity() {
                 .impact_catalog_reads
                 .lock()
                 .unwrap()
-                .insert(CatalogQueryId::PdbIdentity.spec().sql, Ok(rows));
+                .insert(CatalogQueryId::ExecutionIdentity.spec().sql, Ok(rows));
         };
         observe(vec![identity("1", "2", "free", "1")]);
         let confirm = confirm(&dispatcher, json!({"sql":sql, "commit":true}));
@@ -81,7 +81,12 @@ fn elevated_dml_and_ddl_confirmations_bind_the_execution_identity() {
             identity("1", "2", "free", "2"),
         ] {
             observe(vec![changed]);
+            state.queried.lock().unwrap().clear();
             let error = apply().expect_err("physical destination changed");
+            assert_eq!(
+                state.queried.lock().unwrap().as_slice(),
+                [CatalogQueryId::ExecutionIdentity.spec().sql]
+            );
             assert_eq!(
                 error.error_class,
                 ErrorClass::RepreviewRequired,
@@ -92,7 +97,12 @@ fn elevated_dml_and_ddl_confirmations_bind_the_execution_identity() {
             assert_eq!(state.commits.load(Ordering::SeqCst), 0);
         }
         observe(Vec::new());
+        state.queried.lock().unwrap().clear();
         let error = apply().expect_err("identity unavailable");
+        assert_eq!(
+            state.queried.lock().unwrap().as_slice(),
+            [CatalogQueryId::ExecutionIdentity.spec().sql]
+        );
         assert_eq!(
             error.error_class,
             ErrorClass::ImpactDecisiveUnavailable,
@@ -105,6 +115,163 @@ fn elevated_dml_and_ddl_confirmations_bind_the_execution_identity() {
         assert_eq!(apply().unwrap()["executed"], true);
         assert_eq!(state.executed.lock().unwrap().len(), 1);
     }
+}
+
+#[test]
+fn scoped_target_refuses_missing_execution_identity_before_target_reads() {
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let cx = Cx::current().unwrap();
+            let state = Arc::new(ExecState::default());
+            let conn = ExecRecordingMock::new(state.clone());
+            let target = ResolvedObject {
+                owner: "APP".into(),
+                name: "ORDERS".into(),
+                kind: CatalogObjectKind::Table,
+                container: None,
+                member: None,
+                overloads: Vec::new(),
+                quote_exact: true,
+                synonym_chain: Vec::new(),
+                db_link: None,
+                identity: oraclemcp_guard::resolver::ResolvedIdentity {
+                    object_id: 88,
+                    edition: None,
+                },
+            };
+            state
+                .impact_catalog_reads
+                .lock()
+                .unwrap()
+                .insert(CatalogQueryId::ExecutionIdentity.spec().sql, Ok(vec![]));
+            let verbs = oraclemcp_guard::GrantVerbs::parse(&["UPDATE"]).unwrap();
+            let cols =
+                std::collections::BTreeSet::from([
+                    oraclemcp_guard::ColumnIdent::new("STATUS").unwrap()
+                ]);
+            let error = scoped_grant_exec::collect_target(&cx, &conn, &target, &verbs, &cols)
+                .await
+                .expect_err("missing final physical identity");
+            assert_eq!(error.error_class, ErrorClass::ImpactDecisiveUnavailable);
+            assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+            assert_eq!(error.impact_decisive.unwrap().field, "execution_identity");
+            assert_eq!(
+                state.queried.lock().unwrap().as_slice(),
+                [CatalogQueryId::ExecutionIdentity.spec().sql]
+            );
+        });
+}
+
+#[test]
+fn unavailable_numeric_identity_still_binds_documented_session_attributes() {
+    let state = Arc::new(ExecState::default());
+    let dispatcher = masked_count_preview(&state);
+    let names = |pdb| {
+        semantic_row(&[
+            ("DBID", None),
+            ("CON_DBID", None),
+            ("DB_UNIQUE_NAME", Some("FREE")),
+            ("CON_ID", Some("3")),
+            ("CON_NAME", Some(pdb)),
+            ("INSTANCE_NAME", Some("free")),
+            ("INSTANCE_NUMBER", Some("1")),
+        ])
+    };
+    {
+        let mut reads = state.impact_catalog_reads.lock().unwrap();
+        reads.insert(
+            CatalogQueryId::ExecutionIdentity.spec().sql,
+            Err(DbError::ServerQuery(
+                "ORA-00904: numeric identity function unavailable".into(),
+            )),
+        );
+        reads.insert(
+            CatalogQueryId::PdbIdentity.spec().sql,
+            Err(DbError::ServerQuery(
+                "ORA-00942: table or view does not exist".into(),
+            )),
+        );
+        reads.insert(
+            CatalogQueryId::ExecutionIdentityNames.spec().sql,
+            Ok(vec![names("A")]),
+        );
+    }
+    let mut args = json!({"sql":"UPDATE APP.T SET C=1 WHERE ID=1","commit":true});
+    let preview = dispatcher
+        .dispatch("oracle_preview_sql", args.clone())
+        .unwrap();
+    assert_eq!(
+        preview.pointer("/impact/binding/observations/statuses/numeric_execution_identity"),
+        Some(&json!({"status":"unavailable","reason":"catalog_unavailable"}))
+    );
+    args["confirm"] = preview["execute_confirmation"]["confirm"].clone();
+    assert!(args["confirm"].is_string());
+    let set = |pdb| {
+        state.impact_catalog_reads.lock().unwrap().insert(
+            CatalogQueryId::ExecutionIdentityNames.spec().sql,
+            Ok(vec![names(pdb)]),
+        )
+    };
+    set("B");
+    state.queried.lock().unwrap().clear();
+    let error = dispatcher
+        .dispatch("oracle_execute", args.clone())
+        .unwrap_err();
+    assert_eq!(error.error_class, ErrorClass::RepreviewRequired);
+    assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+    assert_eq!(
+        state.queried.lock().unwrap().as_slice(),
+        [
+            CatalogQueryId::ExecutionIdentity.spec().sql,
+            CatalogQueryId::ExecutionIdentityNames.spec().sql
+        ]
+    );
+    assert!(state.writes_at_query_count.lock().unwrap().is_empty());
+    set("A");
+    assert_eq!(
+        dispatcher.dispatch("oracle_execute", args).unwrap()["executed"],
+        true
+    );
+}
+
+#[test]
+fn no_dictionary_identity_precedes_count_mutation_and_commit() {
+    let state = Arc::new(ExecState::default());
+    let dispatcher = masked_count_preview(&state);
+    state.impact_catalog_reads.lock().unwrap().insert(
+        CatalogQueryId::PdbIdentity.spec().sql,
+        Err(DbError::ServerQuery(
+            "ORA-00942: table or view does not exist".into(),
+        )),
+    );
+    let mut args = json!({"sql":"UPDATE APP.T SET C=1 WHERE ID=1","commit":true});
+    args["confirm"] = json!(preview_confirm_with_args(&dispatcher, args.clone()));
+    state.queried.lock().unwrap().clear();
+    state.writes_at_query_count.lock().unwrap().clear();
+    assert_eq!(
+        dispatcher.dispatch("oracle_execute", args).unwrap()["executed"],
+        true
+    );
+    let reads = state.queried.lock().unwrap();
+    assert_eq!(
+        reads.first().map(String::as_str),
+        Some(CatalogQueryId::ExecutionIdentity.spec().sql)
+    );
+    let count = reads
+        .iter()
+        .position(|q| q.contains("impact_probe") && q.contains("SELECT COUNT(*)"))
+        .expect("target COUNT");
+    let last_identity = reads
+        .iter()
+        .rposition(|q| q == CatalogQueryId::ExecutionIdentity.spec().sql)
+        .unwrap();
+    let writes = state.writes_at_query_count.lock().unwrap();
+    assert!(
+        matches!(writes.as_slice(), [("execute", sent), ("commit", committed)] if count < last_identity && last_identity < *sent && sent <= committed),
+        "{writes:?}"
+    );
 }
 
 #[test]
@@ -678,7 +845,8 @@ fn wrapper_rollback_default_authenticates_the_original_envelope_before_reads() {
             )
             .unwrap()
             .unwrap();
-        assert!(checked.rollback_from_commit_preview && !checked.commit);
+        assert!(checked.approval.is_some());
+        assert!(checked.request.rollback_from_commit_preview && !checked.request.commit);
     }
     assert_eq!(counts(), before);
     let mut different = args.clone();
@@ -2530,6 +2698,10 @@ pub(super) fn execution_identity_row(
     semantic_row(&[
         ("DBID", Some(dbid)),
         ("CON_UID", Some(pdb)),
+        ("CON_DBID", Some(pdb)),
+        ("CON_ID", Some("3")),
+        ("CON_NAME", Some("FREEPDB1")),
+        ("DB_UNIQUE_NAME", Some("FREE")),
         ("INSTANCE_NAME", Some(instance)),
         ("INSTANCE_NUMBER", Some(number)),
     ])
@@ -2539,7 +2711,13 @@ pub(super) fn mock_plain_table_dictionary(
     sql: &str,
     binds: &[OracleBind],
 ) -> Option<Vec<OracleRow>> {
-    if sql == CatalogQueryId::PdbIdentity.spec().sql {
+    if [
+        CatalogQueryId::ExecutionIdentity,
+        CatalogQueryId::PdbIdentity,
+    ]
+    .iter()
+    .any(|id| id.spec().sql == sql)
+    {
         return Some(vec![execution_identity_row("1", "2", "free", "1")]);
     }
     // Explicit complete metadata for synthetic ordinary-table and clean

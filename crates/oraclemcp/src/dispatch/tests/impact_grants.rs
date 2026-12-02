@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[derive(Default)]
 struct FactConnection {
     queries: AtomicUsize,
+    execution_identity_reads: AtomicUsize,
     schema_epoch: AtomicUsize,
     source_epoch: AtomicUsize,
     scn: AtomicUsize,
@@ -69,6 +70,19 @@ impl OracleConnection for FactConnection {
                     format!("APP{}", self.schema_epoch.load(Ordering::Relaxed)),
                 ),
                 ("EDITION_NAME", "ORA$BASE".into()),
+            ])]);
+        }
+        if sql == CatalogQueryId::ExecutionIdentity.spec().sql {
+            self.execution_identity_reads
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(vec![row(&[
+                ("DBID", "1".into()),
+                ("CON_DBID", "2".into()),
+                ("CON_ID", "3".into()),
+                ("CON_NAME", "FREEPDB1".into()),
+                ("DB_UNIQUE_NAME", "FREE".into()),
+                ("INSTANCE_NAME", "free".into()),
+                ("INSTANCE_NUMBER", "1".into()),
             ])]);
         }
         if sql == CatalogQueryId::PdbIdentity.spec().sql {
@@ -527,7 +541,8 @@ fn decisive_dependency_timeout_is_typed_and_does_not_mint() {
             (detail.field.as_str(), detail.reason.as_str()),
             ("dependents", "timeout")
         );
-        assert_eq!(conn.queries.load(Ordering::Relaxed), 4);
+        assert_eq!(conn.execution_identity_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(conn.queries.load(Ordering::Relaxed), 5);
         assert!(quarantine.lock().unwrap().is_some());
     });
 }
@@ -732,7 +747,7 @@ fn revalidation_query_count_bounded_per_action() {
 }
 
 #[test]
-fn plain_table_fact_snapshots_use_four_reads_and_skip_stored_code() {
+fn plain_table_fact_snapshots_use_five_reads_and_skip_stored_code() {
     run_with_cx(|cx| async move {
         let conn = FactConnection::default();
         conn.forbid_code_catalog.store(true, Ordering::Relaxed);
@@ -748,14 +763,19 @@ fn plain_table_fact_snapshots_use_four_reads_and_skip_stored_code() {
         ] {
             conn.object_absent
                 .store(sql.starts_with("CREATE"), Ordering::Relaxed);
-            let before = conn.queries.load(Ordering::Relaxed);
+            let reads = || {
+                (
+                    conn.queries.load(Ordering::Relaxed),
+                    conn.execution_identity_reads.load(Ordering::Relaxed),
+                )
+            };
+            let (before, identity) = reads();
             let captured = BoundImpact::capture(context, sql, "envelope", &[], None, None, None)
                 .await
                 .unwrap();
-            assert_eq!(conn.queries.load(Ordering::Relaxed) - before, 4);
-            let before = conn.queries.load(Ordering::Relaxed);
+            assert_eq!(reads(), (before + 5, identity + 1));
             captured.revalidate(context).await.unwrap();
-            assert_eq!(conn.queries.load(Ordering::Relaxed) - before, 4);
+            assert_eq!(reads(), (before + 10, identity + 2));
         }
     });
 }

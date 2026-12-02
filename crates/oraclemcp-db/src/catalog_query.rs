@@ -504,6 +504,10 @@ pub enum CatalogQueryId {
     ClosureIdentity,
     /// Stable database and PDB identity for service-local coordination.
     PdbIdentity,
+    /// Physical database, container and instance observed on the executing connection.
+    ExecutionIdentity,
+    /// Documented USERENV identity when the optional numeric functions are unavailable.
+    ExecutionIdentityNames,
     /// Exact Oracle-maintained marker for one eligible dictionary view.
     DictionaryViewIdentity,
     /// Bounded dependency closure for one eligible dictionary view.
@@ -849,7 +853,7 @@ pub enum ReadQueryProvenance {
 
 impl CatalogQueryId {
     /// Every query ID, used by exhaustive contract tests.
-    pub const ALL: [Self; 214] = [
+    pub const ALL: [Self; 216] = [
         Self::SessionContext,
         Self::SessionRoles,
         Self::PolicyObservationSessionContext,
@@ -1034,6 +1038,8 @@ impl CatalogQueryId {
         Self::ExtractPlscopeIdentifiers,
         Self::ClosureIdentity,
         Self::PdbIdentity,
+        Self::ExecutionIdentity,
+        Self::ExecutionIdentityNames,
         Self::DictionaryViewIdentity,
         Self::DictionaryViewDependencies,
         Self::TrustedViewText,
@@ -2921,6 +2927,31 @@ order by owner, name, referenced_owner, referenced_name"#
                         SYS_CONTEXT('USERENV','CURRENT_EDITION_NAME') AS edition_name FROM SYS.dual",
                 EMPTY,
                 "read stable database, container and edition identity",
+                InternalProof,
+                ReadPurity,
+            ),
+            Self::ExecutionIdentity => (
+                "SELECT CON_ID_TO_DBID(1) AS dbid, \
+                 CON_ID_TO_DBID(TO_NUMBER(SYS_CONTEXT('USERENV','CON_ID'))) AS con_dbid, \
+                 SYS_CONTEXT('USERENV','DB_UNIQUE_NAME') AS db_unique_name, \
+                 SYS_CONTEXT('USERENV','CON_ID') AS con_id, \
+                 SYS_CONTEXT('USERENV','CON_NAME') AS con_name, \
+                 SYS_CONTEXT('USERENV','INSTANCE_NAME') AS instance_name, \
+                 SYS_CONTEXT('USERENV','INSTANCE') AS instance_number FROM SYS.dual",
+                EMPTY,
+                "read physical execution identity on the current session",
+                InternalProof,
+                ReadPurity,
+            ),
+            Self::ExecutionIdentityNames => (
+                "SELECT CAST(NULL AS NUMBER) AS dbid, CAST(NULL AS NUMBER) AS con_dbid, \
+                 SYS_CONTEXT('USERENV','DB_UNIQUE_NAME') AS db_unique_name, \
+                 SYS_CONTEXT('USERENV','CON_ID') AS con_id, \
+                 SYS_CONTEXT('USERENV','CON_NAME') AS con_name, \
+                 SYS_CONTEXT('USERENV','INSTANCE_NAME') AS instance_name, \
+                 SYS_CONTEXT('USERENV','INSTANCE') AS instance_number FROM SYS.dual",
+                EMPTY,
+                "read physical execution identity without optional numeric identifiers",
                 InternalProof,
                 ReadPurity,
             ),

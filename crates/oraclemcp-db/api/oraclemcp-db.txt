@@ -837,6 +837,7 @@ pub async fn oraclemcp_db::catalog_facts::extract_closure_facts(&asupersync::cx:
 pub fn oraclemcp_db::catalog_facts::fact_record_valid(&oraclemcp_db::catalog_facts::ClosureFacts) -> bool
 pub async fn oraclemcp_db::catalog_facts::private_table_synonym_chain(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &str, u64) -> core::result::Result<alloc::vec::Vec<(alloc::string::String, alloc::string::String, i64)>, oraclemcp_db::catalog_facts::Revalidation>
 pub async fn oraclemcp_db::catalog_facts::read_closure_database_identity(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection) -> core::result::Result<oraclemcp_db::catalog_facts::ClosureDatabaseIdentity, oraclemcp_db::catalog_facts::Revalidation>
+pub async fn oraclemcp_db::catalog_facts::read_execution_identity_rows(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection) -> core::result::Result<(alloc::vec::Vec<oraclemcp_db::OracleRow>, usize), oraclemcp_db::DbError>
 pub async fn oraclemcp_db::catalog_facts::read_pdb_identity_scope(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection) -> oraclemcp_db::catalog_facts::PdbIdentityScope
 pub async fn oraclemcp_db::catalog_facts::read_verified_closure_source(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &oraclemcp_db::catalog_facts::MemberFact) -> core::result::Result<alloc::string::String, oraclemcp_db::catalog_facts::Revalidation>
 pub async fn oraclemcp_db::catalog_facts::revalidate(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &dyn oraclemcp_db::catalog_facts::ClosureFactStore, &str, &oraclemcp_db::catalog_facts::RoutineClosure, &oraclemcp_db::catalog_facts::ClosureFactKey, core::option::Option<u64>) -> oraclemcp_db::catalog_facts::Revalidation
@@ -1141,7 +1142,7 @@ pub fn oraclemcp_db::mutation_closure::UnknownMutationEffects::prove_source<'lif
 pub async fn oraclemcp_db::mutation_closure::collect_mutation_effect_closure(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, oraclemcp_db::mutation_closure::MutationRequest, &dyn oraclemcp_db::mutation_closure::MutationEffectOracle) -> oraclemcp_guard::mutation_closure::MutationEffectClosureV1
 pub async fn oraclemcp_db::mutation_closure::complete_effect_dependency_identity(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &mut oraclemcp_db::OracleRow) -> core::result::Result<bool, oraclemcp_guard::mutation_closure::MutationUnavailableReason>
 pub async fn oraclemcp_db::mutation_closure::read_dba_effect_package_source(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &str, bool) -> core::result::Result<oraclemcp_db::mutation_closure::MutationRoutineSource, oraclemcp_guard::mutation_closure::MutationUnavailableReason>
-pub async fn oraclemcp_db::mutation_closure::read_grant_target_facts(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &str) -> core::result::Result<oraclemcp_guard::scoped_grant::admission::GrantTargetFacts, oraclemcp_guard::mutation_closure::MutationUnavailableReason>
+pub async fn oraclemcp_db::mutation_closure::read_grant_target_facts(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &str) -> core::result::Result<oraclemcp_guard::scoped_grant::admission::GrantTargetFacts, oraclemcp_guard::impact_binding::DecisiveRefusal>
 pub async fn oraclemcp_db::mutation_closure::read_mutation_routine_source(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &str, &str, core::option::Option<&str>) -> core::result::Result<oraclemcp_db::mutation_closure::MutationRoutineSource, oraclemcp_guard::mutation_closure::MutationUnavailableReason>
 pub async fn oraclemcp_db::mutation_closure::read_pinned_mutation_routine_source(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &str, &str, core::option::Option<&str>, core::option::Option<u32>) -> core::result::Result<oraclemcp_db::mutation_closure::MutationRoutineSource, oraclemcp_guard::mutation_closure::MutationUnavailableReason>
 pub enum oraclemcp_db::AsOf
@@ -1625,6 +1626,8 @@ pub oraclemcp_db::CatalogQueryId::EffectDependencySettings
 pub oraclemcp_db::CatalogQueryId::EffectDependencySource
 pub oraclemcp_db::CatalogQueryId::EffectPackageParts
 pub oraclemcp_db::CatalogQueryId::EffectRelationColumns
+pub oraclemcp_db::CatalogQueryId::ExecutionIdentity
+pub oraclemcp_db::CatalogQueryId::ExecutionIdentityNames
 pub oraclemcp_db::CatalogQueryId::ExplainPlanDisplay
 pub oraclemcp_db::CatalogQueryId::ExtractColumnComments
 pub oraclemcp_db::CatalogQueryId::ExtractColumns
@@ -1791,7 +1794,7 @@ pub oraclemcp_db::CatalogQueryId::VirtualColumnsForRelations32
 pub oraclemcp_db::CatalogQueryId::VpdRlsPoliciesByObject
 pub oraclemcp_db::CatalogQueryId::VpdRlsPoliciesBySchema
 impl oraclemcp_db::CatalogQueryId
-pub const oraclemcp_db::CatalogQueryId::ALL: [Self; 214]
+pub const oraclemcp_db::CatalogQueryId::ALL: [Self; 216]
 pub const fn oraclemcp_db::CatalogQueryId::spec(self) -> oraclemcp_db::CatalogReadSpec
 impl core::clone::Clone for oraclemcp_db::CatalogQueryId
 pub fn oraclemcp_db::CatalogQueryId::clone(&self) -> oraclemcp_db::CatalogQueryId

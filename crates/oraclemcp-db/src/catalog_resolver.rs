@@ -6189,7 +6189,27 @@ mod tests {
     #[test]
     fn catalog_query_sql_is_const_for_every_variant() {
         let specs = CatalogQueryId::ALL.map(CatalogQueryId::spec);
-        assert_eq!(specs.len(), 214);
+        assert_eq!(specs.len(), 216);
+        let physical = CatalogQueryId::ExecutionIdentity.spec();
+        let names_only = CatalogQueryId::ExecutionIdentityNames.spec();
+        for identity in [physical, names_only] {
+            assert!(identity.sql.ends_with("FROM SYS.dual"));
+            for attribute in [
+                "DB_UNIQUE_NAME",
+                "CON_ID",
+                "CON_NAME",
+                "INSTANCE_NAME",
+                "INSTANCE",
+            ] {
+                assert!(
+                    identity
+                        .sql
+                        .contains(&format!("SYS_CONTEXT('USERENV','{attribute}')"))
+                );
+            }
+        }
+        assert!(physical.sql.contains("CON_ID_TO_DBID(1)"));
+        assert!(!names_only.sql.contains("CON_ID_TO_DBID"));
         let edition = CatalogQueryId::EditionConnectionState.spec();
         for source in [
             "SYS.v_$database",

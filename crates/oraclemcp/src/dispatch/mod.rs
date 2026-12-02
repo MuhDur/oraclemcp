@@ -7704,6 +7704,11 @@ fn execute_approved_args(
     })
 }
 
+struct CheckedExecuteArgs {
+    request: ExecuteArgs,
+    approval: Option<oraclemcp_guard::GrantMaterial>,
+}
+
 impl OracleDispatcher {
     fn checked_execute_args(
         &self,
@@ -7712,7 +7717,7 @@ impl OracleDispatcher {
         name: &str,
         args: &Value,
         refusal_recorded: &std::cell::Cell<bool>,
-    ) -> Result<Option<ExecuteArgs>, ErrorEnvelope> {
+    ) -> Result<Option<CheckedExecuteArgs>, ErrorEnvelope> {
         let tool = canonical_tool_name(name);
         let session = scoped_session_level(&state.level, context);
         let mut route = ConfirmationRoute::Execute;
@@ -7793,7 +7798,7 @@ impl OracleDispatcher {
                 return Err(profile_draining_error(profile));
             }
         }
-        preflight_execute_confirmation(
+        let approval = preflight_execute_confirmation(
             state,
             context,
             &session,
@@ -7805,7 +7810,7 @@ impl OracleDispatcher {
         if request.scoped_grant.is_none() {
             impact::preflight_count_predicate(&request.sql)?;
         }
-        Ok(Some(request))
+        Ok(Some(CheckedExecuteArgs { request, approval }))
     }
 }
 
@@ -14493,8 +14498,22 @@ impl OracleDispatcher {
         if let Some(Err(error)) = state.custom_catalog.package_plans.get(tool) {
             return Err(error.clone());
         }
-        let mut pending_execute_args =
-            self.checked_execute_args(&state, context, name, &args, refusal_recorded)?;
+        let checked = self.checked_execute_args(&state, context, name, &args, refusal_recorded)?;
+        if let Some(approval) = checked
+            .as_ref()
+            .and_then(|checked| checked.approval.as_ref())
+        {
+            let identity = read_execution_identity(cx, state.conn.as_ref()).await?;
+            if !approval.matches_execution_identity(identity) {
+                return Err(
+                    oraclemcp_guard::impact_binding::DecisiveRevalidationRefusal::Changed {
+                        field: DecisiveField::ExecutionIdentity,
+                    }
+                    .into_envelope(),
+                );
+            }
+        }
+        let mut pending_execute_args = checked.map(|checked| checked.request);
         let scoped_level = scoped_session_level(&state.level, context);
         let _metadata_scope =
             GuardedReadExecutor::new(self).metadata_scope(cx, &state, &scoped_level)?;

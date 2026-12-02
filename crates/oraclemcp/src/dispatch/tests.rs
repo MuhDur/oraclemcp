@@ -3251,6 +3251,7 @@ struct ExecState {
     impact_schema_epoch: AtomicUsize,
     impact_catalog_reads: Mutex<ImpactCatalogReads>,
     mutation_catalog_unreadable: AtomicBool,
+    writes_at_query_count: Mutex<Vec<(&'static str, usize)>>,
     impact_count: Mutex<Option<u64>>,
     impact_count_text: Mutex<Option<String>>,
     impact_read_error: Mutex<Option<DbError>>,
@@ -3292,6 +3293,7 @@ impl Default for ExecState {
             impact_schema_epoch: Default::default(),
             impact_catalog_reads: Default::default(),
             mutation_catalog_unreadable: Default::default(),
+            writes_at_query_count: Default::default(),
             impact_count: Mutex::new(Some(0)),
             impact_count_text: Mutex::default(),
             impact_read_error: Default::default(),
@@ -3338,6 +3340,14 @@ struct EditionLifecycleState {
     queries: Mutex<Vec<(String, Vec<OracleBind>)>>,
     executed: Mutex<Vec<String>>,
     commits: AtomicUsize,
+}
+
+fn assert_edition_reads(queries: &[(String, Vec<OracleBind>)], destinations: usize, other: usize) {
+    let identity = queries
+        .iter()
+        .filter(|(sql, _)| sql == CatalogQueryId::ExecutionIdentity.spec().sql)
+        .count();
+    assert_eq!((identity, queries.len() - identity), (destinations, other));
 }
 
 struct EditionLifecycleMock {
@@ -3468,7 +3478,9 @@ impl OracleConnection for EditionLifecycleMock {
             .expect("edition query mutex")
             .push((sql.to_owned(), binds.to_vec()));
         let lower_sql = sql.to_ascii_lowercase();
-        if lower_sql.contains("sys_context('userenv','dbid')") && lower_sql.contains("c.con_uid") {
+        if sql == CatalogQueryId::ExecutionIdentity.spec().sql
+            || sql == CatalogQueryId::PdbIdentity.spec().sql
+        {
             return Ok(vec![action_envelope::execution_identity_row(
                 "424242", "9001", "free", "1",
             )]);
@@ -3856,6 +3868,11 @@ impl OracleConnection for ExecRecordingMock {
             .lock()
             .expect("exec mutex")
             .push((sql.to_owned(), b.to_vec()));
+        self.state
+            .writes_at_query_count
+            .lock()
+            .unwrap()
+            .push(("execute", self.state.queried.lock().unwrap().len()));
         if sql.starts_with("EXPLAIN PLAN")
             && self
                 .state
@@ -3949,6 +3966,11 @@ impl OracleConnection for ExecRecordingMock {
 
     async fn commit(&self, cx: &Cx) -> Result<(), DbError> {
         self.state.commits.fetch_add(1, Ordering::SeqCst);
+        self.state
+            .writes_at_query_count
+            .lock()
+            .unwrap()
+            .push(("commit", self.state.queried.lock().unwrap().len()));
         if self.state.cancel_on_commit.load(Ordering::SeqCst) != 0 {
             cx.set_cancel_requested(true);
         }
@@ -7614,9 +7636,10 @@ fn custom_tool_write_runs_with_confirmation_on_writable_profile() {
         "only closed catalog reads and the exact generated count are admitted"
     );
     assert_eq!(
-        &added_reads[added_reads.len() - 4..],
+        &added_reads[added_reads.len() - 5..],
         &[
             CatalogQueryId::SessionContext.spec().sql.to_owned(),
+            CatalogQueryId::ExecutionIdentity.spec().sql.to_owned(),
             CatalogQueryId::PdbIdentity.spec().sql.to_owned(),
             CatalogQueryId::ClosureMemberObject.spec().sql.to_owned(),
             CatalogQueryId::ClosureTriggers.spec().sql.to_owned(),
@@ -9355,11 +9378,8 @@ fn edition_lifecycle_executes_a_legal_linear_child_and_retires_it_through_ddl_ga
     assert_eq!(created["required_level"], json!("DDL"));
     assert_eq!(created["danger"], json!("DESTRUCTIVE"));
     let queries = state.queries.lock().expect("edition query mutex");
-    assert_eq!(
-        queries.len(),
-        8,
-        "coordination, one-child preflight and three bounded context checkpoints must precede CREATE"
-    );
+    // Preview, early destination, consume and wire each read the physical identity.
+    assert_edition_reads(&queries, 4, 8);
     let child_queries = queries
         .iter()
         .filter(|(sql, _)| sql.to_ascii_lowercase().contains("from sys.all_editions"))
@@ -9423,11 +9443,7 @@ fn edition_second_child_is_refused_before_oracle_with_a_typed_one_child_envelope
             .any(|step| step.contains("ORA-38807")),
         "the remediation must honestly name Oracle's one-child rule: {error:?}"
     );
-    assert_eq!(
-        state.queries.lock().expect("edition query mutex").len(),
-        4,
-        "the preview context facts and lazy PDB identity precede the one-child refusal; apply fact reads never start"
-    );
+    assert_edition_reads(&state.queries.lock().unwrap(), 2, 4);
     assert!(
         state
             .executed
@@ -9532,11 +9548,7 @@ fn edition_service_owned_reservation_refuses_a_second_session_before_dictionary_
         Some(ReasonCategory::OneChildEdition)
     );
     let queries = state.queries.lock().expect("edition query mutex");
-    assert_eq!(
-        queries.len(),
-        3,
-        "only preview context facts and the lazy PDB identity read are permitted"
-    );
+    assert_edition_reads(&queries, 2, 3);
     assert!(
         queries
             .iter()

@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
 
 use asupersync::Cx;
+use oraclemcp_guard::impact_binding::{
+    DecisiveField, DecisiveRefusal, DecisiveRefusalReason, UnavailableReason,
+};
 use oraclemcp_guard::mutation_closure::*;
 use oraclemcp_guard::{
     CatalogObjectKind, ResolvedIdentity, ResolvedObject, RoutineEffect, RoutineEffectsV1,
@@ -270,6 +273,29 @@ pub async fn read_grant_target_facts(
     conn: &dyn OracleConnection,
     owner: &str,
     name: &str,
+) -> Result<oraclemcp_guard::scoped_grant::admission::GrantTargetFacts, DecisiveRefusal> {
+    let unavailable = |field| DecisiveRefusal {
+        field,
+        reason: DecisiveRefusalReason::Unavailable {
+            reason: UnavailableReason::CatalogUnavailable,
+        },
+    };
+    let (rows, _) = crate::catalog_facts::read_execution_identity_rows(cx, conn)
+        .await
+        .map_err(|_| unavailable(DecisiveField::ExecutionIdentity))?;
+    let identity = crate::catalog_facts::execution_identity(&rows)
+        .ok_or_else(|| unavailable(DecisiveField::ExecutionIdentity))?;
+    grant_table_facts(cx, conn, owner, name, identity)
+        .await
+        .map_err(|_| unavailable(DecisiveField::MutationEffectClosure))
+}
+
+async fn grant_table_facts(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    owner: &str,
+    name: &str,
+    execution_identity: [u8; 32],
 ) -> Result<oraclemcp_guard::scoped_grant::admission::GrantTargetFacts, MutationUnavailableReason> {
     let (target, _) = target_identity(cx, conn, owner, name, None).await?;
     let rows = run_catalog_query(
@@ -300,11 +326,6 @@ pub async fn read_grant_target_facts(
         .parse_i64("EXTERNAL_COUNT")
         .ok_or(MutationUnavailableReason::CatalogIncomplete)?
         != 0;
-    let identity = run_catalog_query(cx, conn, CatalogQueryId::PdbIdentity, &[])
-        .await
-        .map_err(|_| MutationUnavailableReason::CatalogUnreadable)?;
-    let execution_identity = crate::catalog_facts::execution_identity(&identity)
-        .ok_or(MutationUnavailableReason::CatalogIncomplete)?;
     let facts = oraclemcp_guard::scoped_grant::admission::GrantTargetFacts {
         target,
         execution_identity,

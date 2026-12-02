@@ -109,11 +109,15 @@ impl OracleConnection for Wire {
             return Ok(Vec::new());
         };
         Ok(match id {
-            CatalogQueryId::PdbIdentity => {
+            CatalogQueryId::ExecutionIdentity | CatalogQueryId::PdbIdentity => {
                 let (pdb, instance) = self.0.physical.lock().unwrap().unwrap_or(("2", "free"));
                 vec![row(&[
                     ("DBID", Some("1")),
                     ("CON_UID", Some(pdb)),
+                    ("CON_DBID", Some(pdb)),
+                    ("DB_UNIQUE_NAME", Some("FREE")),
+                    ("CON_ID", Some("3")),
+                    ("CON_NAME", Some("FREEPDB1")),
                     ("INSTANCE_NAME", Some(instance)),
                     ("INSTANCE_NUMBER", Some("1")),
                 ])]

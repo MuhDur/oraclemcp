@@ -860,19 +860,53 @@ pub async fn read_pdb_identity_scope(cx: &Cx, conn: &dyn OracleConnection) -> Pd
     pdb_identity_scope_from_rows(&rows)
 }
 
+/// Read one physical session projection and return the actual number of catalog reads.
+/// Only an unavailable numeric function may fall back to the documented USERENV fields.
+pub async fn read_execution_identity_rows(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+) -> Result<(Vec<OracleRow>, usize), DbError> {
+    match run_catalog_query(cx, conn, CatalogQueryId::ExecutionIdentity, &[]).await {
+        Ok(rows) => Ok((rows, 1)),
+        Err(error) if matches!(error.clone().into_envelope().ora_code, Some(904 | 1031)) => {
+            run_catalog_query(cx, conn, CatalogQueryId::ExecutionIdentityNames, &[])
+                .await
+                .map(|rows| (rows, 2))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Commitment to the database, PDB and physical instance observed together on one connection.
 pub fn execution_identity(rows: &[OracleRow]) -> Option<[u8; 32]> {
     let [row] = rows else { return None };
-    let dbid = pdb_identity_number(row, "DBID")?;
-    let container = pdb_identity_number(row, "CON_UID")?;
+    // A genuinely absent numeric ID is advisory. Malformed or missing columns are not.
+    let optional_id = |column| match row.cell(column)?.text() {
+        None | Some("0") => Some(String::new()),
+        Some(_) => pdb_identity_number(row, column),
+    };
+    let dbid = optional_id("DBID")?;
+    let container = optional_id("CON_DBID")?;
+    let slot = pdb_identity_number(row, "CON_ID")?;
     let number = pdb_identity_number(row, "INSTANCE_NUMBER")?;
-    let name = row.text("INSTANCE_NAME")?;
-    if name.trim().is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
-        return None;
-    }
+    let name = |column| {
+        row.text(column)
+            .filter(|s| !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+    };
+    let database = name("DB_UNIQUE_NAME")?;
+    let pdb = name("CON_NAME")?;
+    let instance = name("INSTANCE_NAME")?;
     let mut hash = Sha256::new();
-    hash.update(b"omcp/execution-identity/v1\0");
-    for field in [dbid.as_str(), container.as_str(), number.as_str(), name] {
+    hash.update(b"omcp/execution-identity/v2\0");
+    for field in [
+        dbid.as_str(),
+        container.as_str(),
+        database,
+        slot.as_str(),
+        pdb,
+        instance,
+        number.as_str(),
+    ] {
         hash.update((field.len() as u64).to_be_bytes());
         hash.update(field.as_bytes());
     }
@@ -1399,6 +1433,18 @@ mod tests {
         assert!(execution_identity(std::slice::from_ref(&row)).is_none());
         row.columns.extend([
             (
+                "CON_DBID".into(),
+                crate::OracleCell::new("NUMBER", Some("34".into())),
+            ),
+            (
+                "DB_UNIQUE_NAME".into(),
+                crate::OracleCell::new("VARCHAR2", Some("free".into())),
+            ),
+            (
+                "CON_NAME".into(),
+                crate::OracleCell::new("VARCHAR2", Some("freepdb1".into())),
+            ),
+            (
                 "INSTANCE_NAME".into(),
                 crate::OracleCell::new("VARCHAR2", Some("free".into())),
             ),
@@ -1411,7 +1457,10 @@ mod tests {
         let original = execution_identity(std::slice::from_ref(&row)).unwrap();
         for (field, other) in [
             ("DBID", "13"),
-            ("CON_UID", "35"),
+            ("CON_DBID", "35"),
+            ("DB_UNIQUE_NAME", "otherdb"),
+            ("CON_ID", "5"),
+            ("CON_NAME", "otherpdb"),
             ("INSTANCE_NAME", "peer"),
             ("INSTANCE_NUMBER", "2"),
         ] {
@@ -1434,7 +1483,11 @@ mod tests {
                 .unwrap()
                 .1
                 .value = None;
-            assert!(execution_identity(&[changed]).is_none());
+            if matches!(field, "DBID" | "CON_DBID") {
+                assert_ne!(execution_identity(&[changed]).unwrap(), original);
+            } else {
+                assert!(execution_identity(&[changed]).is_none());
+            }
         }
     }
 

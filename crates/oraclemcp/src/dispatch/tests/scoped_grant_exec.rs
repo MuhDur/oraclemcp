@@ -185,7 +185,7 @@ impl OracleConnection for Recording {
         sql: &str,
         _: &[OracleBind],
     ) -> Result<Vec<OracleRow>, DbError> {
-        if sql == CatalogQueryId::PdbIdentity.spec().sql {
+        if sql == CatalogQueryId::ExecutionIdentity.spec().sql {
             self.0.events.lock().unwrap().push("identity".into());
             return Ok(self
                 .0
@@ -226,7 +226,10 @@ fn grant_use_refuses_database_destination_drift_before_count_or_update() {
         let physical = |pdb, instance| OracleRow {
             columns: [
                 ("DBID", "1"),
-                ("CON_UID", pdb),
+                ("CON_DBID", pdb),
+                ("CON_ID", "3"),
+                ("CON_NAME", "FREEPDB1"),
+                ("DB_UNIQUE_NAME", "FREE"),
                 ("INSTANCE_NAME", instance),
                 ("INSTANCE_NUMBER", "1"),
             ]
@@ -540,6 +543,14 @@ impl Live {
 }
 
 fn live_case(rows: u32, case: impl FnOnce(&Live) + std::panic::UnwindSafe) {
+    live_case_with_dictionary(rows, true, case);
+}
+
+fn live_case_with_dictionary(
+    rows: u32,
+    dictionary: bool,
+    case: impl FnOnce(&Live) + std::panic::UnwindSafe,
+) {
     // Use a fresh account and table for each Oracle case. Never bind a schema
     // supplied by the test environment into the teardown DDL.
     let admin_options = OracleConnectOptions {
@@ -585,7 +596,20 @@ fn live_case(rows: u32, case: impl FnOnce(&Live) + std::panic::UnwindSafe) {
             let admin = RustOracleConnection::connect(&cx, admin_options.clone())
                 .await
                 .unwrap();
-            admin.execute(&cx,&format!("GRANT CREATE SESSION, CREATE TABLE, CREATE TRIGGER, SELECT ANY DICTIONARY TO {owner}"),&[]).await.unwrap();
+            admin
+                .execute(
+                    &cx,
+                    &format!("GRANT CREATE SESSION, CREATE TABLE, CREATE TRIGGER TO {owner}"),
+                    &[],
+                )
+                .await
+                .unwrap();
+            if dictionary {
+                admin
+                    .execute(&cx, &format!("GRANT SELECT ANY DICTIONARY TO {owner}"), &[])
+                    .await
+                    .unwrap();
+            }
             let conn = live.connect(&cx).await;
             conn.execute(&cx,"CREATE TABLE ORDERS (ID NUMBER NOT NULL, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(50), PRICE NUMBER, BOOKED DATE, STAMP TIMESTAMP(9))",&[]).await.unwrap();
             if rows != 0 {
@@ -659,12 +683,17 @@ fn grant_exec_live_million_rows_precount_refused_zero_touched() {
 #[test]
 #[ignore = "uses the serialized 1523 Free23 lab"]
 fn confirmed_dml_live_unchanged_execution_identity() {
-    live_case(1, |live| {
+    live_case_with_dictionary(1, false, |live| {
         run(async {
             let cx = Cx::current().unwrap();
             let audit = AuditFile::new();
             let d = dispatcher(Box::new(live.connect(&cx).await), &audit);
             let observer = live.connect(&cx).await;
+            let denied = observer
+                .query_rows(&cx, CatalogQueryId::PdbIdentity.spec().sql, &[])
+                .await
+                .expect_err("ordinary account must lack the dictionary identity grant");
+            assert!(matches!(denied.into_envelope().ora_code, Some(942 | 1031)));
             let elevate = |args| dispatch_tool(&cx, &d, "oracle_set_session_level", args);
             let level = elevate(json!({"level":"READ_WRITE"})).await.unwrap();
             elevate(json!({"level":"READ_WRITE", "execute":true, "confirm":level["confirmation"]["confirm"]})).await.unwrap();
