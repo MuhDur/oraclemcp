@@ -105,6 +105,92 @@ fn write_preview_rows_accept_either_scn_source_and_refuse_without_one() {
     }
 }
 
+fn assert_malformed_scn_refuses(rows: Vec<OracleRow>, malformed_package: bool) {
+    let package = CatalogQueryId::CurrentScn.spec().sql;
+    let dictionary = CatalogQueryId::DmlRowsCurrentScn.spec().sql;
+    let (dispatcher, state) = dispatcher();
+    let mut reads = state.impact_catalog_reads.lock().unwrap();
+    let expected = if malformed_package {
+        reads.insert(package, Ok(rows));
+        reads.insert(
+            dictionary,
+            Ok(vec![semantic_row(&[("OBSERVED_SCN", Some("4242"))])]),
+        );
+        vec![package]
+    } else {
+        reads.insert(
+            package,
+            Err(DbError::Query("ORA-00904: invalid identifier".into())),
+        );
+        reads.insert(dictionary, Ok(rows));
+        vec![package, dictionary]
+    };
+    drop(reads);
+    let response = dispatcher.dispatch(
+        "oracle_preview_sql",
+        json!({
+            "sql": UPDATE, "binds": ["Ada", 7], "commit": true
+        }),
+    );
+    let queries = state.queried.lock().unwrap();
+    let sources: Vec<_> = queries
+        .iter()
+        .map(String::as_str)
+        .filter(|&sql| sql == package || sql == dictionary)
+        .collect();
+    assert_eq!(sources, expected);
+    assert!(
+        !queries
+            .iter()
+            .any(|sql| sql.contains("impact_probe") && sql.contains("COUNT(*)"))
+    );
+    assert!(state.executed.lock().unwrap().is_empty());
+    let refusal = response.expect_err("malformed SCN must refuse the preview");
+    assert_eq!(refusal.error_class, ErrorClass::ImpactDecisiveUnavailable);
+    assert_eq!(
+        refusal.statement_outcome,
+        Some(StatementOutcome::NotStarted)
+    );
+    let detail = refusal.impact_decisive.unwrap();
+    assert_eq!(
+        (detail.field.as_str(), detail.reason.as_str()),
+        ("rows", "catalog_unavailable")
+    );
+}
+
+#[test]
+fn write_preview_scn_refuses_multiple_numeric_rows() {
+    let row = semantic_row(&[("OBSERVED_SCN", Some("4242"))]);
+    for package in [true, false] {
+        assert_malformed_scn_refuses(vec![row.clone(), row.clone()], package);
+    }
+}
+
+#[test]
+fn write_preview_scn_refuses_malformed_result_as_data() {
+    let row = |value| semantic_row(&[("OBSERVED_SCN", value)]);
+    let mut prefix = row(Some("12"));
+    prefix.columns[0].1.source_length = Some(3);
+    for rows in [
+        vec![row(Some("ORA-00904: invalid SCN cell"))],
+        vec![],
+        vec![row(None)],
+        vec![row(Some("0"))],
+        vec![row(Some("+1"))],
+        vec![row(Some("18446744073709551616"))],
+        vec![prefix],
+        vec![semantic_row(&[("WRONG_COLUMN", Some("4242"))])],
+        vec![semantic_row(&[
+            ("OBSERVED_SCN", Some("4242")),
+            ("EXTRA", Some("1")),
+        ])],
+    ] {
+        for package in [true, false] {
+            assert_malformed_scn_refuses(rows.clone(), package);
+        }
+    }
+}
+
 fn assert_repreview(dispatcher: &OracleDispatcher, state: &ExecState, args: Value) {
     let before = state.executed.lock().expect("executed mutex").len();
     let error = dispatcher

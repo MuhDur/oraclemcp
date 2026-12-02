@@ -142,43 +142,21 @@ async fn rows_current_scn(
     use_as_of: bool,
 ) -> Result<u64, UnavailableReason> {
     use oraclemcp_db::{AsOf, ScnProbeOutcome};
-    use oraclemcp_error::parse_ora_code;
-    match AsOf::probe_current_system_change_number(cx, conn).await {
-        Ok(ScnProbeOutcome::Granted(0) | ScnProbeOutcome::Desync) => {
-            return Err(UnavailableReason::CatalogUnavailable);
-        }
-        Ok(ScnProbeOutcome::Granted(scn)) => return Ok(scn),
-        Ok(ScnProbeOutcome::NotGranted(_)) if use_as_of => {
-            return Err(UnavailableReason::FlashbackCapabilityUnavailable);
-        }
-        Ok(ScnProbeOutcome::NotGranted(_)) => {}
-        Err(DbError::Query(ref msg) | DbError::ServerQuery(ref msg))
-            if !use_as_of && matches!(parse_ora_code(msg), Some(904 | 1031)) => {}
-        Err(error) => {
-            return Err(UnavailableReason::from_error_class(
-                error.into_envelope().error_class,
-            ));
-        }
-    }
-    // At write level the two SCNs bound an ordinary COUNT. This view does
-    // not prove the package capability required by an AS-OF replay.
-    let rows = run_catalog_query(cx, conn, CatalogQueryId::DmlRowsCurrentScn, &[])
-        .await
-        .map_err(|error| match &error {
-            DbError::Query(msg) | DbError::ServerQuery(msg)
-                if matches!(parse_ora_code(msg), Some(942 | 1031)) =>
-            {
-                UnavailableReason::FlashbackCapabilityUnavailable
-            }
-            _ => UnavailableReason::from_error_class(error.into_envelope().error_class),
-        })?;
-    let [row] = rows.as_slice() else {
-        return Err(UnavailableReason::CatalogUnavailable);
+    let probe = if use_as_of {
+        AsOf::probe_current_system_change_number(cx, conn).await
+    } else {
+        AsOf::probe_dml_rows_scn(cx, conn).await
     };
-    row.text("OBSERVED_SCN")
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|&value| value > 0)
-        .ok_or(UnavailableReason::CatalogUnavailable)
+    match probe {
+        Ok(ScnProbeOutcome::Granted(scn)) => Ok(scn),
+        Ok(ScnProbeOutcome::NotGranted(_)) => {
+            Err(UnavailableReason::FlashbackCapabilityUnavailable)
+        }
+        Ok(ScnProbeOutcome::Desync) => Err(UnavailableReason::CatalogUnavailable),
+        Err(error) => Err(UnavailableReason::from_error_class(
+            error.into_envelope().error_class,
+        )),
+    }
 }
 
 /// An estimate is advisory and belongs to an SCN window and profile generation.

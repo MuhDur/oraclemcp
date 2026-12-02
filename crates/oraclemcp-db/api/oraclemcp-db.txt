@@ -1143,6 +1143,7 @@ pub oraclemcp_db::AsOf::Timestamp(alloc::string::String)
 impl oraclemcp_db::AsOf
 pub async fn oraclemcp_db::AsOf::current_system_change_number(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection) -> core::result::Result<u64, oraclemcp_db::DbError>
 pub async fn oraclemcp_db::AsOf::probe_current_system_change_number(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection) -> core::result::Result<oraclemcp_db::ScnProbeOutcome, oraclemcp_db::DbError>
+pub async fn oraclemcp_db::AsOf::probe_dml_rows_scn(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection) -> core::result::Result<oraclemcp_db::ScnProbeOutcome, oraclemcp_db::DbError>
 pub async fn oraclemcp_db::AsOf::resolve_to_scn(&self, &asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection) -> core::result::Result<u64, oraclemcp_db::DbError>
 impl core::clone::Clone for oraclemcp_db::AsOf
 pub fn oraclemcp_db::AsOf::clone(&self) -> oraclemcp_db::AsOf

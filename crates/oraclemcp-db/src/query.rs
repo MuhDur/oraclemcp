@@ -236,23 +236,19 @@ pub(crate) const CURRENT_SCN_SQL: &str =
     "SELECT SYS.DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER AS OBSERVED_SCN FROM SYS.DUAL";
 pub(crate) const TIMESTAMP_TO_SCN_SQL: &str = "SELECT TIMESTAMP_TO_SCN(TO_TIMESTAMP(:1, 'YYYY-MM-DD HH24:MI:SS')) AS OBSERVED_SCN FROM SYS.DUAL";
 
-/// ORA-00904 on [`CURRENT_SCN_SQL`] means the `DBMS_FLASHBACK` expression did
-/// not resolve for THIS session — verified live (18c/21c/23ai) to be a
-/// missing EXECUTE grant on `SYS.DBMS_FLASHBACK` rather than a version gap:
-/// the package is present and VALID on every version in the matrix, and the
-/// expression works once granted.
-fn current_scn_expression_is_unavailable(error: &DbError) -> bool {
-    matches!(error, DbError::Query(message) if parse_ora_code(message) == Some(904))
-}
-
-fn parse_observed_scn(rows: &[crate::types::OracleRow], source: &str) -> Result<u64, DbError> {
-    let value = rows
-        .first()
-        .and_then(|row| row.text("OBSERVED_SCN"))
-        .ok_or_else(|| DbError::Query(format!("Oracle returned no {source}")))?;
-    value
-        .parse::<u64>()
-        .map_err(|_| DbError::Query(format!("Oracle returned a non-numeric {source}: {value:?}")))
+fn observed_scn(rows: &[crate::types::OracleRow]) -> Option<u64> {
+    let [row] = rows else { return None };
+    let [(name, cell)] = row.columns.as_slice() else {
+        return None;
+    };
+    let value = cell.text()?;
+    if !name.eq_ignore_ascii_case("OBSERVED_SCN")
+        || cell.source_length.is_some_and(|len| len != value.len())
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    value.parse::<u64>().ok().filter(|&scn| scn > 0)
 }
 
 /// Typed proof that the current session cannot evaluate the server-owned SCN
@@ -266,7 +262,7 @@ pub struct ScnCapabilityUnavailable {
     pub ora_code: Option<i32>,
 }
 
-/// Result of one `DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER` capability probe.
+/// Result of a server-owned SCN probe.
 /// The result is deliberately capability-shaped: callers cache `Granted` or
 /// `NotGranted`, never the returned SCN value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -275,39 +271,56 @@ pub enum ScnProbeOutcome {
     Granted(u64),
     /// Oracle proved the expression is unavailable to this session.
     NotGranted(ScnCapabilityUnavailable),
-    /// Oracle returned no SCN row; callers must not cache this outcome.
+    /// The response did not contain exactly one valid SCN. This outcome cannot be cached.
     Desync,
 }
 
+async fn probe_scn(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    source: CatalogQueryId,
+    missing_grant_codes: &[i32],
+) -> Result<ScnProbeOutcome, DbError> {
+    match run_catalog_query(cx, conn, source, &[]).await {
+        Ok(rows) => {
+            Ok(observed_scn(&rows).map_or(ScnProbeOutcome::Desync, ScnProbeOutcome::Granted))
+        }
+        Err(error) => {
+            if let DbError::Query(message) | DbError::ServerQuery(message) = &error
+                && let Some(code) = parse_ora_code(message)
+                && missing_grant_codes.contains(&code)
+            {
+                return Ok(ScnProbeOutcome::NotGranted(ScnCapabilityUnavailable {
+                    message: message.clone(),
+                    ora_code: Some(code),
+                }));
+            }
+            Err(error)
+        }
+    }
+}
+
 impl AsOf {
-    /// Probe the server-owned SCN expression while preserving the distinction
-    /// between an unavailable capability and an empty Oracle response.
+    /// Probe the package capability required for explicit flashback replay.
     pub async fn probe_current_system_change_number(
         cx: &Cx,
         conn: &dyn OracleConnection,
     ) -> Result<ScnProbeOutcome, DbError> {
-        let rows = match run_catalog_query(cx, conn, CatalogQueryId::CurrentScn, &[]).await {
-            Ok(rows) => rows,
-            Err(error) if current_scn_expression_is_unavailable(&error) => {
-                let message = match &error {
-                    DbError::Query(message) => message.clone(),
-                    other => other.to_string(),
-                };
-                return Ok(ScnProbeOutcome::NotGranted(ScnCapabilityUnavailable {
-                    message,
-                    ora_code: Some(904),
-                }));
+        probe_scn(cx, conn, CatalogQueryId::CurrentScn, &[904]).await
+    }
+
+    /// Observe the SCN of an ordinary DML row-count window. Either granted
+    /// source can provide the SCN. Only a package privilege error permits the
+    /// dictionary query. This observation establishes no replay capability.
+    pub async fn probe_dml_rows_scn(
+        cx: &Cx,
+        conn: &dyn OracleConnection,
+    ) -> Result<ScnProbeOutcome, DbError> {
+        match probe_scn(cx, conn, CatalogQueryId::CurrentScn, &[904, 1031]).await? {
+            ScnProbeOutcome::NotGranted(_) => {
+                probe_scn(cx, conn, CatalogQueryId::DmlRowsCurrentScn, &[942, 1031]).await
             }
-            Err(error) => return Err(error),
-        };
-        match parse_observed_scn(&rows, "current system change number") {
-            Ok(scn) => Ok(ScnProbeOutcome::Granted(scn)),
-            Err(DbError::Query(message))
-                if message == "Oracle returned no current system change number" =>
-            {
-                Ok(ScnProbeOutcome::Desync)
-            }
-            Err(error) => Err(error),
+            outcome => Ok(outcome),
         }
     }
 
@@ -375,8 +388,9 @@ impl AsOf {
                 )
                 .await
                 .map_err(map_flashback_refusal)?;
-                parse_observed_scn(&rows, "timestamp flashback target")
-                    .map_err(map_flashback_refusal)
+                observed_scn(&rows).ok_or_else(|| {
+                    DbError::Query("Oracle returned an invalid timestamp flashback target".into())
+                })
             }
         }
     }
@@ -1463,7 +1477,10 @@ mod tests {
             sql: &str,
             binds: &[OracleBind],
         ) -> Result<Vec<OracleRow>, DbError> {
-            let event = if sql == CURRENT_SCN_SQL || sql == TIMESTAMP_TO_SCN_SQL {
+            let event = if sql == CURRENT_SCN_SQL
+                || sql == TIMESTAMP_TO_SCN_SQL
+                || sql == CatalogQueryId::DmlRowsCurrentScn.spec().sql
+            {
                 format!("query[{}]:{sql}", binds.len())
             } else {
                 "query".to_owned()
@@ -1663,6 +1680,42 @@ mod tests {
 
         assert!(matches!(error, DbError::Query(message) if message.contains("ORA-01031")));
         assert_eq!(events, vec![format!("query[0]:{CURRENT_SCN_SQL}")]);
+    }
+
+    #[test]
+    fn dml_rows_scn_classifies_privilege_errors_for_each_source() {
+        for (primary, secondary, expected_code, fallback) in [
+            ("ORA-00942", "ORA-01031", None, false),
+            ("ORA-01031", "ORA-00904", None, true),
+            ("ORA-00904", "ORA-00942", Some(942), true),
+            ("ORA-01031", "ORA-01031", Some(1031), true),
+        ] {
+            let conn = FlashbackRecorder {
+                current_scn_error: Some(primary.into()),
+                fail_read: true,
+                fail_read_message: Some(secondary.into()),
+                ..Default::default()
+            };
+            let (outcome, events) = run_with_cx(|cx| async move {
+                let outcome = AsOf::probe_dml_rows_scn(&cx, &conn).await;
+                (outcome, conn.events.into_inner().unwrap())
+            });
+            let mut expected = vec![format!("query[0]:{CURRENT_SCN_SQL}")];
+            if fallback {
+                expected.push(format!(
+                    "query[0]:{}",
+                    CatalogQueryId::DmlRowsCurrentScn.spec().sql
+                ));
+            }
+            assert_eq!(events, expected);
+            if let Some(code) = expected_code {
+                assert!(matches!(outcome, Ok(ScnProbeOutcome::NotGranted(reason))
+                    if reason.ora_code == Some(code)));
+            } else {
+                assert!(matches!(outcome, Err(DbError::Query(message))
+                    if message == if fallback { secondary } else { primary }));
+            }
+        }
     }
 
     #[test]
