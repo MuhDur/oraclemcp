@@ -7693,11 +7693,15 @@ impl OracleDispatcher {
     ) -> Result<Option<ExecuteArgs>, ErrorEnvelope> {
         let tool = canonical_tool_name(name);
         let session = scoped_session_level(&state.level, context);
+        let mut route = ConfirmationRoute::Execute;
         let mut request = if tool == "oracle_execute" {
             parse_args::<ExecuteArgs>(name, args.clone()).map_err(write_not_started)?
         } else if tool == "execute_approved" {
             let wrapper: ExecuteApprovedArgs =
                 parse_args(name, args.clone()).map_err(write_not_started)?;
+            if args.get("commit").is_none() {
+                route = ConfirmationRoute::WrapperRollbackDefault;
+            }
             let refusal_sql = wrapper
                 .sql
                 .as_ref()
@@ -7726,6 +7730,28 @@ impl OracleDispatcher {
                 }
                 write_not_started(error)
             })?
+        } else if tool == "deploy_ddl" {
+            let wrapper: DeployDdlArgs =
+                parse_args(name, args.clone()).map_err(write_not_started)?;
+            if !wrapper.execute {
+                return Ok(None);
+            }
+            let ddl =
+                required_non_empty_arg(name, "ddl", wrapper.ddl).map_err(write_not_started)?;
+            if deploys_source(&ddl) {
+                route = ConfirmationRoute::CreateOrReplace;
+            }
+            ddl_execute_args(ddl, wrapper.confirm, wrapper.timeout_seconds)
+        } else if tool == "oracle_create_or_replace" {
+            let source: CreateOrReplaceArgs =
+                parse_args(name, args.clone()).map_err(write_not_started)?;
+            if !source.execute {
+                return Ok(None);
+            }
+            route = ConfirmationRoute::CreateOrReplace;
+            let ddl = create_or_replace_source_arg(name, source.source_code)
+                .map_err(write_not_started)?;
+            ddl_execute_args(ddl, source.confirm, source.timeout_seconds)
         } else if let Some(loaded) = state.custom_catalog.catalog.get(tool)
             && loaded.required_level > OperatingLevel::ReadOnly
             && loaded.def.routine.is_none()
@@ -7749,7 +7775,7 @@ impl OracleDispatcher {
             &session,
             &mut request,
             self.sql_policy()?.as_ref(),
-            tool == "execute_approved" && args.get("commit").is_none(),
+            route,
         )
         .map_err(write_not_started)?;
         Ok(Some(request))
@@ -12576,11 +12602,10 @@ async fn create_or_replace_inner(
                 error
             }
         })?;
-    let action_material = proof.bind_material(ddl_action_material(
-        &source,
-        action_kind_for_tool("oracle_create_or_replace", OperatingLevel::Ddl, 0)?,
-        args.timeout_seconds,
-    ));
+    let kind = action_kind_for_tool("oracle_create_or_replace", OperatingLevel::Ddl, 0)?;
+    let envelope = ddl_action_material(&source, kind.clone(), args.timeout_seconds);
+    let request_digest = ActionEnvelopeV1::statement_digest(&envelope);
+    let action_material = proof.bind_material(envelope);
     // Apply delegates to execute_sql, which performs both fresh fact checks.
     // This snapshot is needed only for the preview's signed binding.
     let bound_impact = if !args.execute && matches!(gate, LevelDecision::Allow) {
@@ -12600,11 +12625,11 @@ async fn create_or_replace_inner(
     } else {
         BoundImpact::unobserved(&source, &action_material, ctx.impact_generations)
     };
-    let bound_impact = if !args.execute && matches!(gate, LevelDecision::Allow) {
+    let mut bound_impact = if !args.execute && matches!(gate, LevelDecision::Allow) {
         Box::pin(bound_impact.prepare_action(
             ctx.fact_probe(),
             &source,
-            action_kind_for_tool("oracle_create_or_replace", OperatingLevel::Ddl, 0)?,
+            kind.clone(),
             None,
             impact_grants::ApprovalMode {
                 commit: true,
@@ -12617,6 +12642,7 @@ async fn create_or_replace_inner(
         bound_impact
     };
     let approval = if !args.execute && matches!(gate, LevelDecision::Allow) {
+        bound_impact.material.execute_envelope = Some((kind, request_digest));
         Some(bound_impact.approval()?)
     } else {
         None
@@ -12708,19 +12734,7 @@ async fn create_or_replace_inner(
         // through deploy_ddl. Consume the same action and attribute its audit
         // to that action; deploy_ddl's generic DDL branch remains separate.
         "oracle_create_or_replace",
-        ExecuteArgs {
-            rollback_from_commit_preview: false,
-            sql: source.clone(),
-            binds: Vec::new(),
-            commit: true,
-            hold: false,
-            confirm: args.confirm,
-            scoped_grant: None,
-            capture_dbms_output: false,
-            dbms_output_max_lines: None,
-            dbms_output_max_chars: None,
-            timeout_seconds: args.timeout_seconds,
-        },
+        ddl_execute_args(source.clone(), args.confirm, args.timeout_seconds),
     )
     .await?;
     let include_errors = args.include_errors.unwrap_or(true);
@@ -12795,6 +12809,32 @@ async fn create_or_replace_inner(
     Ok(executed)
 }
 
+fn ddl_execute_args(
+    sql: String,
+    confirm: Option<String>,
+    timeout_seconds: Option<u64>,
+) -> ExecuteArgs {
+    ExecuteArgs {
+        rollback_from_commit_preview: false,
+        sql,
+        binds: Vec::new(),
+        commit: true,
+        hold: false,
+        confirm,
+        scoped_grant: None,
+        capture_dbms_output: false,
+        dbms_output_max_lines: None,
+        dbms_output_max_chars: None,
+        timeout_seconds,
+    }
+}
+
+fn deploys_source(ddl: &str) -> bool {
+    ddl.trim_start()
+        .to_ascii_uppercase()
+        .starts_with("CREATE OR REPLACE ")
+}
+
 async fn deploy_ddl(ctx: DbToolCtx<'_>, args: DeployDdlArgs) -> Result<Value, ErrorEnvelope> {
     let timeout_seconds = args.timeout_seconds;
     let completion = if args.execute {
@@ -12819,11 +12859,7 @@ async fn deploy_ddl_inner(ctx: DbToolCtx<'_>, args: DeployDdlArgs) -> Result<Val
     let ddl = required_non_empty_arg("deploy_ddl", "ddl", args.ddl)?;
     let deploy_name = non_empty_arg(args.name);
     let wait_seconds = args.wait_seconds.unwrap_or(0);
-    if ddl
-        .trim_start()
-        .to_ascii_uppercase()
-        .starts_with("CREATE OR REPLACE ")
-    {
+    if deploys_source(&ddl) {
         let mut out = create_or_replace(
             ctx,
             "deploy_ddl",
@@ -12921,19 +12957,7 @@ async fn deploy_ddl_inner(ctx: DbToolCtx<'_>, args: DeployDdlArgs) -> Result<Val
     let mut out = execute_sql(
         ctx,
         "deploy_ddl",
-        ExecuteArgs {
-            rollback_from_commit_preview: false,
-            sql: ddl,
-            binds: Vec::new(),
-            commit: true,
-            hold: false,
-            confirm: args.confirm,
-            scoped_grant: None,
-            capture_dbms_output: false,
-            dbms_output_max_lines: None,
-            dbms_output_max_chars: None,
-            timeout_seconds: args.timeout_seconds,
-        },
+        ddl_execute_args(ddl, args.confirm, args.timeout_seconds),
     )
     .await?;
     if let Value::Object(map) = &mut out {

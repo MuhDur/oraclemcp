@@ -101,8 +101,15 @@ fn assert_engine_free_compile_error(error: &ErrorEnvelope) {
 // attempt to execute or commit is independently counted and fails the test;
 // none of these fixtures is evidence of live Oracle behaviour.
 #[cfg(not(feature = "plsql-intelligence"))]
+#[derive(Default)]
+struct EngineFreeSourceCalls {
+    reads: AtomicUsize,
+    writes: AtomicUsize,
+}
+
+#[cfg(not(feature = "plsql-intelligence"))]
 struct EngineFreeSourceRecorder {
-    candidate_calls: Arc<AtomicUsize>,
+    calls: Arc<EngineFreeSourceCalls>,
 }
 
 #[cfg(not(feature = "plsql-intelligence"))]
@@ -118,6 +125,7 @@ impl OracleConnection for EngineFreeSourceRecorder {
         Ok(())
     }
     async fn describe(&self, cx: &Cx) -> Result<OracleConnectionInfo, DbError> {
+        self.calls.reads.fetch_add(1, Ordering::SeqCst);
         SourceLookupMock.describe(cx).await
     }
     async fn query_rows(
@@ -126,6 +134,7 @@ impl OracleConnection for EngineFreeSourceRecorder {
         sql: &str,
         binds: &[OracleBind],
     ) -> Result<Vec<OracleRow>, DbError> {
+        self.calls.reads.fetch_add(1, Ordering::SeqCst);
         if sql == CatalogQueryId::GetDdl.spec().sql {
             OneRowMock.query_rows(cx, sql, binds).await
         } else {
@@ -133,13 +142,13 @@ impl OracleConnection for EngineFreeSourceRecorder {
         }
     }
     async fn execute(&self, _cx: &Cx, _sql: &str, _binds: &[OracleBind]) -> Result<u64, DbError> {
-        self.candidate_calls.fetch_add(1, Ordering::SeqCst);
+        self.calls.writes.fetch_add(1, Ordering::SeqCst);
         Err(DbError::Internal(
             "engine-free source DDL reached execute".into(),
         ))
     }
     async fn commit(&self, _cx: &Cx) -> Result<(), DbError> {
-        self.candidate_calls.fetch_add(1, Ordering::SeqCst);
+        self.calls.writes.fetch_add(1, Ordering::SeqCst);
         Err(DbError::Internal(
             "engine-free source DDL reached commit".into(),
         ))
@@ -150,11 +159,11 @@ impl OracleConnection for EngineFreeSourceRecorder {
 }
 
 #[cfg(not(feature = "plsql-intelligence"))]
-fn engine_free_source_dispatcher() -> (OracleDispatcher, Arc<AtomicUsize>) {
-    let calls = Arc::new(AtomicUsize::new(0));
+fn engine_free_source_dispatcher() -> (OracleDispatcher, Arc<EngineFreeSourceCalls>) {
+    let calls = Arc::new(EngineFreeSourceCalls::default());
     let dispatcher = OracleDispatcher::new_with_profile_level(
         Box::new(EngineFreeSourceRecorder {
-            candidate_calls: Arc::clone(&calls),
+            calls: Arc::clone(&calls),
         }),
         Some("engine-free-compile".into()),
         ddl_level(),
@@ -165,7 +174,7 @@ fn engine_free_source_dispatcher() -> (OracleDispatcher, Arc<AtomicUsize>) {
 #[cfg(not(feature = "plsql-intelligence"))]
 fn assert_engine_free_compile_requests(
     dispatcher: &OracleDispatcher,
-    candidate_calls: &AtomicUsize,
+    calls: &EngineFreeSourceCalls,
     tool: &str,
     args: Value,
 ) {
@@ -185,12 +194,32 @@ fn assert_engine_free_compile_requests(
         if mode == 2 {
             args["confirm"] = json!("unavailable-compile-proof-token");
         }
+        let before = calls.reads.load(Ordering::SeqCst);
         let error = dispatcher
             .dispatch(target, args)
             .expect_err("engine-free compile proof must refuse before candidate DDL");
-        assert_engine_free_compile_error(&error);
+        if mode != 0
+            && matches!(
+                canonical_tool_name(target),
+                "oracle_execute" | "oracle_create_or_replace" | "deploy_ddl"
+            )
+        {
+            assert_eq!(
+                error.error_class,
+                ErrorClass::ChallengeRequired,
+                "{target}: {error:?}"
+            );
+            assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+            assert_eq!(
+                calls.reads.load(Ordering::SeqCst),
+                before,
+                "{target} read before confirmation"
+            );
+        } else {
+            assert_engine_free_compile_error(&error);
+        }
         assert_eq!(
-            candidate_calls.load(Ordering::SeqCst),
+            calls.writes.load(Ordering::SeqCst),
             0,
             "{tool}, mode {mode}: {error:?}"
         );
@@ -7162,7 +7191,7 @@ fn read_patch_preview_lists_and_reads_last_preview() {
         .expect("refused patch leaves readable empty cache");
     assert_eq!(out["preview_available"], false);
     assert_eq!(out["preview_count"], 0);
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.writes.load(Ordering::SeqCst), 0);
 }
 
 #[cfg(feature = "plsql-intelligence")]

@@ -302,6 +302,73 @@ fn wrapper_rollback_default_authenticates_the_original_envelope_before_reads() {
     assert_eq!(escalation.error_class, ErrorClass::RepreviewRequired);
     assert_eq!(counts(), before);
 }
+
+#[test]
+fn deploy_ddl_checks_confirmation_before_cold_schema_discovery() {
+    let generic = "ALTER TABLE emp_stage ADD (id NUMBER)";
+    let typed = "CREATE OR REPLACE VIEW emp_v AS SELECT 1 AS id FROM dual";
+    let sources =
+        std::iter::once(generic).chain(cfg!(feature = "plsql-intelligence").then_some(typed));
+    for sql in sources {
+        let state = Arc::new(ExecState::default());
+        let dispatcher = OracleDispatcher::new_with_profile_level(
+            Box::new(ExecRecordingMock::new(state.clone())),
+            Some("deploy-preflight".into()),
+            ddl_level(),
+        );
+        let counts = || {
+            (
+                state.queried.lock().unwrap().len(),
+                state.describe_calls.load(Ordering::SeqCst),
+                state.executed.lock().unwrap().len(),
+                state.commits.load(Ordering::SeqCst),
+                state.rollbacks.load(Ordering::SeqCst),
+                state.call_timeout_sets.lock().unwrap().len(),
+            )
+        };
+        let refuse = |arguments, class| {
+            // A configured policy on a cold lane ordinarily calls describe.
+            dispatcher.set_sql_policy(Some(sql_policy(vec![]))).unwrap();
+            dispatcher.state.try_lock().unwrap().current_schema = None;
+            let before = counts();
+            let err = dispatcher.dispatch("deploy_ddl", arguments).unwrap_err();
+            assert_eq!(counts(), before, "refusal on {sql} touched the database");
+            assert_eq!(err.error_class, class, "{err:?}");
+            assert_eq!(err.statement_outcome, Some(StatementOutcome::NotStarted));
+            assert!(
+                dispatcher
+                    .state
+                    .try_lock()
+                    .unwrap()
+                    .current_schema
+                    .is_none()
+            );
+            dispatcher.set_sql_policy(None).unwrap();
+        };
+        let args = json!({"ddl":sql,"execute":true,"timeout_seconds":2});
+        refuse(args.clone(), ErrorClass::ChallengeRequired);
+        let mut apply = args.clone();
+        apply["confirm"] = json!("invalid-confirmation");
+        refuse(apply.clone(), ErrorClass::ChallengeRequired);
+        let preview = dispatcher
+            .dispatch("deploy_ddl", json!({"ddl":sql,"timeout_seconds":2}))
+            .unwrap();
+        apply["confirm"] = preview["confirmation"]["confirm"].clone();
+        assert!(
+            apply["confirm"].is_string(),
+            "no preview confirmation for {sql}"
+        );
+        let mut changed = apply.clone();
+        changed["timeout_seconds"] = json!(3);
+        refuse(changed, ErrorClass::RepreviewRequired);
+        assert_eq!(
+            dispatcher.dispatch("deploy_ddl", apply.clone()).unwrap()["applied"],
+            true
+        );
+        refuse(apply, ErrorClass::ChallengeRequired);
+    }
+}
+
 #[test]
 fn envelope_commit_flip_repreview_required() {
     let (dispatcher, state) = dispatcher();

@@ -184,6 +184,13 @@ pub(super) struct ConsumedApproval {
     pub(super) material: GrantMaterial,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConfirmationRoute {
+    Execute,
+    WrapperRollbackDefault,
+    CreateOrReplace,
+}
+
 /// Authenticate the immutable request before reconnect, catalog or count I/O.
 /// The normal apply path still recollects decisive facts and consumes atomically.
 pub(super) fn preflight_execute_confirmation(
@@ -192,7 +199,7 @@ pub(super) fn preflight_execute_confirmation(
     session: &SessionLevelState,
     args: &mut ExecuteArgs,
     policy: Option<&SqlPolicyConfig>,
-    wrapper_rollback_default: bool,
+    route: ConfirmationRoute,
 ) -> Result<(), ErrorEnvelope> {
     let binding = grant_binding_for_context(state, context);
     let profile = state.active_profile.as_deref();
@@ -272,6 +279,9 @@ pub(super) fn preflight_execute_confirmation(
         )
         .map_err(|e| confirmation_grant_error(e, "oracle_preview_sql", next))?;
     let (kind, expected) = approved.execute_envelope.ok_or_else(mismatch)?;
+    if (kind == ActionKind::CreateOrReplace) != (route == ConfirmationRoute::CreateOrReplace) {
+        return Err(mismatch());
+    }
     let binds = args
         .binds
         .iter()
@@ -280,7 +290,7 @@ pub(super) fn preflight_execute_confirmation(
     let mut preview = PreviewSqlArgs::from(&*args);
     let material = preview.execution_material(&binds, kind.clone());
     if ActionEnvelopeV1::statement_digest(&material) != expected {
-        if !wrapper_rollback_default
+        if route != ConfirmationRoute::WrapperRollbackDefault
             || kind != ActionKind::ExecuteDml
             || decision.non_transactional_effect
         {
