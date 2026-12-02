@@ -21,6 +21,13 @@ it never regenerates them.
 | `undecryptable_without_sso/` | `ewallet.pem`                  | `wallet_load_would_fail` — "wallet load would fail: WrongPassword, no auto-login fallback" |
 | `expired_cert/`              | `ewallet.pem` (cert only)      | `primary_usable`, but the K1 cert-expiry probe escalates the TNS/wallet check to a WARN — the certificate has expired |
 | `legacy_3des_p12/`           | `ewallet.p12` (legacy 3DES)    | `primary_usable` — decrypts through the driver's `parse_ewallet_p12` |
+| `unsupported_rc2_p12/`       | `ewallet.p12` (RC2-40)         | `wallet_load_would_fail` with `UnsupportedPbe` for both a directory and an explicit file |
+
+The RC2 fixture comes from `crates/oracledb/tests/fixtures/tls/synthetic/ewallet_rc2_40.p12`
+at driver revision `e308c463a3c27a5f01488472515e65ededc14ab9`.
+Its SHA-256 is `fdd55d66336f089b8c9777f22ac999edddb605b54c2f17c676cd9ccf714c3b5a`.
+OpenSSL identifies the certificate-bag cipher as `pbeWithSHA1And40BitRC2-CBC`
+and the key-bag cipher as `pbeWithSHA1And3-KeyTripleDES-CBC`.
 
 The `undecryptable_*` postures arise because the test probes the encrypted
 `ewallet.pem` with the **wrong** wallet password, so the driver's

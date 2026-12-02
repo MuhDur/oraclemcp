@@ -287,8 +287,19 @@ pub struct WalletCertValidity {
     pub not_after: i64,
 }
 
-/// Offline cert-expiry probe (K1; iec3.6.6): parse the certificates in the
-/// wallet directory `dir` and return each certificate's validity window.
+/// The driver selects a standalone PKCS#12 by extension, including on a failed
+/// metadata lookup. A directory named `*.p12` keeps directory precedence.
+#[must_use]
+pub fn is_standalone_p12(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("p12"))
+        && !path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Offline cert-expiry probe (K1; iec3.6.6): return each certificate's
+/// validity window from a wallet directory or an explicit PKCS#12 file.
 ///
 /// This is the adapter seam for the driver's
 /// [`WalletContents::certificate_metadata()`](oraclemcp_driver_cx_protocol::tls::wallet::WalletContents::certificate_metadata):
@@ -307,13 +318,12 @@ pub struct WalletCertValidity {
 /// symlinks and FIFOs. Never surfaces a path, password, or key material in the
 /// error's Display or Debug representation.
 pub fn wallet_certificate_validity(
-    dir: &std::path::Path,
+    path: &std::path::Path,
     password: Option<&str>,
 ) -> Result<Vec<WalletCertValidity>, WalletFileReadError> {
     use oraclemcp_driver_cx_protocol::tls::sso::parse_cwallet_sso;
     use oraclemcp_driver_cx_protocol::tls::wallet::{
-        WalletContents, p12_wallet_path, parse_ewallet_p12, parse_ewallet_pem, pem_wallet_path,
-        sso_wallet_path,
+        p12_wallet_path, parse_ewallet_p12, parse_ewallet_pem, pem_wallet_path, sso_wallet_path,
     };
 
     fn read_candidate(path: &std::path::Path) -> Result<Option<Vec<u8>>, WalletFileReadError> {
@@ -329,24 +339,23 @@ pub fn wallet_certificate_validity(
         }
     }
 
-    // Precedence: the first wallet file that parses to usable contents supplies
-    // the certificates (mirrors the driver's wallet precedence). A
-    // password-less `ewallet.p12` is never selected as primary — matching
-    // `load_wallet`'s `have_p12 && password.is_some()`.
-    let pem = read_candidate(&pem_wallet_path(dir))?
-        .and_then(|bytes| parse_ewallet_pem(&bytes, password).ok());
-    let p12 = if pem.is_none() && password.is_some() {
-        read_candidate(&p12_wallet_path(dir))?
-            .and_then(|bytes| parse_ewallet_p12(&bytes, password).ok())
+    let contents = if is_standalone_p12(path) {
+        read_candidate(path)?.and_then(|bytes| parse_ewallet_p12(&bytes, password).ok())
     } else {
-        None
+        let pem = read_candidate(&pem_wallet_path(path))?
+            .and_then(|bytes| parse_ewallet_pem(&bytes, password).ok());
+        let p12 = if pem.is_none() && password.is_some() {
+            read_candidate(&p12_wallet_path(path))?
+                .and_then(|bytes| parse_ewallet_p12(&bytes, password).ok())
+        } else {
+            None
+        };
+        if pem.is_none() && p12.is_none() {
+            read_candidate(&sso_wallet_path(path))?.and_then(|bytes| parse_cwallet_sso(&bytes).ok())
+        } else {
+            pem.or(p12)
+        }
     };
-    let sso = if pem.is_none() && p12.is_none() {
-        read_candidate(&sso_wallet_path(dir))?.and_then(|bytes| parse_cwallet_sso(&bytes).ok())
-    } else {
-        None
-    };
-    let contents: Option<WalletContents> = pem.or(p12).or(sso);
 
     Ok(match contents {
         Some(contents) => contents

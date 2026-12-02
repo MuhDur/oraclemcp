@@ -147,7 +147,7 @@ pub use connection::{
     OracleConnectionCapability, OracleRoutineArg, QueryRowStream, QueryRowStreamStart,
     RustOracleConnection, WalletCertValidity, WalletFileChoice, WalletFileReadError,
     WalletResolutionReport, WalletResolveError, connect_oracle, connection_backend_registry,
-    read_wallet_file_bounded, resolve_wallet_choice, select_connection_backend,
+    is_standalone_p12, read_wallet_file_bounded, resolve_wallet_choice, select_connection_backend,
     selected_endpoint_uses_tcps, wallet_certificate_validity,
 };
 pub use doctor::{OracleDriverPosture, detect_oracle_driver, oracle_driver_compiled};

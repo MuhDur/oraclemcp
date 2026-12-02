@@ -15161,6 +15161,7 @@ pub fn oraclemcp_db::incomparable_masked_columns(&[alloc::string::String], core:
 pub fn oraclemcp_db::invalid_objects_sql(oraclemcp_db::ViewTier) -> (&'static str, alloc::string::String)
 pub fn oraclemcp_db::is_ddl_object_type(&str) -> bool
 pub fn oraclemcp_db::is_simple_identifier(&str) -> bool
+pub fn oraclemcp_db::is_standalone_p12(&std::path::Path) -> bool
 pub fn oraclemcp_db::is_transient_error(&str) -> bool
 pub async fn oraclemcp_db::list_objects(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, core::option::Option<&str>, core::option::Option<&str>, core::option::Option<&str>, usize) -> core::result::Result<alloc::vec::Vec<oraclemcp_db::OracleRow>, oraclemcp_db::DbError>
 pub async fn oraclemcp_db::list_objects_by_types(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, core::option::Option<&str>, &[alloc::string::String], core::option::Option<&str>, usize) -> core::result::Result<alloc::vec::Vec<oraclemcp_db::OracleRow>, oraclemcp_db::DbError>

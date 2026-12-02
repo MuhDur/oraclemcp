@@ -1482,23 +1482,25 @@ fn check_tns_admin(ctx: &DoctorContext) -> CheckResult {
             "configuration observation: no TNS_ADMIN or wallet path is configured (EZConnect-only is fine)",
         ),
         _ => {
+            let wallet_dir = ctx
+                .wallet_location
+                .as_deref()
+                .map(Path::new)
+                .filter(|path| !oraclemcp_db::is_standalone_p12(path));
             for (label, dir) in [
-                ("TNS_ADMIN", &ctx.tns_admin),
-                ("wallet", &ctx.wallet_location),
+                ("TNS_ADMIN", ctx.tns_admin.as_deref().map(Path::new)),
+                ("wallet", wallet_dir),
             ] {
-                match dir {
-                    Some(d) if !std::path::Path::new(d).is_dir() => {
-                        return CheckResult::new(
-                            2,
-                            "TNS/wallet",
-                            CheckStatus::Fail,
-                            format!("filesystem metadata observation: configured {label} path is not a directory"),
-                        )
-                        .with_fix(format!(
-                            "create the configured directory or correct the {label} setting, then rerun `oraclemcp --json doctor --profile <profile>`"
-                        ));
-                    }
-                    _ => {}
+                if dir.is_some_and(|path| !path.is_dir()) {
+                    return CheckResult::new(
+                        2,
+                        "TNS/wallet",
+                        CheckStatus::Fail,
+                        format!("filesystem metadata observation: configured {label} path is not a directory"),
+                    )
+                    .with_fix(format!(
+                        "create the configured directory or correct the {label} setting, then rerun `oraclemcp --json doctor --profile <profile>`"
+                    ));
                 }
             }
             let base = CheckResult::new(
@@ -1635,7 +1637,7 @@ fn attach_wallet_posture(ctx: &DoctorContext, base: CheckResult) -> CheckResult 
         DoctorWalletPosture::WalletLoadWouldFail => {
             CheckResult::new(2, "TNS/wallet", CheckStatus::Fail, report.summary.clone())
                 .with_fix(
-                    "supply the correct wallet_password_ref for the ewallet, or add an auto-login cwallet.sso / unencrypted ewallet.pem to the wallet directory",
+                    "verify the wallet file, encryption and wallet_password_ref, or configure a wallet directory with a usable cwallet.sso or ewallet.pem",
                 )
                 .with_wallet_posture(report)
         }
@@ -1867,7 +1869,7 @@ fn wallet_error_label(kind: DoctorWalletErrorKind) -> &'static str {
     }
 }
 
-/// Statically probe the resolved wallet directory and infer the driver's wallet
+/// Statically probe a wallet directory or standalone PKCS#12 and infer the driver's wallet
 /// posture (B2.1) — a diagnostic of "what would happen", WITHOUT opening a live
 /// DB connection.
 ///
@@ -1875,10 +1877,9 @@ fn wallet_error_label(kind: DoctorWalletErrorKind) -> &'static str {
 /// (`oraclemcp_driver_cx_protocol::tls::wallet::{parse_ewallet_pem, parse_ewallet_p12}` and
 /// `oraclemcp_driver_cx_protocol::tls::sso::parse_cwallet_sso`), and public path helpers
 /// (`pem_wallet_path`/`p12_wallet_path`/`sso_wallet_path`). It mirrors the
-/// driver's documented `load_wallet` precedence and fallthrough contract; it does
-/// NOT call the driver's (private) resolver, so it can only *infer* the verdict,
-/// never obtain it authoritatively. See the module-level note and the bead
-/// report for the resolution-seam caveat.
+/// driver's `load_wallet` precedence and fallthrough, retaining the primary
+/// error class when auto-login succeeds. The cross-check tests compare this
+/// inference with the driver's resolver.
 ///
 /// The returned report is secret-free: it carries only typed enums, wallet-file
 /// name constants, and a static-phrased summary — never a wallet path, the
@@ -1886,12 +1887,13 @@ fn wallet_error_label(kind: DoctorWalletErrorKind) -> &'static str {
 /// already redact paths; this probe never even surfaces the message string).
 #[must_use]
 pub fn probe_wallet_posture(
-    dir: &Path,
+    path: &Path,
     wallet_password: Option<&str>,
 ) -> DoctorWalletPostureReport {
     use oraclemcp_driver_cx_protocol::tls::sso::parse_cwallet_sso;
     use oraclemcp_driver_cx_protocol::tls::wallet::{
-        p12_wallet_path, parse_ewallet_p12, parse_ewallet_pem, pem_wallet_path, sso_wallet_path,
+        p12_wallet_path, parse_ewallet_p12, parse_ewallet_pem, pem_wallet_path, read_wallet_file,
+        sso_wallet_path,
     };
 
     // The auto-login cwallet.sso is "usable" iff it exists AND parses end to end
@@ -1899,8 +1901,12 @@ pub fn probe_wallet_posture(
     // before it will fall through. Keep this lazy: the driver must not touch a
     // present SSO file when a primary wallet is usable or fails without a
     // fallthrough-eligible error. The path is never rendered.
-    let sso_path = sso_wallet_path(dir);
+    let standalone = oraclemcp_db::is_standalone_p12(path);
     let probe_sso = || -> Result<Option<()>, DoctorWalletErrorKind> {
+        if standalone {
+            return Ok(None);
+        }
+        let sso_path = sso_wallet_path(path);
         if !sso_path.exists() {
             return Ok(None);
         }
@@ -1914,8 +1920,8 @@ pub fn probe_wallet_posture(
     // first, else a *password-bearing* ewallet.p12 (a password-less p12 is NOT
     // selected as the primary — mirrors `load_wallet`'s `have_p12 &&
     // password.is_some()`).
-    let pem_path = pem_wallet_path(dir);
-    let p12_path = p12_wallet_path(dir);
+    let pem_path = pem_wallet_path(path);
+    let p12_path = p12_wallet_path(path);
     let probe_pem = |password: Option<&str>| {
         oraclemcp_db::read_wallet_file_bounded(&pem_path)
             .map_err(|error| wallet_read_error_kind(&error))
@@ -1924,18 +1930,18 @@ pub fn probe_wallet_posture(
             })
             .map(|_| ())
     };
-    let probe_p12 = |password: Option<&str>| {
-        oraclemcp_db::read_wallet_file_bounded(&p12_path)
-            .map_err(|error| wallet_read_error_kind(&error))
-            .and_then(|bytes| {
-                parse_ewallet_p12(&bytes, password).map_err(|error| wallet_error_kind(&error))
-            })
+    let probe_p12 = |file: &Path| {
+        read_wallet_file(file)
+            .and_then(|bytes| parse_ewallet_p12(&bytes, wallet_password))
+            .map_err(|error| wallet_error_kind(&error))
             .map(|_| ())
     };
-    let primary: Option<(&'static str, Result<(), DoctorWalletErrorKind>)> = if pem_path.exists() {
+    let primary = if standalone {
+        Some(("ewallet.p12", probe_p12(path)))
+    } else if pem_path.exists() {
         Some(("ewallet.pem", probe_pem(wallet_password)))
     } else if p12_path.exists() && wallet_password.is_some() {
-        Some(("ewallet.p12", probe_p12(wallet_password)))
+        Some(("ewallet.p12", probe_p12(&p12_path)))
     } else {
         None
     };
@@ -2001,7 +2007,7 @@ pub fn probe_wallet_posture(
                 // auto-login wallet; otherwise a present-but-password-less p12
                 // surfaces PasswordRequired (a wallet load that would fail).
                 if p12_path.exists() {
-                    let kind = probe_p12(wallet_password)
+                    let kind = probe_p12(&p12_path)
                         .err()
                         .unwrap_or(DoctorWalletErrorKind::Io);
                     DoctorWalletPostureReport {
