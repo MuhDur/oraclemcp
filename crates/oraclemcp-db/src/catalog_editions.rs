@@ -112,7 +112,9 @@ pub async fn read_edition_connection_state(
     cx: &Cx,
     conn: &dyn OracleConnection,
 ) -> Result<EditionConnectionState, DbError> {
-    let rows = run_catalog_query(cx, conn, CatalogQueryId::EditionConnectionState, &[]).await?;
+    let rows = run_catalog_query(cx, conn, CatalogQueryId::EditionConnectionState, &[])
+        .await
+        .map_err(|error| edition_catalog_error(error, "service_editions"))?;
     EditionConnectionState::from_rows(&rows)
 }
 
@@ -136,8 +138,32 @@ pub async fn read_edition_branch(
     child: &str,
 ) -> Result<Vec<EditionBranchEntry>, DbError> {
     let binds = [parent, child, parent].map(|s| OracleBind::String(s.to_owned()));
-    let rows = run_catalog_query(cx, conn, CatalogQueryId::EditionBranchState, &binds).await?;
+    let rows = run_catalog_query(cx, conn, CatalogQueryId::EditionBranchState, &binds)
+        .await
+        .map_err(|error| edition_catalog_error(error, "edition_parentage"))?;
     decode_edition_branch(&rows, parent, child)
+}
+
+fn edition_catalog_error(error: DbError, field: &'static str) -> DbError {
+    let code = match &error {
+        DbError::Query(message) | DbError::ServerQuery(message) => {
+            oraclemcp_error::parse_ora_code(message)
+        }
+        DbError::Refused(envelope) => envelope.ora_code,
+        _ => None,
+    };
+    match code {
+        Some(code @ (942 | 1031)) => DbError::Refused(Box::new(
+            ErrorEnvelope::new(
+                ErrorClass::ImpactDecisiveUnavailable,
+                "required Oracle edition catalog is not visible to this session",
+            )
+            .with_impact_decisive(field, "no_privilege")
+            .with_ora_code(code)
+            .with_statement_outcome(StatementOutcome::NotStarted),
+        )),
+        _ => error,
+    }
 }
 
 fn decode_edition_branch(
@@ -623,6 +649,78 @@ fn quote_identifier(identifier: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct DeniedCatalog(i32);
+    #[async_trait::async_trait(?Send)]
+    impl OracleConnection for DeniedCatalog {
+        fn backend(&self) -> crate::OracleBackend {
+            crate::OracleBackend::RustOracle
+        }
+        async fn query_rows(
+            &self,
+            _: &Cx,
+            _: &str,
+            _: &[OracleBind],
+        ) -> Result<Vec<OracleRow>, DbError> {
+            Err(DbError::Query(format!(
+                "ORA-{:05}: dictionary read refused",
+                self.0
+            )))
+        }
+        async fn ping(&self, _: &Cx) -> Result<(), DbError> {
+            unreachable!()
+        }
+        async fn describe(&self, _: &Cx) -> Result<crate::OracleConnectionInfo, DbError> {
+            unreachable!()
+        }
+        async fn execute(&self, _: &Cx, _: &str, _: &[OracleBind]) -> Result<u64, DbError> {
+            unreachable!()
+        }
+        async fn commit(&self, _: &Cx) -> Result<(), DbError> {
+            unreachable!()
+        }
+        async fn rollback(&self, _: &Cx) -> Result<(), DbError> {
+            unreachable!()
+        }
+        async fn close(&self, _: &Cx) -> Result<(), DbError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn edition_catalog_visibility_is_typed_for_both_fixed_queries() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            for code in [942, 1031] {
+                let denied = DeniedCatalog(code);
+                for (error, field) in [
+                    (
+                        read_edition_connection_state(&cx, &denied)
+                            .await
+                            .unwrap_err(),
+                        "service_editions",
+                    ),
+                    (
+                        read_edition_branch(&cx, &denied, "BASE", "CHILD")
+                            .await
+                            .unwrap_err(),
+                        "edition_parentage",
+                    ),
+                ] {
+                    let error = error.into_envelope();
+                    assert_eq!(error.error_class, ErrorClass::ImpactDecisiveUnavailable);
+                    assert_eq!(error.ora_code, Some(code));
+                    assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+                    let detail = error.impact_decisive.unwrap();
+                    assert_eq!(detail.field, field);
+                    assert_eq!(detail.reason, "no_privilege");
+                }
+            }
+        });
+    }
 
     fn edition_row(cells: &[(&str, Option<&str>)]) -> OracleRow {
         OracleRow {
