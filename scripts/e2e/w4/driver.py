@@ -454,6 +454,21 @@ def verify_impact_probe_audit(records):
         index += 2
 
 
+def verify_impact_probe_phase(phase, records):
+    """Check only the audit entries appended during this RPC."""
+    write = phase == "before_write"
+    require(phase in {"only", "before_write"} and len(records) == (4 if write else 2)
+            and all(record.get("tool") == "impact_probe" for record in records[:2]),
+            f"{phase} RPC needs exactly one leading impact probe pair")
+    if write:
+        pending, terminal = records[2:]
+        require(pending.get("tool") != "impact_probe" and pending.get("tool") == terminal.get("tool")
+                and pending.get("outcome") == "PENDING"
+                and terminal.get("outcome") in {"SUCCEEDED", "ROLLED_BACK", "HELD_UNCOMMITTED"},
+                "write RPC needs the execution audit after its impact probe")
+    verify_impact_probe_audit(records)
+
+
 def impact_probe_audit_selftest():
     """Structural unit transcripts only; native runs verify actual signatures."""
     cases = {case["case_id"]: case for case in load_cases()}
@@ -485,13 +500,34 @@ def impact_probe_audit_selftest():
             return
         raise DriverError(f"impact audit verifier accepted planted {label}")
 
-    for name in ("w4_execute_update_confirmed_commit", "w4_execute_token_replay_refused",
-                 "w4_backstop_elevated_write_succeeds"):
+    # Each tuple identifies one RPC's phase and start within the complete case.
+    for name, phases in {
+        "w4_execute_update_confirmed_commit": [("only", 0), ("before_write", 2)],
+        "w4_execute_token_replay_refused": [("only", 0), ("before_write", 2), ("only", 6)],
+        "w4_backstop_elevated_write_succeeds": [("only", 2), ("before_write", 4)],
+        "w4_preview_dml_row_estimate_matches_reread": [("before_write", 0)],
+        "w4_checkpoint_then_undo_to_restores_rows": [("only", 2), ("before_write", 4)],
+    }.items():
         expected = cases[name]["audit_expect"]
-        require(sum(item.get("tool") == "impact_probe" for item in expected) == 2,
-                f"{name} must require the separate impact probe pair")
+        marked = [call["impact_probe_audit"] for call in [*cases[name].get("steps", []), cases[name]["call"]]
+                  if "impact_probe_audit" in call]
+        require(marked == [phase for phase, _ in phases]
+                and sum(item.get("tool") == "impact_probe" for item in expected) == 2 * len(phases),
+                f"{name} must require the guarded count for each declared RPC")
         records = seal(expected)
         verify_audit(expected, records, True)
+        for phase, start in phases:
+            end = start + (2 if phase == "only" else 4)
+            verify_impact_probe_phase(phase, records[start:end])
+            # The overall audit can be identical even when both counts ran in
+            # preview and the apply RPC never re-read. Check each RPC boundary.
+            for misplaced in (seal(expected[start + 2:end]),
+                              seal(expected[start:start + 2] + expected[start:end])):
+                try:
+                    verify_impact_probe_phase(phase, misplaced)
+                except DriverError:
+                    continue
+                raise DriverError(f"{name} accepted a missing or duplicate RPC count")
         # Keep the other structural invariants valid: count checks must catch
         # a missing/extra signed record even if its remaining chain is linked.
         for index in range(len(records)):
@@ -763,8 +799,12 @@ def validate_case(case, filename):
                 "setup action needs exact nonempty sql field")
     require(isinstance(case["call"], dict) and isinstance(case["call"].get("arguments"), dict),
             "call.arguments must be an object")
-    require(set(case["call"]) <= {"arguments", "raw_arguments", "retry", "retry_expect", "repeat_count", "repeat_expect", "parallel", "mutation", "baseline_arguments", "contract_baseline", "vsql_absent_marker", "cancel_marker", "cancel_barrier", "progress_token", "reuse_after_cancel", "cancel_audit", "lock_sql", "cancel_mutation_audit", "cancel_after_completion", "kill_served_session_user", "kill_served_session_dml_user", "scn_cache_expect", "session_busy", "queued_read", "generated_sampler_absent"},
+    require(set(case["call"]) <= {"arguments", "raw_arguments", "retry", "retry_expect", "repeat_count", "repeat_expect", "parallel", "mutation", "baseline_arguments", "contract_baseline", "vsql_absent_marker", "cancel_marker", "cancel_barrier", "progress_token", "reuse_after_cancel", "cancel_audit", "lock_sql", "cancel_mutation_audit", "cancel_after_completion", "kill_served_session_user", "kill_served_session_dml_user", "scn_cache_expect", "session_busy", "queued_read", "generated_sampler_absent", "impact_probe_audit"},
             "unknown call field")
+    for call in [case["call"], *case.get("steps", [])]:
+        if "impact_probe_audit" in call:
+            require(call["impact_probe_audit"] in ("only", "before_write"),
+                    "impact_probe_audit needs only or before_write")
     if "name_alias_matrix" in case:
         require(case["name_alias_matrix"] is True
                 and case["case_id"] == "rel012_i40_common_name_matrix",
@@ -971,7 +1011,7 @@ def validate_steps(case):
     for index, step in enumerate(steps):
         require(isinstance(step, dict), "step must be an object")
         if "tool" in step:
-            require(set(step) <= {"tool", "arguments", "expect", "capture"}
+            require(set(step) <= {"tool", "arguments", "expect", "capture", "impact_probe_audit"}
                     and {"tool", "arguments", "expect"} <= step.keys(),
                     "tool step needs tool, arguments, expect and optional capture")
             require(isinstance(step["tool"], str) and step["tool"]
@@ -2293,11 +2333,16 @@ def run_steps(client, case, row, binary, audit_path, env, connection):
             observed.append({"step": index, "external_scn_capture": name})
         elif "tool" in step:
             audit_scope_start = len(audit_records(audit_path))
+            phase = step.get("impact_probe_audit")
+            if phase:
+                phase_start = aliases.audit_offset(audit_path)
             reply = client.rpc("tools/call", {"name": step["tool"],
                                                "arguments": fill_captures(step["arguments"], captures)})
             verify_envelope(reply)
             observed.append({"step": index, "tool": step["tool"], "actual": scrub(tool_payload(reply))})
             row["steps"] = observed
+            if phase:
+                verify_impact_probe_phase(phase, aliases.audit_since(audit_path, phase_start))
             try:
                 verify_expect(step["expect"], reply, ROOT / "tests/golden/w4")
             except DriverError as exc:
@@ -2992,10 +3037,15 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
             require(transport == "http", "parallel case requires HTTP transport")
             reply = parallel_http_call(client, case, barriers)
         else:
+            phase = case["call"].get("impact_probe_audit")
+            if phase:
+                phase_start = aliases.audit_offset(audit_path)
             reply = client.rpc("tools/call", {"name": case["tool"],
                                                "arguments": fill_captures(case["call"]["arguments"],
                                                                           captures)},
                                raw_arguments=case["call"].get("raw_arguments"))
+            if phase:
+                verify_impact_probe_phase(phase, aliases.audit_since(audit_path, phase_start))
         row["actual"] = scrub(tool_payload(reply))
         verify_envelope(reply, None if "parallel" in case["call"] else descriptor)
         if (case["tool"] == "oracle_explain_plan" and "parallel" not in case["call"]

@@ -1188,11 +1188,11 @@ def _drop(api, client):
     api.verify_expect({"json_subset": {"session": {"current_level": "READ_ONLY"}}}, reply)
 
 
-def _audit_offset(path):
+def audit_offset(path):
     return path.stat().st_size if path.exists() else 0
 
 
-def _audit_since(path, offset):
+def audit_since(path, offset):
     if not path.exists():
         return []
     with path.open("rb") as stream:
@@ -1223,7 +1223,7 @@ def _negative_run(api, client, inner, spec, connection, binary, audit_path, env)
     reads = inner["db_reread"]
     state_before = [api.db_rows(connection, read["sql"]) for read in reads]
     level_before = api.session_level(client)
-    before = _audit_offset(audit_path)
+    before = audit_offset(audit_path)
     reply = client.rpc("tools/call", {"name": call["tool"],
         "arguments": api.fill_captures(call["arguments"], captures)})
     api.verify_envelope(reply)
@@ -1233,7 +1233,7 @@ def _negative_run(api, client, inner, spec, connection, binary, audit_path, env)
     keys = [spec["note"]["argument"], spec.get("other_note", {}).get("argument", spec["note"]["canonical"])]
     api.require(all(key in detail.get("message", "") for key in keys) and detail.get("next_steps"),
                 "alias conflict lacks exact keys or safe next steps")
-    records = _audit_since(audit_path, before)
+    records = audit_since(audit_path, before)
     api.require(not any(record.get("decision") == "ALLOWED" for record in records),
                 "alias conflict reached an execution audit")
     state_after = [api.db_rows(connection, read["sql"]) for read in reads]
@@ -1321,13 +1321,13 @@ def run_proof(api, client, case, row, transport, lane, capabilities, connection,
                 # Both reads see the same physical objects, including Oracle's
                 # generated names and DDL timestamps. Clean up after the pair.
                 inner["cleanup"] = []
-            before = _audit_offset(audit_path)
+            before = audit_offset(audit_path)
             checked_client = _NativeImpactClient(api, client, connection, index)
             observed = (_negative_run(api, checked_client, inner, spec, connection, binary, audit_path, env)
                         if side == "alias" and spec["kind"] not in {"tool", "equivalent"} else
                         api.run_case(checked_client, inner, transport, lane, capabilities, connection, barriers,
                                      binary, audit_path, env, descriptors.get(inner["tool"])))
-            records = _audit_since(audit_path, before)
+            records = audit_since(audit_path, before)
             row["actual"]["runs"].append({"side": side, "case": observed,
                 "native_impact_facts": checked_client.records,
                 "audit": api.scrub(records), "audit_semantics": _audit_projection(records, index)})
@@ -1415,11 +1415,11 @@ def run_wrapper(api, client, case, row, connection, audit_path):
             marker = "W4MARK_" + secrets.token_hex(10).upper()
             sql = f"UPDATE {parent} SET LABEL='unexpected-alias-write' WHERE ID=1 /* {marker} */"
             api.require(api.vsql_marker_count(connection, marker) == 0, "wrapper marker was already present")
-            before = _audit_offset(audit_path)
+            before = audit_offset(audit_path)
             call("execute_approved", {"sql": sql, "commit": True}, {"error_class": "INVALID_ARGUMENTS"})
             reread(f"SELECT LABEL FROM {parent} WHERE ID=1", [["parent-1"]])
             api.require(api.vsql_marker_count(connection, marker) == 0, "unapproved wrapper SQL reached Oracle")
-            records = _audit_since(audit_path, before)
+            records = audit_since(audit_path, before)
             api.require(not any(record.get("decision") == "ALLOWED" for record in records),
                         "unapproved wrapper reached an execution audit")
         elif kind == "wrapper_execute":
@@ -1427,26 +1427,34 @@ def run_wrapper(api, client, case, row, connection, audit_path):
             outcomes = []
             for tool in ("oracle_execute", "execute_approved"):
                 reset_parent()
-                before = _audit_offset(audit_path)
+                before = audit_offset(audit_path)
                 preview = call("oracle_preview_sql", {"sql": sql, "commit": True},
                                {"json_subset": {"execute_confirmation": {}}})
+                preview_records = audit_since(audit_path, before)
+                api.verify_impact_probe_phase("only", preview_records)
                 token = preview["execute_confirmation"]["confirm"]
                 arguments = ({"sql": sql, "confirm": token, "commit": True} if tool == "oracle_execute"
                              else {"token": token, "commit": True})
+                apply_start = audit_offset(audit_path)
                 result = call(tool, arguments, {"json_subset": {"executed": True, "committed": True,
                                                                 "rolled_back": False, "rows_affected": 1}})
                 state = reread(f"SELECT LABEL FROM {parent} WHERE ID=1", [["w4-alias-approved"]])
-                records = _audit_since(audit_path, before)
+                apply_records = audit_since(audit_path, apply_start)
+                api.verify_impact_probe_phase("before_write", apply_records)
+                api.require(preview_records[0]["sql_sha256"] == apply_records[0]["sql_sha256"],
+                            "wrapper apply must re-read the previewed count SQL")
+                records = preview_records + apply_records
+                api.verify_impact_probe_audit(records)
                 api.verify_audit_records([{"tool": "oracle_execute", "decision": "ALLOWED", "outcome": "PENDING"},
                                           {"tool": "oracle_execute", "decision": "ALLOWED", "outcome": "SUCCEEDED",
-                                           "rows_affected": 1}], records)
+                                           "rows_affected": 1}], apply_records[2:])
                 outcomes.append({"result": _normal(api, result, spec["index"]), "state": state,
                                  "audit": _audit_projection(records, spec["index"])})
             api.require(outcomes[0] == outcomes[1], "approval wrapper differs from canonical committed execution")
-            before = _audit_offset(audit_path)
+            before = audit_offset(audit_path)
             call("execute_approved", {"token": token, "commit": True}, {"error_class": "CHALLENGE_REQUIRED"})
             reread(f"SELECT LABEL FROM {parent} WHERE ID=1", [["w4-alias-approved"]])
-            api.require(not any(r.get("decision") == "ALLOWED" for r in _audit_since(audit_path, before)),
+            api.require(not any(r.get("decision") == "ALLOWED" for r in audit_since(audit_path, before)),
                         "consumed approval wrapper token was executed again")
         elif kind in {"wrapper_deploy", "wrapper_wait_timeout"}:
             name = "P_DAL_" + fixture_id
@@ -1460,12 +1468,12 @@ def run_wrapper(api, client, case, row, connection, audit_path):
                 if kind == "wrapper_wait_timeout":
                     args.update({"wait_seconds": 7, "timeout_seconds": 2})
                     baseline = reread(f"SELECT TEXT FROM ALL_SOURCE WHERE OWNER='{owner}' AND NAME='{name}' AND TYPE='PROCEDURE' ORDER BY LINE")
-                    before = _audit_offset(audit_path)
+                    before = audit_offset(audit_path)
                     call(tool, {**args, "timeout_seconds": 0}, {"error_class": "INVALID_ARGUMENTS"})
                     reread(f"SELECT TEXT FROM ALL_SOURCE WHERE OWNER='{owner}' AND NAME='{name}' AND TYPE='PROCEDURE' ORDER BY LINE", baseline)
-                    api.require(not any(r.get("decision") == "ALLOWED" for r in _audit_since(audit_path, before)),
+                    api.require(not any(r.get("decision") == "ALLOWED" for r in audit_since(audit_path, before)),
                                 "invalid wrapper timeout reached execution")
-                before = _audit_offset(audit_path)
+                before = audit_offset(audit_path)
                 preview = call(tool, args, {"json_subset": {"confirmation": {}, "preview": True, "applied": False}})
                 result = call(tool, {**args, "execute": True, "confirm": preview["confirmation"]["confirm"]},
                               {"json_subset": {"applied": True, "committed": True, "error_count": 0}})
@@ -1480,7 +1488,7 @@ def run_wrapper(api, client, case, row, connection, audit_path):
                                     "DDL wrapper documented compatibility fields differ")
                     result = {k: v for k, v in result.items()
                               if k not in {"compatibility_tool", "wait_seconds", "deploy_name"}}
-                records = _audit_since(audit_path, before)
+                records = audit_since(audit_path, before)
                 api.verify_audit_records([{"tool": "oracle_create_or_replace", "decision": "ALLOWED", "outcome": "PENDING"},
                                           {"tool": "oracle_create_or_replace", "decision": "ALLOWED", "outcome": "SUCCEEDED"}], records)
                 outcomes.append({"result": _normal(api, result, spec["index"]), "state": state,
@@ -1532,17 +1540,17 @@ def run_wrapper(api, client, case, row, connection, audit_path):
             api.require(collected == independent and first_cursor is not None
                         and len({tuple(value[:3]) for value in collected}) == len(collected),
                         "compact pagination has a gap, duplicate, wrong order or missing continuation")
-            before = _audit_offset(audit_path)
+            before = audit_offset(audit_path)
             call("get_schema", {"owner": owner, "max_rows": 2, "cursor": first_cursor + "x"},
                  {"error_class": "INVALID_ARGUMENTS"})
-            api.require(not any(record.get("decision") == "ALLOWED" for record in _audit_since(audit_path, before)),
+            api.require(not any(record.get("decision") == "ALLOWED" for record in audit_since(audit_path, before)),
                         "tampered compact cursor reached a catalog execution")
         elif kind == "wrapper_read_preview":
             name = "P_RAL_" + fixture_id
             api.apply_setup(connection, [{"sql": f"CREATE OR REPLACE PROCEDURE {owner}.{name} AS BEGIN NULL; END;"}])
             source_sql = f"SELECT TEXT FROM ALL_SOURCE WHERE OWNER='{owner}' AND NAME='{name}' AND TYPE='PROCEDURE' ORDER BY LINE"
             original = reread(source_sql)
-            before = _audit_offset(audit_path)
+            before = audit_offset(audit_path)
             preview = call("oracle_patch_source", {"object_type": "PROCEDURE", "owner": owner, "name": name,
                 "old_text": "NULL;", "new_text": "NULL; /* w4-alias-preview */"},
                 {"json_subset": {"preview": True, "applied": False, "confirmation": {}}})
@@ -1554,7 +1562,7 @@ def run_wrapper(api, client, case, row, connection, audit_path):
                         and result["compatibility_tool"] == "read_patch_preview",
                         "preview wrapper differs from the remembered canonical patch")
             reread(source_sql, original)
-            api.require(not any(record.get("decision") == "ALLOWED" for record in _audit_since(audit_path, before)),
+            api.require(not any(record.get("decision") == "ALLOWED" for record in audit_since(audit_path, before)),
                         "read_patch_preview applied an unconfirmed source mutation")
         else:
             raise api.DriverError("unknown wrapper proof kind")

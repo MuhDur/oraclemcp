@@ -1692,6 +1692,7 @@
       }
     ],
     "call": {
+      "impact_probe_audit": "before_write",
       "arguments": {
         "sql": "UPDATE ${owner}.T_PREVIEW_${run_id} SET LABEL = 'w4-preview' WHERE ID IN (1, 2)",
         "witness": "SELECT ID, LABEL FROM ${owner}.T_PREVIEW_${run_id} ORDER BY ID"
@@ -1743,6 +1744,10 @@
       }
     ],
     "audit_expect": [
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING",
+       "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED",
+       "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "oracle_preview_dml", "decision": "ALLOWED", "outcome": "PENDING"},
       {"tool": "oracle_preview_dml", "decision": "ALLOWED", "outcome": "ROLLED_BACK", "rows_affected": 2}
     ],
@@ -1868,6 +1873,7 @@
       }
     ],
     "call": {
+      "impact_probe_audit": "before_write",
       "arguments": {
         "sql": "UPDATE ${owner}.T_CHILD_AUD_${run_id} SET CHILD_ID = 403 WHERE CHILD_ID = 402",
         "commit": true,
@@ -1894,6 +1900,10 @@
       }
     ],
     "audit_expect": [
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING",
+       "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED",
+       "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {
         "tool": "impact_probe",
         "danger_level": "READ_ONLY",
@@ -1932,6 +1942,7 @@
     },
     "steps": [
       {
+        "impact_probe_audit": "only",
         "tool": "oracle_preview_sql",
         "arguments": {
           "sql": "UPDATE ${owner}.T_CHILD_AUD_${run_id} SET CHILD_ID = 403 WHERE CHILD_ID = 402",
@@ -1963,6 +1974,7 @@
       }
     ],
     "call": {
+      "impact_probe_audit": "only",
       "arguments": {
         "sql": "UPDATE ${owner}.T_CHILD_AUD_${run_id} SET CHILD_ID = CHILD_ID + 1 WHERE CHILD_ID >= 404 AND CHILD_ID < 410",
         "commit": true,
@@ -1984,6 +1996,10 @@
       }
     ],
     "audit_expect": [
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING",
+       "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED",
+       "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {
         "tool": "impact_probe",
         "danger_level": "READ_ONLY",
@@ -2015,13 +2031,18 @@
         "decision": "ALLOWED",
         "outcome": "SUCCEEDED",
         "rows_affected": 1
-      }
+      },
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING",
+       "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED",
+       "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}}
     ],
     "on_unsupported": {
       "error_class": "INVALID_ARGUMENTS"
     },
     "steps": [
       {
+        "impact_probe_audit": "only",
         "tool": "oracle_preview_sql",
         "arguments": {
           "sql": "UPDATE ${owner}.T_CHILD_AUD_${run_id} SET CHILD_ID = CHILD_ID + 1 WHERE CHILD_ID >= 404 AND CHILD_ID < 410",
@@ -2037,6 +2058,7 @@
         }
       },
       {
+        "impact_probe_audit": "before_write",
         "tool": "oracle_execute",
         "arguments": {
           "sql": "UPDATE ${owner}.T_CHILD_AUD_${run_id} SET CHILD_ID = CHILD_ID + 1 WHERE CHILD_ID >= 404 AND CHILD_ID < 410",
@@ -2489,6 +2511,14 @@
         "decision": "ALLOWED",
         "outcome": "SUCCEEDED"
       },
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING",
+       "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED",
+       "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING",
+       "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED",
+       "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {
         "tool": "oracle_execute",
         "decision": "ALLOWED",
@@ -2559,6 +2589,7 @@
         }
       },
       {
+        "impact_probe_audit": "only",
         "tool": "oracle_preview_sql",
         "arguments": {
           "sql": "UPDATE ${owner}.T_PARENT_${run_id} SET LABEL = 'w4-held' WHERE ID = 1",
@@ -2574,6 +2605,7 @@
         }
       },
       {
+        "impact_probe_audit": "before_write",
         "tool": "oracle_execute",
         "arguments": {
           "sql": "UPDATE ${owner}.T_PARENT_${run_id} SET LABEL = 'w4-held' WHERE ID = 1",
@@ -2777,6 +2809,7 @@
     "requires": [],
     "setup": [],
     "call": {
+      "impact_probe_audit": "before_write",
       "arguments": {
         "sql": "UPDATE ${owner}.T_CHILD_AUD_${run_id} SET CHILD_ID = 903 WHERE CHILD_ID = 902",
         "commit": true,
@@ -2814,6 +2847,10 @@
         "outcome": "SUCCEEDED",
         "rows_affected": 1
       },
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING",
+       "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED",
+       "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {
         "tool": "impact_probe",
         "danger_level": "READ_ONLY",
@@ -2888,6 +2925,7 @@
         ]
       },
       {
+        "impact_probe_audit": "only",
         "tool": "oracle_preview_sql",
         "arguments": {
           "sql": "UPDATE ${owner}.T_CHILD_AUD_${run_id} SET CHILD_ID = 903 WHERE CHILD_ID = 902",

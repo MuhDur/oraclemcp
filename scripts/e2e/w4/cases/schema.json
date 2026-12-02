@@ -34,6 +34,7 @@
           "max_count": {"const": 1}, "reason": {"type": "string", "minLength": 1}
         }},
       "call": {"type": "object", "required": ["arguments"], "additionalProperties": false, "properties": {
+        "impact_probe_audit": {"enum": ["only", "before_write"]},
         "generated_sampler_absent": {"const": true},
         "queued_read": {"type": "object", "additionalProperties": false,
           "required": ["hold_marker", "arguments", "expired_marker"], "properties": {
