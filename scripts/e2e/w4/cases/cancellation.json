@@ -130,7 +130,7 @@
     "tool": "oracle_execute",
     "level": "ADMIN",
     "profile_variant": "masked",
-    "transports": ["http"],
+    "transports": ["stdio", "http"],
     "requires": [],
     "setup": [],
     "call": {

@@ -8,6 +8,7 @@ used separately to probe Oracle capabilities and re-read mutated state.
 import argparse
 import base64
 import collections
+import concurrent.futures
 import contextlib
 import copy
 import datetime
@@ -884,7 +885,7 @@ def validate_case(case, filename):
     if "session_busy" in case["call"]:
         busy = case["call"]["session_busy"]
         require(case["case_id"] == "w4_runtime_issue50_session_busy"
-                and case["transports"] == ["http"]
+                and case["transports"] == ["stdio", "http"]
                 and case.get("profile_variant", "masked") == "masked"
                 and isinstance(busy, dict)
                 and set(busy) == {"marker", "lock_sql", "queued_arguments", "retry_arguments"}
@@ -892,7 +893,7 @@ def validate_case(case, filename):
                         for key in ("marker", "lock_sql"))
                 and all(isinstance(busy[key], dict)
                         for key in ("queued_arguments", "retry_arguments")),
-                "issue50 session-busy case needs exact same-session pipe barrier fields")
+                "issue50 session-busy case needs both transports and a row-lock barrier")
     if "contract_baseline" in case["call"]:
         require(isinstance(case["call"]["contract_baseline"], dict)
                 and case["level"] == "READ_ONLY" and not case["call"].get("mutation")
@@ -1255,7 +1256,7 @@ class StdioClient:
         self.lines = queue.Queue()
         self.stderr_tail = collections.deque(maxlen=20)
         self.notifications = []
-        self.notifications_lock = threading.Lock()
+        self.notifications_lock = threading.Condition()
         self.next_id = 0
         threading.Thread(target=self._read, daemon=True).start()
         threading.Thread(target=self._drain, daemon=True).start()
@@ -1270,18 +1271,26 @@ class StdioClient:
             self.stderr_tail.append(line.rstrip())
 
     def rpc(self, method, params=None, raw_arguments=None):
+        request_id = self.send_request(method, params, raw_arguments)
+        return self.receive_reply(request_id, method)
+
+    def send_request(self, method, params=None, raw_arguments=None):
         self.next_id += 1
+        request_id = self.next_id
         if raw_arguments is None:
-            request = {"jsonrpc": "2.0", "id": self.next_id, "method": method}
+            request = {"jsonrpc": "2.0", "id": request_id, "method": method}
             if params is not None:
                 request["params"] = params
             frame = compact(request)
         else:
             require(method == "tools/call", "raw arguments only supported for tools/call")
-            frame = (f'{{"jsonrpc":"2.0","id":{self.next_id},"method":"tools/call",'
+            frame = (f'{{"jsonrpc":"2.0","id":{request_id},"method":"tools/call",'
                      f'"params":{{"name":{json.dumps(params["name"])},"arguments":{raw_arguments}}}}}')
         self.process.stdin.write(frame + "\n")
         self.process.stdin.flush()
+        return request_id
+
+    def receive_reply(self, request_id, method):
         deadline = time.monotonic() + 45
         while True:
             remaining = deadline - time.monotonic()
@@ -1293,11 +1302,12 @@ class StdioClient:
             if line is None:
                 raise DriverError(f"stdio server closed before {method}; exit={self.process.poll()}; stderr={list(self.stderr_tail)}")
             reply = json.loads(line)
-            if reply.get("id") == self.next_id:
+            if reply.get("id") == request_id:
                 return reply
             if "method" in reply:
                 with self.notifications_lock:
                     self.notifications.append(reply)
+                    self.notifications_lock.notify_all()
 
     def notifications_since(self, start):
         with self.notifications_lock:
@@ -2151,107 +2161,75 @@ def wait_cancel_barrier(connection, pipe_name, worker):
 
 
 def session_busy_call(client, case, connection):
-    """Exercise one HTTP MCP session with a DBMS_PIPE-held admin call.
-
-    The holder and both reads use the *same* MCP session id. The independent
-    SYSTEM connection holds/release a fixture-row lock, while V$SQL observes
-    the holder's marked static SQL without a timing guess.
-    """
+    """Keep the holder blocked on an independent row lock until the contender finishes."""
     busy = case["call"]["session_busy"]
-    holder = {}
-    preview = tool_payload(client.rpc("tools/call", {
-        "name": "oracle_preview_sql",
-        "arguments": {"sql": case["call"]["arguments"]["sql"]},
-    }))
-    confirm = ((preview.get("structuredContent") or {}).get("execute_confirmation") or {}).get("confirm")
-    require(preview.get("isError") is not True and isinstance(confirm, str) and confirm,
-            "issue50 holder preview did not issue an execute confirmation: "
-            + compact(scrub(preview))[:3_000])
-    holder_arguments = {**case["call"]["arguments"], "confirm": confirm}
-    queued_preview = tool_payload(client.rpc("tools/call", {
-        "name": "oracle_preview_sql",
-        "arguments": {"sql": busy["queued_arguments"]["sql"],
-                      "timeout_seconds": busy["queued_arguments"]["timeout_seconds"]},
-    }))
-    queued_confirm = ((queued_preview.get("structuredContent") or {})
-                      .get("execute_confirmation") or {}).get("confirm")
-    require(queued_preview.get("isError") is not True
-            and isinstance(queued_confirm, str) and queued_confirm,
-            "issue50 queued write preview did not issue an execute confirmation")
-    queued_arguments = {**busy["queued_arguments"], "confirm": queued_confirm}
 
-    def invoke_holder():
+    def confirmed(arguments):
+        preview = tool_payload(client.rpc("tools/call", {
+            "name": "oracle_preview_sql", "arguments": arguments}))
+        token = ((preview.get("structuredContent") or {}).get("execute_confirmation") or {}).get("confirm")
+        require(preview.get("isError") is not True and isinstance(token, str) and token,
+                "issue50 preview did not issue an execute confirmation")
+        return {"name": case["tool"], "arguments": {**arguments, "confirm": token}}
+
+    holder_params = confirmed(case["call"]["arguments"])
+    queued_params = confirmed(busy["queued_arguments"])
+    stdio = isinstance(client, StdioClient)
+    progress_token = "issue50-queue-" + secrets.token_hex(8)
+    if stdio:
+        queued_params["_meta"] = {"progressToken": progress_token}
+
+    def queued_completed():
+        return any(frame.get("method") == "notifications/progress"
+                   and frame["params"].get("progressToken") == progress_token
+                   and frame["params"].get("progress") == 1
+                   for frame in client.notifications)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        connection.cursor().execute(busy["lock_sql"])
         try:
-            holder["reply"] = client.rpc("tools/call", {
-                "name": case["tool"], "arguments": holder_arguments})
-        except Exception as exc:
-            holder["error"] = exc
-
-    connection.cursor().execute(busy["lock_sql"])
-    worker = threading.Thread(target=invoke_holder, daemon=True)
-    worker.start()
-    try:
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline and worker.is_alive():
-            if vsql_marker_count(connection, busy["marker"]) > 0:
-                break
-            time.sleep(0.05)
-        else:
-            raise DriverError("issue50 marked static holder did not reach Oracle before deadline")
-        require(worker.is_alive(), "issue50 holder completed before queue contention")
-
-        queued_result = {}
-
-        def invoke_queued():
-            try:
-                queued_result["reply"] = client.rpc("tools/call", {
-                    "name": "oracle_execute", "arguments": queued_arguments})
-            except Exception as exc:
-                queued_result["error"] = exc
-
-        queued_worker = threading.Thread(target=invoke_queued, daemon=True)
-        queued_worker.start()
-        # A bounded database-side wait keeps A holding the fixture lock beyond
-        # B's two-second budget without a wall-clock sleep in the test driver.
-        status = connection.cursor().var(int)
-        connection.cursor().execute(
-            "BEGIN :status := DBMS_PIPE.RECEIVE_MESSAGE(:pipe_name, 3); END;",
-            {"status": status, "pipe_name": f"W4I50_DELAY_{secrets.token_hex(8)}"},
-        )
-        require(status.getvalue() == 1, "issue50 DBMS_PIPE delay was unexpectedly signalled")
-        connection.rollback()
-        queued_worker.join(timeout=10)
-        require(not queued_worker.is_alive(), "issue50 queued request did not settle after lock release")
-        if "error" in queued_result:
-            raise queued_result["error"]
-        queued = queued_result["reply"]
-        payload = tool_payload(queued)
-        structured = payload.get("structuredContent", {})
-        if not (payload.get("isError") is True and structured.get("error_class") == "SESSION_BUSY"):
-            print("issue50-queued=" + compact(payload), file=sys.stderr)
-        require(payload.get("isError") is True and structured.get("error_class") == "SESSION_BUSY",
-                "same-session queued request did not return typed SESSION_BUSY: "
-                + compact(scrub(payload))[:400])
-        require(isinstance(structured.get("retry_after_ms"), int)
-                and structured["retry_after_ms"] > 0,
-                "SESSION_BUSY retry_after_ms must be positive")
-        require(isinstance(structured.get("queued_ms"), int) and structured["queued_ms"] > 0,
-                "SESSION_BUSY queued_ms must record real mailbox wait")
-    finally:
-        connection.rollback()
-        worker.join(timeout=10)
-    require(not worker.is_alive(), "issue50 holder did not settle after DBMS_PIPE release")
-    if "error" in holder:
-        raise holder["error"]
-    verify_envelope(holder["reply"])
-    require(tool_payload(holder["reply"]).get("isError") is not True,
-            "issue50 holder failed after DBMS_PIPE release")
+            holder = pool.submit(client.rpc, "tools/call", holder_params)
+            deadline = time.monotonic() + 15
+            while not active_cancel_marker_count(connection, busy["marker"], blocked_on_row=True):
+                if holder.done():
+                    result = tool_payload(holder.result()).get("structuredContent") or {}
+                    raise DriverError("issue50 holder completed before reaching the fixture row lock: "
+                                      + str(result.get("error_class", "no error class")))
+                require(time.monotonic() < deadline, "issue50 holder did not reach the fixture row lock")
+                time.sleep(0.05)
+            if stdio:
+                # Stdio emits replies in request order. Its terminal progress
+                # notification is observable while the earlier holder is blocked.
+                queued_id = client.send_request("tools/call", queued_params)
+                with client.notifications_lock:
+                    require(client.notifications_lock.wait_for(queued_completed, timeout=10),
+                            "issue50 contender did not complete while the stdio holder was locked")
+            else:
+                queued = client.rpc("tools/call", queued_params)
+            require(active_cancel_marker_count(connection, busy["marker"], blocked_on_row=True) > 0,
+                    "issue50 holder left its row lock before the contender finished")
+        finally:
+            connection.rollback()
+        held = holder.result(timeout=10)
+    if stdio:
+        queued = client.receive_reply(queued_id, "tools/call")
+    verify_envelope(held)
+    require(tool_payload(held).get("isError") is not True, "issue50 holder failed after row lock release")
+    payload = tool_payload(queued)
+    structured = payload.get("structuredContent", {})
+    require(payload.get("isError") is True and structured.get("error_class") == "SESSION_BUSY",
+            "same-session queued request did not return typed SESSION_BUSY: "
+            + str(structured.get("error_class", "no error class")))
+    require(isinstance(structured.get("retry_after_ms"), int) and structured["retry_after_ms"] > 0,
+            "SESSION_BUSY retry_after_ms must be positive")
+    require(isinstance(structured.get("queued_ms"), int) and structured["queued_ms"] > 0,
+            "SESSION_BUSY queued_ms must record real mailbox wait")
     retried = client.rpc("tools/call", {
         "name": "oracle_query", "arguments": busy["retry_arguments"]})
     verify_envelope(retried)
     require(tool_payload(retried).get("isError") is not True,
             "issue50 retry after holder release did not succeed")
-    return queued, {"queued": scrub(payload), "holder": scrub(tool_payload(holder["reply"])),
+    return queued, {"queued": scrub(payload), "holder": scrub(tool_payload(held)),
                     "retry": scrub(tool_payload(retried))}
 
 
@@ -3117,7 +3095,6 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
         elif "queued_read" in case["call"] and supported:
             reply, row["queued_read"] = queued_read_call(client, case, connection)
         elif "session_busy" in case["call"] and supported:
-            require(transport == "http", "issue50 same-session contention requires HTTP")
             reply, busy_actual = session_busy_call(client, case, connection)
             row["session_busy"] = busy_actual
         elif "parallel" in case["call"] and supported:
