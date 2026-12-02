@@ -226,6 +226,7 @@ fn plan() -> PackageCallPlan {
     let mut bindings = signed.definition().args.clone();
     bindings.swap(0, 1);
     PackageCallPlan {
+        catalog_facts: None,
         approval_action: oraclemcp_core::tools::ApprovalAction::CustomToolCall,
         signed,
         wrapper: PackageCallWrapper {
@@ -836,7 +837,7 @@ fn assert_package_level_guard(preflight: bool) {
                 .unwrap_err()
             } else {
                 dispatcher
-                    .execute_package_call(ctx, &plan, &json!({"x":41}), None)
+                    .execute_package_call(ctx, &plan, &json!({"x":41}), None, &Default::default())
                     .await
                     .unwrap_err()
             };
@@ -896,7 +897,7 @@ fn custom_tool_ddl_without_commit_refuses_before_preview_token_or_io() {
             for request in [json!({"x":41}), json!({"x":41,"commit":false})] {
                 let ctx = package_guard_test_context(&dispatcher, &state, &cx, &binding, &subject);
                 let error = dispatcher
-                    .execute_package_call(ctx, &plan, &request, None)
+                    .execute_package_call(ctx, &plan, &request, None, &Default::default())
                     .await
                     .unwrap_err();
                 assert_eq!(error.error_class, ErrorClass::InvalidArguments, "{error:?}");
@@ -1300,12 +1301,12 @@ fn run_native_package_guard_case(case: &str) {
             // native dispatch test independently covers the transport path;
             // this observer adds no dispatch poll frames to the catalogue walk.
             let ctx=package_guard_test_context(&dispatcher,&state,&cx,&binding,&subject);
-            let preview=Box::pin(dispatcher.execute_package_call(ctx,&plan,&request,state.profile_generation.as_ref())).await.map_err(|e|format!("preview: {e:?}"))?;
+            let preview=Box::pin(dispatcher.execute_package_call(ctx,&plan,&request,state.profile_generation.as_ref(),&Default::default())).await.map_err(|e|format!("preview: {e:?}"))?;
             let token=preview["confirmation_token"].as_str().ok_or_else(||format!("preview has no token: {preview}"))?;
             if case!="same_sid"{drift.store(reads.load(Ordering::SeqCst)+2,Ordering::SeqCst);}
             let mut apply=request;apply["confirm"]=json!(token);
             let ctx=package_guard_test_context(&dispatcher,&state,&cx,&binding,&subject);
-            let error=Box::pin(dispatcher.execute_package_call(ctx,&plan,&apply,state.profile_generation.as_ref())).await.err().ok_or("unsafe apply reached success")?;
+            let error=Box::pin(dispatcher.execute_package_call(ctx,&plan,&apply,state.profile_generation.as_ref(),&Default::default())).await.err().ok_or("unsafe apply reached success")?;
             if case=="same_sid"{
                 if !error.message.contains("fresh DDL session identity is unproven"){return Err(format!("same SID identity boundary missing: {error:?}"));}
             }else if error.error_class!=ErrorClass::RepreviewRequired{return Err(format!("post-consume drift was not refused: {error:?}"));}
@@ -1344,3 +1345,7 @@ fn custom_tool_live_post_consume_facts_drift_refuses_isolated() {
 fn custom_tool_live_isolated_session_must_differ_from_primary() {
     run_native_package_guard_case("same_sid");
 }
+
+#[cfg(feature = "plsql-intelligence")]
+#[path = "revalidation.rs"]
+mod revalidation;

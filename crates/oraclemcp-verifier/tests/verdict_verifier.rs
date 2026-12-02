@@ -92,6 +92,33 @@ fn externally_rederives_a_sample_verdict_and_confirms_its_bound_audit_hash() {
 }
 
 #[test]
+fn verifies_pre_quarantine_schema_certificate() {
+    let sql = "SELECT 1 FROM dual";
+    let (certificate, mut record, key) = evidence_for(sql);
+    // Signed by the v14 writer at 930ef73a for the deterministic input above.
+    record.schema_version = 14;
+    record.entry_hash =
+        "sha256:48b2809bd601e0da772a7165e81854e5a577ad4072cde569555633df190b79e3".into();
+    record.signature =
+        Some("hmac-sha256:a594278b5ecb3718f85546a9cfccc3d5b9e586b17ea26f87a8651de01aac69c1".into());
+    let certificate = certificate
+        .bind_to_persisted_audit(
+            &record.sql_sha256,
+            record.verdict_certificate_core_hash.as_deref(),
+            &record.entry_hash,
+        )
+        .unwrap();
+    let verified = verify_verdict(VerdictEvidence {
+        sql,
+        certificate: &certificate,
+        audit_record: &record,
+        audit_keys: &[key],
+    })
+    .unwrap();
+    assert_eq!(verified.audit_entry_hash, record.entry_hash);
+}
+
+#[test]
 fn externally_rederives_a_live_proven_base_read_without_weakening_admission() {
     let sql = "SELECT id FROM app.orders";
     let certificate = Classifier::default()

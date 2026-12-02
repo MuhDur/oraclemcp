@@ -951,6 +951,7 @@ fn package_parameter_type_matches(
 pub(crate) struct PackageCallEffects {
     pub(crate) proof: MutationRoutineProof,
     pub(crate) fact_key: oraclemcp_db::ClosureFactKey,
+    pub(crate) catalog_closure: oraclemcp_db::RoutineClosure,
     pub(crate) literal_sql: Vec<String>,
     pub(crate) static_sql: Vec<String>,
 }
@@ -1046,6 +1047,28 @@ impl EngineMutationEffects {
             &sources.bodyless_specs,
         );
         Ok(PackageCallEffects {
+            catalog_closure: oraclemcp_db::RoutineClosure {
+                root: routine(source),
+                members: sources
+                    .members
+                    .iter()
+                    .chain(&sources.bodyless_specs)
+                    .map(|member| oraclemcp_db::ClosureMember {
+                        routine: routine(member),
+                        owner: member.owner.clone(),
+                        object_name: member.name.clone(),
+                        object_type: member.object_type.clone(),
+                        source_types: vec![member.object_type.clone()],
+                    })
+                    .collect(),
+                dml_targets: mutations
+                    .iter()
+                    .map(|m| oraclemcp_db::DmlTarget {
+                        owner: m.target.owner.clone(),
+                        table: m.target.name.clone(),
+                    })
+                    .collect(),
+            },
             fact_key: oraclemcp_db::ClosureFactKey {
                 dbid: identity.dbid,
                 container: identity.container,

@@ -455,6 +455,7 @@ struct ActiveCustomCatalog {
     catalog: Arc<CustomToolCatalog>,
     descriptors: Arc<[oraclemcp_core::ToolDescriptor]>,
     package_plans: HashMap<String, Result<PackageCallPlan, ErrorEnvelope>>,
+    package_gates: HashMap<String, Arc<oraclemcp_core::custom_tools::PackageRunGate>>,
     activation_complete: bool,
 }
 
@@ -472,13 +473,30 @@ impl ActiveCustomCatalog {
             catalog: Arc::new(catalog),
             descriptors: registry.tools.into(),
             package_plans: HashMap::new(),
+            package_gates: HashMap::new(),
         }
     }
 
     fn snapshot(&self) -> McpToolCatalogSnapshot {
         McpToolCatalogSnapshot {
             generation: self.generation,
-            tools: Arc::clone(&self.descriptors),
+            tools: if self
+                .package_gates
+                .values()
+                .any(|gate| gate.quarantine().is_some())
+            {
+                self.descriptors
+                    .iter()
+                    .filter(|d| {
+                        self.package_gates
+                            .get(&d.name)
+                            .is_none_or(|gate| gate.quarantine().is_none())
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Arc::clone(&self.descriptors)
+            },
         }
     }
 }
@@ -1911,6 +1929,7 @@ fn profile_generation_inactive_error(profile: &str) -> ErrorEnvelope {
 /// Shared hot-reload drain gate for profile-scoped dispatch.
 #[derive(Clone, Default)]
 pub struct ProfileDrainState {
+    package_runs: oraclemcp_core::custom_tools::PackageRunRegistry,
     inner: Arc<SyncMutex<ProfileDrainInner>>,
 }
 
@@ -2078,6 +2097,7 @@ impl ProfileDrainState {
     #[must_use]
     pub fn from_config(config: OracleMcpConfig) -> Self {
         Self {
+            package_runs: Default::default(),
             inner: Arc::new(SyncMutex::new(ProfileDrainInner {
                 profiles: HashMap::new(),
                 accepted_config: Some(Arc::new(config)),
@@ -8140,6 +8160,7 @@ fn present(value: Option<String>) -> Option<String> {
 
 fn db_evidence_from_connection_info(info: OracleConnectionInfo) -> DbEvidence {
     DbEvidence {
+        custom_tool: None,
         view_proofs: Vec::new(),
         availability: Some("captured".to_owned()),
         db_unique_name: present(info.db_unique_name),
@@ -14458,6 +14479,14 @@ impl OracleDispatcher {
         {
             Box::pin(self.activate_package_catalog(cx, &mut state, &request_budget)).await?;
         }
+        if let Some((_, reason)) = state
+            .custom_catalog
+            .package_gates
+            .get(tool)
+            .and_then(|gate| gate.quarantine())
+        {
+            return Err(custom_tool::quarantined(reason));
+        }
         if let Some(Err(error)) = state.custom_catalog.package_plans.get(tool) {
             return Err(error.clone());
         }
@@ -17080,7 +17109,8 @@ impl OracleDispatcher {
                             let plan = state.custom_catalog.package_plans.get(other)
                                 .ok_or_else(|| package_unavailable("package tool has no live activation"))?
                                 .as_ref().map_err(Clone::clone)?;
-                            Box::pin(self.execute_package_call(tool_ctx, plan, &args, state.profile_generation.as_ref())).await
+                            let gate = state.custom_catalog.package_gates.get(other).ok_or_else(|| package_unavailable("missing package run gate"))?;
+                            Box::pin(self.execute_package_call(tool_ctx, plan, &args, state.profile_generation.as_ref(), gate)).await
                         } else {
                             let execute_args = pending_execute_args.take().expect("registered SQL arguments were prepared before count");
                             execute_sql(tool_ctx, other, execute_args).await

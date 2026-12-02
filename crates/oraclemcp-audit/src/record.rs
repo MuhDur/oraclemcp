@@ -24,6 +24,7 @@ const AUDIT_SCHEMA_V11: u16 = 11;
 const AUDIT_SCHEMA_V12: u16 = 12;
 const AUDIT_SCHEMA_V13: u16 = 13;
 const AUDIT_SCHEMA_V14: u16 = 14;
+const AUDIT_SCHEMA_V15: u16 = 15;
 
 #[path = "impact.rs"]
 mod impact;
@@ -62,7 +63,7 @@ const AUDIT_ENTRY_HASH_DOMAIN_V13: &[u8] = b"oraclemcp:audit-entry-hash:v13\n";
 pub const REDACTED_SQL_PREVIEW: &str = "<sql text redacted; see sql_sha256>";
 
 /// Current on-disk audit record schema.
-pub const AUDIT_SCHEMA_VERSION: u16 = AUDIT_SCHEMA_V14;
+pub const AUDIT_SCHEMA_VERSION: u16 = AUDIT_SCHEMA_V15;
 
 /// Redaction-safe cause attached to a failed tool operation. The values are
 /// constrained category names only; message text, SQL, binds, and identifiers
@@ -363,9 +364,24 @@ impl Default for AuditSubject {
     }
 }
 
+/// Signed custom package identity and the result of its dictionary recheck.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AuditCustomTool {
+    /// Registered tool name from the verified definition.
+    pub name: String,
+    /// Exact signed closure fingerprint, without SQL or argument values.
+    pub closure_sha256: String,
+    /// Present on the transition that removes a tool from service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine: Option<oraclemcp_error::CustomToolQuarantine>,
+}
+
 /// Optional database-observed evidence attached to an audit record.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbEvidence {
+    /// Per-run closure identity, authenticated by schema v15.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_tool: Option<AuditCustomTool>,
     /// Exact read-view proof commitments; authenticated by schema v13 onward.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub view_proofs: Vec<AuditViewProof>,
@@ -1327,6 +1343,7 @@ impl AuditRecord {
         );
         let content_hash = bind_view_proofs_v13(&content_hash, draft.db_evidence.as_ref());
         let entry_hash = impact::bind_impact_v14(&content_hash, None, None, None);
+        let entry_hash = bind_custom_tool_v15(&entry_hash, draft.db_evidence.as_ref());
         AuditRecord {
             schema_version: AUDIT_SCHEMA_VERSION,
             seq,
@@ -1364,6 +1381,14 @@ impl AuditRecord {
     /// recompute-from-genesis. Pair it with [`Self::signature_is_valid`].
     #[must_use]
     pub fn hash_is_valid(&self) -> bool {
+        if self.schema_version < AUDIT_SCHEMA_V15
+            && self
+                .db_evidence
+                .as_ref()
+                .is_some_and(|db| db.custom_tool.is_some())
+        {
+            return false;
+        }
         if self.schema_version < AUDIT_SCHEMA_V14
             && (self.statement_digest.is_some()
                 || self.decisive_digest.is_some()
@@ -1565,7 +1590,7 @@ impl AuditRecord {
             )
         } else if matches!(
             self.schema_version,
-            AUDIT_SCHEMA_V12 | AUDIT_SCHEMA_V13 | AUDIT_SCHEMA_V14
+            AUDIT_SCHEMA_V12 | AUDIT_SCHEMA_V13 | AUDIT_SCHEMA_V14 | AUDIT_SCHEMA_V15
         ) {
             let content_hash = compute_entry_hash_v12(
                 self.seq,
@@ -1591,13 +1616,18 @@ impl AuditRecord {
             );
             if self.schema_version >= AUDIT_SCHEMA_V13 {
                 let content_hash = bind_view_proofs_v13(&content_hash, self.db_evidence.as_ref());
-                if self.schema_version == AUDIT_SCHEMA_V14 {
-                    impact::bind_impact_v14(
+                if self.schema_version >= AUDIT_SCHEMA_V14 {
+                    let hash = impact::bind_impact_v14(
                         &content_hash,
                         self.statement_digest.as_deref(),
                         self.decisive_digest.as_deref(),
                         self.revalidated_at,
-                    )
+                    );
+                    if self.schema_version == AUDIT_SCHEMA_V15 {
+                        bind_custom_tool_v15(&hash, self.db_evidence.as_ref())
+                    } else {
+                        hash
+                    }
                 } else {
                     content_hash
                 }
@@ -2559,6 +2589,14 @@ fn compute_entry_hash_v12(
     sha256_hex(&canonical)
 }
 
+fn bind_custom_tool_v15(content_hash: &str, evidence: Option<&DbEvidence>) -> String {
+    let custom = evidence.and_then(|db| db.custom_tool.as_ref());
+    let mut payload = b"oraclemcp:audit-entry-hash:v15\n".to_vec();
+    serde_json::to_writer(&mut payload, &(content_hash, custom))
+        .expect("serializable audit commitment");
+    sha256_hex(&payload)
+}
+
 fn bind_view_proofs_v13(content_hash: &str, evidence: Option<&DbEvidence>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(AUDIT_ENTRY_HASH_DOMAIN_V13);
@@ -2958,28 +2996,30 @@ mod tests {
                 d.outcome,
                 prev_hash,
             ),
-            AUDIT_SCHEMA_V12 | AUDIT_SCHEMA_V13 | AUDIT_SCHEMA_V14 => compute_entry_hash_v12(
-                seq,
-                &timestamp,
-                &agent_identity,
-                &d.subject,
-                d.db_evidence.as_ref(),
-                d.cancel.as_ref(),
-                None,
-                d.result_masking.as_ref(),
-                None,
-                None,
-                &d.tool,
-                &sql_sha256,
-                &sql_normalized_sha256,
-                &sql_preview,
-                &d.danger_level,
-                d.decision,
-                d.rows_affected,
-                d.outcome,
-                prev_hash,
-                None,
-            ),
+            AUDIT_SCHEMA_V12 | AUDIT_SCHEMA_V13 | AUDIT_SCHEMA_V14 | AUDIT_SCHEMA_V15 => {
+                compute_entry_hash_v12(
+                    seq,
+                    &timestamp,
+                    &agent_identity,
+                    &d.subject,
+                    d.db_evidence.as_ref(),
+                    d.cancel.as_ref(),
+                    None,
+                    d.result_masking.as_ref(),
+                    None,
+                    None,
+                    &d.tool,
+                    &sql_sha256,
+                    &sql_normalized_sha256,
+                    &sql_preview,
+                    &d.danger_level,
+                    d.decision,
+                    d.rows_affected,
+                    d.outcome,
+                    prev_hash,
+                    None,
+                )
+            }
             other => panic!("unsupported test schema {other}"),
         };
         let entry_hash = if schema_version >= AUDIT_SCHEMA_V13 {
@@ -2987,8 +3027,13 @@ mod tests {
         } else {
             entry_hash
         };
-        let entry_hash = if schema_version == AUDIT_SCHEMA_V14 {
+        let entry_hash = if schema_version >= AUDIT_SCHEMA_V14 {
             impact::bind_impact_v14(&entry_hash, None, None, None)
+        } else {
+            entry_hash
+        };
+        let entry_hash = if schema_version == AUDIT_SCHEMA_V15 {
+            bind_custom_tool_v15(&entry_hash, d.db_evidence.as_ref())
         } else {
             entry_hash
         };
@@ -4216,6 +4261,7 @@ mod tests {
             database_role: Some("PRIMARY".to_owned()),
             open_mode: Some("READ WRITE".to_owned()),
             view_proofs: Vec::new(),
+            custom_tool: None,
         });
         let sql_sha256 = sha256_hex(d.sql.as_bytes());
         let sql_normalized_sha256 = normalized_sql_sha256(&d.sql);
@@ -4500,6 +4546,7 @@ mod tests {
             database_role: Some("PRIMARY".to_owned()),
             open_mode: Some("READ WRITE".to_owned()),
             view_proofs: Vec::new(),
+            custom_tool: None,
         });
         d.cancel = Some(AuditCancel::new("User", "session_delete"));
         d.rows_affected = Some(7);
@@ -4757,6 +4804,24 @@ mod tests {
             .map(|value| serde_json::to_string(value).expect("outcome serializes"))
             .collect();
         assert_no_prefix(&serde_outcomes, "AuditOutcome serde");
+    }
+
+    #[test]
+    fn historical_record_rejects_uncommitted_custom_tool_evidence() {
+        let d = AuditEntryDraft {
+            db_evidence: Some(DbEvidence::default()),
+            ..draft()
+        };
+        let key = key();
+        let mut record =
+            signed_record_for_schema_with_draft(&d, AUDIT_SCHEMA_V14, 1, GENESIS_HASH, &key);
+        assert!(record.hash_is_valid() && record.signature_is_valid(&key));
+        record.db_evidence.as_mut().unwrap().custom_tool = Some(AuditCustomTool {
+            name: "app_increment".into(),
+            closure_sha256: "a".repeat(64),
+            quarantine: None,
+        });
+        assert!(!record.hash_is_valid());
     }
 
     #[test]
@@ -5140,6 +5205,7 @@ mod tests {
             forged.decisive_digest.as_deref(),
             forged.revalidated_at,
         );
+        forged.entry_hash = bind_custom_tool_v15(&forged.entry_hash, forged.db_evidence.as_ref());
         assert!(
             forged.hash_is_valid(),
             "recompute-from-genesis defeats the bare hash chain"

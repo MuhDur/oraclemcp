@@ -4,8 +4,11 @@
 use std::collections::HashMap;
 
 use oraclemcp_core::ToolBody;
+use oraclemcp_core::custom_tools::PackageRunGate;
 use oraclemcp_db::OracleBind;
-use oraclemcp_error::{ErrorClass, ErrorEnvelope};
+use oraclemcp_error::{
+    ClosureComponent, ClosureDriftReason, CustomToolQuarantine, ErrorClass, ErrorEnvelope,
+};
 use oraclemcp_guard::{FieldStatus, named_bind_placeholders};
 use serde_json::{Value, json};
 
@@ -27,6 +30,7 @@ pub(super) struct PackageCallPlan {
     pub(super) effects: oraclemcp_guard::RoutineEffectsV1,
     pub(super) literal_sql: Vec<String>,
     pub(super) facts_digest: [u8; 32],
+    catalog_facts: Option<(oraclemcp_db::RoutineClosure, oraclemcp_db::ClosureFacts)>,
     pub(super) callback_digests: Vec<String>,
     pub(super) ddl_closures: Vec<[u8; 32]>,
     pub(super) compile_observation: bool,
@@ -35,6 +39,62 @@ pub(super) struct PackageCallPlan {
 pub(super) fn package_unavailable(message: impl Into<String>) -> ErrorEnvelope {
     ErrorEnvelope::new(ErrorClass::RuntimeStateRequired, message)
         .with_statement_outcome(StatementOutcome::NotStarted)
+}
+
+pub(super) fn quarantined(detail: CustomToolQuarantine) -> ErrorEnvelope {
+    let mut error = ErrorEnvelope::new(
+        ErrorClass::CustomToolQuarantined,
+        "The activated package closure is no longer available for execution.",
+    )
+    .with_statement_outcome(StatementOutcome::NotStarted);
+    error.custom_tool_quarantine = Some(detail);
+    error
+}
+
+fn package_audit(
+    plan: &PackageCallPlan,
+    reason: Option<CustomToolQuarantine>,
+) -> oraclemcp_audit::AuditCustomTool {
+    let def = plan.signed.definition();
+    oraclemcp_audit::AuditCustomTool {
+        name: def.name.clone(),
+        closure_sha256: def.closure_sha256.clone().expect("signed package closure"),
+        quarantine: reason,
+    }
+}
+
+fn quarantine_package(
+    ctx: &DbToolCtx<'_>,
+    plan: &PackageCallPlan,
+    gate: &PackageRunGate,
+    generation: u64,
+    detail: CustomToolQuarantine,
+) -> ErrorEnvelope {
+    gate.refuse(generation, detail);
+    if let Some(auditor) = ctx.audit.auditor {
+        let evidence = DbEvidence {
+            custom_tool: Some(package_audit(plan, Some(detail))),
+            ..Default::default()
+        };
+        let mut draft = audit_draft(
+            AuditEntryCtx {
+                db_evidence: Some(&evidence),
+                auditor: ctx.audit.auditor,
+                subject: ctx.audit.subject,
+                impact: None,
+            },
+            "custom_tool_quarantine",
+            "",
+            "GUARDED",
+            None,
+            AuditOutcome::Failed,
+        );
+        draft.decision = AuditDecision::Blocked;
+        if let Err(error) = auditor.append(&draft, audit_timestamp(), true) {
+            tracing::error!(%error,"failed to persist package quarantine audit");
+        }
+    }
+    quarantined(detail)
 }
 
 fn package_unknown(reason: impl std::fmt::Debug) -> ErrorEnvelope {
@@ -115,8 +175,28 @@ impl OracleDispatcher {
         .map_err(DbError::into_envelope)?;
         let mut packages = Vec::new();
         let mut plans = HashMap::new();
+        let mut gates = HashMap::new();
+        let generation = state
+            .profile_generation
+            .as_ref()
+            .map_or(0, ProfileGenerationLease::generation);
+        let scope = state.active_profile.as_deref().unwrap_or("");
         for signed in pending {
             budget.enforce(cx).map_err(DbError::into_envelope)?;
+            let name = &signed.definition().name;
+            let gate = self.profile_drain.package_runs.gate(scope, name);
+            gates.insert(name.clone(), Arc::clone(&gate));
+            let _guard = match budget.deadline() {
+                Some(deadline) => gate.run.lock_until(cx, deadline).await,
+                None => gate.run.lock(cx).await,
+            }
+            .map_err(|_| package_unavailable("package activation interrupted"))?;
+            if let Some((blocked, detail)) = gate.quarantine()
+                && generation <= blocked
+            {
+                plans.insert(name.clone(), Err(quarantined(detail)));
+                continue;
+            }
             let plan = Box::pin(collect_package_plan(
                 cx,
                 state.conn.as_ref(),
@@ -137,6 +217,11 @@ impl OracleDispatcher {
             plans.insert(signed.definition().name.clone(), plan);
         }
         limits.restore().map_err(DbError::into_envelope)?;
+        // A failed activation, including failure to restore the limits, must
+        // preserve the tombstone. A same-generation refusal always wins.
+        for package in &packages {
+            gates[&package.def.name].activated(generation);
+        }
         let catalog = state.custom_catalog.catalog.activated(packages);
         let mut registry = ToolRegistry::new();
         catalog.register_first_class(&mut registry);
@@ -154,6 +239,7 @@ impl OracleDispatcher {
         }
         state.custom_catalog.descriptors = registry.tools.into();
         state.custom_catalog.package_plans = plans;
+        state.custom_catalog.package_gates = gates;
         state.custom_catalog.activation_complete = true;
         Ok(())
     }
@@ -508,7 +594,12 @@ async fn collect_package_plan(
             &context.enabled_roles,
             &callback_digests,
         ));
+        let catalog_facts =
+            oraclemcp_db::extract_closure_facts(cx, conn, &proof.catalog_closure, None)
+                .await
+                .map_err(package_unknown)?;
         Ok(PackageCallPlan {
+            catalog_facts: Some((proof.catalog_closure, catalog_facts)),
             approval_action: oraclemcp_core::tools::ApprovalAction::CustomToolCall,
             signed: signed.clone(),
             wrapper,
@@ -749,6 +840,63 @@ fn decode_package_digest(value: &str) -> Result<[u8; 32], ErrorEnvelope> {
     Ok(output)
 }
 
+async fn recheck_package_plan(
+    ctx: &DbToolCtx<'_>,
+    conn: &dyn OracleConnection,
+    activated: &PackageCallPlan,
+    gate: &PackageRunGate,
+    generation: u64,
+    masked: bool,
+    strict: bool,
+) -> Result<PackageCallPlan, ErrorEnvelope> {
+    let refuse = |detail| quarantine_package(ctx, activated, gate, generation, detail);
+    let missing_catalog = || {
+        refuse(CustomToolQuarantine {
+            reason: ClosureDriftReason::Unknown,
+            component: ClosureComponent::Catalog,
+        })
+    };
+    let (closure, facts) = activated
+        .catalog_facts
+        .as_ref()
+        .ok_or_else(missing_catalog)?;
+    output::guard_masked_output(activated.signed.definition(), masked)?;
+    output::guard_backend_output(activated.signed.definition(), conn.backend())?;
+    facts.recheck(ctx.cx, conn, closure).await.map_err(refuse)?;
+    let checked = Box::pin(collect_package_plan(
+        ctx.cx,
+        conn,
+        &activated.signed,
+        ctx.session.max_level(),
+        masked,
+        strict,
+    ))
+    .await
+    .map_err(|error| {
+        let (reason, component) = if error.message.starts_with("CUSTOM_TOOL_NAME_CAPTURE") {
+            (ClosureDriftReason::Stale, ClosureComponent::NameCapture)
+        } else if error
+            .message
+            .starts_with("CUSTOM_TOOL_CLOSURE_PIN_MISMATCH")
+        {
+            (ClosureDriftReason::Stale, ClosureComponent::Member)
+        } else {
+            // Includes typed callback/parse refusals from subordinate collectors.
+            (ClosureDriftReason::Unknown, ClosureComponent::ExecutionPlan)
+        };
+        refuse(CustomToolQuarantine { reason, component })
+    })?;
+    let (_, current) = checked.catalog_facts.as_ref().ok_or_else(missing_catalog)?;
+    facts.compare(current).map_err(refuse)?;
+    if checked.facts_digest != activated.facts_digest {
+        return Err(refuse(CustomToolQuarantine {
+            reason: ClosureDriftReason::Stale,
+            component: ClosureComponent::ExecutionPlan,
+        }));
+    }
+    Ok(checked)
+}
+
 impl OracleDispatcher {
     pub(super) async fn execute_package_call(
         &self,
@@ -756,7 +904,17 @@ impl OracleDispatcher {
         plan: &PackageCallPlan,
         args: &Value,
         profile: Option<&ProfileGenerationLease>,
+        gate: &PackageRunGate,
     ) -> Result<Value, ErrorEnvelope> {
+        let _guard = match ctx.request_budget.deadline() {
+            Some(deadline) => gate.run.lock_until(ctx.cx, deadline).await,
+            None => gate.run.lock(ctx.cx).await,
+        }
+        .map_err(|_| package_unavailable("package run gate deadline or cancellation"))?;
+        if let Some((_, detail)) = gate.quarantine() {
+            return Err(quarantined(detail));
+        }
+        let generation = profile.map_or(0, ProfileGenerationLease::generation);
         let parsed = package_call_args(plan, args)?;
         if let Some(profile) = profile
             && profile.is_draining()
@@ -826,18 +984,10 @@ impl OracleDispatcher {
             .map_err(|_| package_unavailable("masking state is unavailable"))?
             .is_some();
         let strict = ctx.profile_classifier.requires_security_feature_evidence();
-        let fresh = Box::pin(collect_package_plan(
-            ctx.cx,
-            ctx.conn,
-            &plan.signed,
-            ctx.session.max_level(),
-            masked,
-            strict,
+        let fresh = Box::pin(recheck_package_plan(
+            &ctx, ctx.conn, plan, gate, generation, masked, strict,
         ))
         .await?;
-        if fresh.facts_digest != plan.facts_digest {
-            return Err(repreview_required());
-        }
         let (binding, mut material) =
             package_approval(&fresh, &parsed, ctx.impact_generations, masked)?;
         let approval = DecisiveApproval::check(
@@ -927,18 +1077,16 @@ impl OracleDispatcher {
                 rollback_conn_cleanup(ctx.cx, connection.as_ref())
                     .await
                     .map_err(DbError::into_envelope)?;
-                let checked = Box::pin(collect_package_plan(
-                    ctx.cx,
+                let checked = Box::pin(recheck_package_plan(
+                    &ctx,
                     connection.as_ref(),
-                    &plan.signed,
-                    ctx.session.max_level(),
+                    plan,
+                    gate,
+                    generation,
                     masked,
                     strict,
                 ))
                 .await?;
-                if checked.facts_digest != fresh.facts_digest {
-                    return Err(repreview_required());
-                }
                 if profile.is_draining() {
                     return Err(profile_draining_error(profile.profile()));
                 }
@@ -994,18 +1142,10 @@ impl OracleDispatcher {
             }
             // A consumed token is never enough on its own: reread the complete
             // producer after token consumption and before candidate execution.
-            let checked = Box::pin(collect_package_plan(
-                ctx.cx,
-                ctx.conn,
-                &plan.signed,
-                ctx.session.max_level(),
-                masked,
-                strict,
+            let checked = Box::pin(recheck_package_plan(
+                &ctx, ctx.conn, plan, gate, generation, masked, strict,
             ))
             .await?;
-            if checked.facts_digest != fresh.facts_digest {
-                return Err(repreview_required());
-            }
             if let Some(profile) = profile
                 && profile.is_draining()
             {
@@ -1066,10 +1206,12 @@ async fn run_package_wire(
         decisive_digest: format!("sha256:{}", hex_bytes(&material.decisive_digest)),
         revalidated_at: oraclemcp_audit::AuditRevalidationStage::BeforeExecute,
     };
+    let mut evidence = evidence.unwrap_or_default();
+    evidence.custom_tool = Some(package_audit(plan, None));
     let entry = AuditEntryCtx {
         auditor: ctx.audit.auditor,
         subject: ctx.audit.subject,
-        db_evidence: evidence.as_ref(),
+        db_evidence: Some(&evidence),
         impact: Some(&impact),
     };
     let intent = match confirmation {

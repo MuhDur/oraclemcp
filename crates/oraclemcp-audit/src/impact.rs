@@ -79,6 +79,7 @@ impl AuditRecord {
             self.decisive_digest.as_deref(),
             self.revalidated_at,
         );
+        self.entry_hash = bind_custom_tool_v15(&self.entry_hash, self.db_evidence.as_ref());
         self.signature = Some(key.sign(&self.entry_hash));
         self
     }
@@ -119,7 +120,7 @@ mod tests {
             .append_with_impact(&draft, "t1".into(), true, impact, None, None)
             .unwrap();
         assert_eq!(record.seq, 1);
-        assert_eq!(record.schema_version, 14);
+        assert_eq!(record.schema_version, AUDIT_SCHEMA_VERSION);
         assert!(record.hash_is_valid());
         assert!(record.signature_is_valid(&key));
         let mut changed = record.clone();

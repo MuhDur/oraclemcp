@@ -153,7 +153,9 @@ pub fn verify_verdict(
     if certificate.bound_audit_hash.as_deref() != Some(audit_record.entry_hash.as_str()) {
         return Err(VerdictVerificationError::BoundAuditHashMismatch);
     }
-    if audit_record.schema_version != AUDIT_SCHEMA_VERSION {
+    // Schema 14 already authenticates the certificate. Schema 15 additionally
+    // binds custom-tool evidence. Both verify with their own canonical hash.
+    if !matches!(audit_record.schema_version, 14 | AUDIT_SCHEMA_VERSION) {
         return Err(VerdictVerificationError::UnsupportedAuditSchema);
     }
     let certificate_core_hash = certificate.core_hash();

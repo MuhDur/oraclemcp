@@ -89,6 +89,8 @@ pub enum ErrorClass {
     /// The operation requires a human step-up confirmation that has not yet
     /// been granted; the agent should poll the issued task (§7.2).
     ChallengeRequired,
+    /// An activated custom package lost its catalog proof.
+    CustomToolQuarantined,
     /// The previewed action envelope differs from the action now requested.
     /// Preview the exact SQL, binds, and execution modes again.
     RepreviewRequired,
@@ -150,11 +152,12 @@ pub enum ErrorClass {
 
 impl ErrorClass {
     /// Every currently defined wire error class, in deterministic wire order.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::AtCapacity,
         Self::Busy,
         Self::ChallengeRequired,
         Self::ConnectionFailed,
+        Self::CustomToolQuarantined,
         Self::FlashbackCapabilityUnavailable,
         Self::FlashbackDefinitionChanged,
         Self::FlashbackNotFlashbackable,
@@ -189,6 +192,7 @@ impl ErrorClass {
             Self::ConnectionFailed => "Oracle connection could not be established or was lost",
             Self::RuntimeStateRequired => "operation needs unavailable live runtime state",
             Self::ChallengeRequired => "operator confirmation has not completed",
+            Self::CustomToolQuarantined => "custom package tool is quarantined",
             Self::RepreviewRequired => "requested action differs from its approved preview",
             Self::ImpactDecisiveUnavailable => "a required impact fact is unavailable",
             Self::ImpactDecisiveTruncated => "a required impact fact is incomplete",
@@ -226,6 +230,9 @@ impl ErrorClass {
             Self::ConnectionFailed => "network, credentials, or unavailable database",
             Self::RuntimeStateRequired => "offline invocation or disconnected profile",
             Self::ChallengeRequired => "required step-up task is pending",
+            Self::CustomToolQuarantined => {
+                "the activated catalog proof changed or became unavailable"
+            }
             Self::RepreviewRequired => "SQL, binds, or execution modes changed after preview",
             Self::ImpactDecisiveUnavailable => {
                 "required bounded fact collection did not produce a complete proof"
@@ -271,6 +278,9 @@ impl ErrorClass {
             }
             Self::ChallengeRequired => {
                 "complete the required operator confirmation before retrying"
+            }
+            Self::CustomToolQuarantined => {
+                "Restore the catalog proof and reload the signed tool definition."
             }
             Self::RepreviewRequired => {
                 "preview the exact SQL, binds, and modes again before confirmation"
@@ -802,6 +812,45 @@ pub struct OutputTruncation {
     pub observed: Option<usize>,
 }
 
+/// Result of comparing the signed package activation with current dictionary evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClosureDriftReason {
+    /// Complete evidence differs from the accepted activation.
+    Stale,
+    /// The catalog could not establish fresh and valid evidence.
+    Unknown,
+}
+
+/// The failing part of a package closure. Variants carry no Oracle values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClosureComponent {
+    /// A required dictionary read was unavailable or incomplete.
+    Catalog,
+    /// Current DB, PDB or edition.
+    DatabaseIdentity,
+    /// Source, validity, object identity, AUTHID or compiler settings.
+    Member,
+    /// A resolved dependency or synonym target.
+    Dependency,
+    /// A trigger installed on a mutation target.
+    Trigger,
+    /// Resolution of the schema qualifier.
+    NameCapture,
+    /// Signed execution, wrapper or callback facts.
+    ExecutionPlan,
+}
+
+/// Closed, value-free audit and error detail for a quarantined tool.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CustomToolQuarantine {
+    /// Stale or incomplete proof.
+    pub reason: ClosureDriftReason,
+    /// Failing part of the proof.
+    pub component: ClosureComponent,
+}
+
 /// The actionable, agent-facing error payload (plan §8.2).
 ///
 /// `is_error` is serialized as `isError` to match the MCP tool-result shape.
@@ -840,6 +889,9 @@ pub struct ErrorEnvelope {
     /// errors and for older readers.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub structured_reason: Option<StructuredReason>,
+    /// The failed package proof for CUSTOM_TOOL_QUARANTINED.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_tool_quarantine: Option<CustomToolQuarantine>,
     /// Why a required impact proof prevented minting or applying a grant.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub impact_decisive: Option<ImpactDecisiveDetail>,
@@ -870,6 +922,7 @@ impl ErrorEnvelope {
             retry_after_ms: None,
             queued_ms: None,
             structured_reason: None,
+            custom_tool_quarantine: None,
             impact_decisive: None,
             statement_outcome: None,
             cancel_outcome: None,

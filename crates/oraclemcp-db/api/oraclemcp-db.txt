@@ -314,6 +314,9 @@ pub oraclemcp_db::catalog_facts::ClosureFacts::key: oraclemcp_db::catalog_facts:
 pub oraclemcp_db::catalog_facts::ClosureFacts::members: alloc::vec::Vec<oraclemcp_db::catalog_facts::MemberFact>
 pub oraclemcp_db::catalog_facts::ClosureFacts::schema_version: u8
 pub oraclemcp_db::catalog_facts::ClosureFacts::triggers: alloc::vec::Vec<oraclemcp_db::catalog_facts::TriggerFact>
+impl oraclemcp_db::catalog_facts::ClosureFacts
+pub fn oraclemcp_db::catalog_facts::ClosureFacts::compare(&self, &Self) -> core::result::Result<(), oraclemcp_error::CustomToolQuarantine>
+pub async fn oraclemcp_db::catalog_facts::ClosureFacts::recheck(&self, &asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &oraclemcp_db::catalog_facts::RoutineClosure) -> core::result::Result<(), oraclemcp_error::CustomToolQuarantine>
 impl core::clone::Clone for oraclemcp_db::catalog_facts::ClosureFacts
 pub fn oraclemcp_db::catalog_facts::ClosureFacts::clone(&self) -> oraclemcp_db::catalog_facts::ClosureFacts
 impl core::cmp::Eq for oraclemcp_db::catalog_facts::ClosureFacts
@@ -443,6 +446,7 @@ pub oraclemcp_db::catalog_facts::DependencyFact::object_id: i64
 pub oraclemcp_db::catalog_facts::DependencyFact::object_type: alloc::string::String
 pub oraclemcp_db::catalog_facts::DependencyFact::owner: alloc::string::String
 pub oraclemcp_db::catalog_facts::DependencyFact::status: alloc::string::String
+pub oraclemcp_db::catalog_facts::DependencyFact::synonym_chain: alloc::vec::Vec<(alloc::string::String, alloc::string::String, i64)>
 impl core::clone::Clone for oraclemcp_db::catalog_facts::DependencyFact
 pub fn oraclemcp_db::catalog_facts::DependencyFact::clone(&self) -> oraclemcp_db::catalog_facts::DependencyFact
 impl core::cmp::Eq for oraclemcp_db::catalog_facts::DependencyFact
@@ -6840,6 +6844,9 @@ pub oraclemcp_db::ClosureFacts::key: oraclemcp_db::catalog_facts::ClosureFactKey
 pub oraclemcp_db::ClosureFacts::members: alloc::vec::Vec<oraclemcp_db::catalog_facts::MemberFact>
 pub oraclemcp_db::ClosureFacts::schema_version: u8
 pub oraclemcp_db::ClosureFacts::triggers: alloc::vec::Vec<oraclemcp_db::catalog_facts::TriggerFact>
+impl oraclemcp_db::catalog_facts::ClosureFacts
+pub fn oraclemcp_db::catalog_facts::ClosureFacts::compare(&self, &Self) -> core::result::Result<(), oraclemcp_error::CustomToolQuarantine>
+pub async fn oraclemcp_db::catalog_facts::ClosureFacts::recheck(&self, &asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &oraclemcp_db::catalog_facts::RoutineClosure) -> core::result::Result<(), oraclemcp_error::CustomToolQuarantine>
 impl core::clone::Clone for oraclemcp_db::catalog_facts::ClosureFacts
 pub fn oraclemcp_db::catalog_facts::ClosureFacts::clone(&self) -> oraclemcp_db::catalog_facts::ClosureFacts
 impl core::cmp::Eq for oraclemcp_db::catalog_facts::ClosureFacts
@@ -7714,6 +7721,7 @@ pub oraclemcp_db::DependencyFact::object_id: i64
 pub oraclemcp_db::DependencyFact::object_type: alloc::string::String
 pub oraclemcp_db::DependencyFact::owner: alloc::string::String
 pub oraclemcp_db::DependencyFact::status: alloc::string::String
+pub oraclemcp_db::DependencyFact::synonym_chain: alloc::vec::Vec<(alloc::string::String, alloc::string::String, i64)>
 impl core::clone::Clone for oraclemcp_db::catalog_facts::DependencyFact
 pub fn oraclemcp_db::catalog_facts::DependencyFact::clone(&self) -> oraclemcp_db::catalog_facts::DependencyFact
 impl core::cmp::Eq for oraclemcp_db::catalog_facts::DependencyFact

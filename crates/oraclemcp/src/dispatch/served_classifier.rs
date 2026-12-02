@@ -1358,6 +1358,7 @@ mod engine {
             let member = member();
             let mut facts = facts(&member);
             facts.dependencies.push(oraclemcp_db::DependencyFact {
+                synonym_chain: Vec::new(),
                 member: member.routine.clone(),
                 owner: "APP".into(),
                 name: "T".into(),

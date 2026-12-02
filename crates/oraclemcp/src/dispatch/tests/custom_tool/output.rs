@@ -19,6 +19,7 @@ fn signed_output_plan(mut def: oraclemcp_core::CustomToolDef) -> PackageCallPlan
     def.signature = Some(oraclemcp_core::sign(&def, &key));
     let bindings = def.args.clone();
     PackageCallPlan {
+        catalog_facts: None,
         approval_action: oraclemcp_core::tools::ApprovalAction::CustomToolCall,
         signed: oraclemcp_core::prepare_package_definition(&def, &key).unwrap(),
         wrapper: PackageCallWrapper {

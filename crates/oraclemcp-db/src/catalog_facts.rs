@@ -172,6 +172,10 @@ pub struct DependencyFact {
     pub object_type: String,
     /// Oracle dependency type.
     pub dependency_type: String,
+    /// Exact local synonym bindings, through the final target, in resolution order.
+    /// Empty for ordinary dependencies and legacy records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synonym_chain: Vec<(String, String, i64)>,
     /// Current target object id.
     pub object_id: i64,
     /// Current target LAST_DDL_TIME.
@@ -232,6 +236,69 @@ pub enum Revalidation {
     Stale(String),
     /// The catalog or store could not provide a complete trusted fact.
     Unknown(String),
+}
+
+impl ClosureFacts {
+    /// Compare a fresh T7.8 snapshot with the activation that authorized the tool.
+    pub fn compare(&self, current: &Self) -> Result<(), oraclemcp_error::CustomToolQuarantine> {
+        use oraclemcp_error::{ClosureComponent as C, ClosureDriftReason, CustomToolQuarantine};
+        let component = if (
+            self.key.dbid.as_str(),
+            self.key.container.as_str(),
+            self.key.edition.as_str(),
+        ) != (
+            current.key.dbid.as_str(),
+            current.key.container.as_str(),
+            current.key.edition.as_str(),
+        ) {
+            C::DatabaseIdentity
+        } else if self.members != current.members {
+            C::Member
+        } else if self.dependencies != current.dependencies {
+            C::Dependency
+        } else if self.triggers != current.triggers {
+            C::Trigger
+        } else if self.key != current.key {
+            C::ExecutionPlan
+        } else {
+            return Ok(());
+        };
+        Err(CustomToolQuarantine {
+            reason: ClosureDriftReason::Stale,
+            component,
+        })
+    }
+
+    /// Recheck the activated graph using the same bounded extraction as persisted revalidation.
+    pub async fn recheck(
+        &self,
+        cx: &Cx,
+        conn: &dyn OracleConnection,
+        closure: &RoutineClosure,
+    ) -> Result<(), oraclemcp_error::CustomToolQuarantine> {
+        use oraclemcp_error::{ClosureComponent as C, ClosureDriftReason, CustomToolQuarantine};
+        let current = extract_closure_facts(cx, conn, closure, None)
+            .await
+            .map_err(|error| {
+                let component = match error {
+                    Revalidation::Unknown(ref why) if why == "closure member is not VALID" => {
+                        C::Member
+                    }
+                    Revalidation::Unknown(ref why)
+                        if why.contains("synonym") || why.contains("dependency") =>
+                    {
+                        C::Dependency
+                    }
+                    Revalidation::Unknown(ref why) if why.contains("trigger") => C::Trigger,
+                    _ => C::Catalog,
+                };
+                CustomToolQuarantine {
+                    reason: ClosureDriftReason::Unknown,
+                    component,
+                }
+            })?;
+        self.compare(&current)
+    }
 }
 
 /// Durable persistence boundary implemented by `oraclemcp-core` over FileStore.
@@ -320,6 +387,88 @@ fn verified_closure_source_text(
         }
     }
     Ok(source)
+}
+
+async fn synonym_chain(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    owner: &str,
+    name: &str,
+) -> Result<Vec<(String, String, i64)>, Revalidation> {
+    let (mut owner, mut name) = (owner.to_owned(), name.to_owned());
+    let mut chain = Vec::new();
+    loop {
+        if chain.len() >= 16 {
+            return Err(Revalidation::Unknown("synonym chain cap exhausted".into()));
+        }
+        let rows = query(
+            cx,
+            conn,
+            CatalogQueryId::Synonyms,
+            &[text(&owner), text(&name), integer(2)],
+        )
+        .await?;
+        let row = exactly_one(&rows, "synonym binding")?;
+        if row.text("OWNER") != Some(&owner)
+            || row.text("SYNONYM_NAME") != Some(&name)
+            || row.text("STATUS") != Some("VALID")
+            || !row.cell("DB_LINK").is_some_and(|cell| cell.value.is_none())
+        {
+            return Err(Revalidation::Unknown(
+                "invalid or remote synonym binding".into(),
+            ));
+        }
+        owner = required_text(row, "TABLE_OWNER", "synonym target")?;
+        name = required_text(row, "TABLE_NAME", "synonym target")?;
+        // Objects in different namespaces may share a name. Only a single eligible
+        // target (package bodies and indexes are not separate name resolutions) is decisive.
+        let objects = query(
+            cx,
+            conn,
+            CatalogQueryId::Objects,
+            &[text(&owner), text(&name), integer(17)],
+        )
+        .await?;
+        check_cap(objects.len(), 16, "synonym target")?;
+        let mut eligible = objects.iter().filter(|o| {
+            matches!(
+                o.text("OBJECT_TYPE"),
+                Some(
+                    "SYNONYM"
+                        | "TABLE"
+                        | "VIEW"
+                        | "PACKAGE"
+                        | "FUNCTION"
+                        | "PROCEDURE"
+                        | "SEQUENCE"
+                        | "TYPE"
+                        | "MATERIALIZED VIEW"
+                )
+            )
+        });
+        let object = eligible
+            .next()
+            .ok_or_else(|| Revalidation::Unknown("synonym target unavailable".into()))?;
+        if eligible.next().is_some()
+            || object.text("OWNER") != Some(&owner)
+            || object.text("OBJECT_NAME") != Some(&name)
+            || object.text("STATUS") != Some("VALID")
+        {
+            return Err(Revalidation::Unknown(
+                "ambiguous or invalid synonym target".into(),
+            ));
+        }
+        let id = required_i64(object, "OBJECT_ID", "synonym target")?;
+        if id <= 0 || chain.iter().any(|(o, n, _)| o == &owner && n == &name) {
+            return Err(Revalidation::Unknown(
+                "invalid or cyclic synonym identity".into(),
+            ));
+        }
+        chain.push((owner.clone(), name.clone(), id));
+        if object.text("OBJECT_TYPE") != Some("SYNONYM") {
+            return Ok(chain);
+        }
+    }
 }
 
 /// Read a bounded live closure snapshot from ALL_* catalogs.
@@ -508,7 +657,20 @@ pub async fn extract_closure_facts(
                         "local dependency identity incomplete in ALL_OBJECTS/DBA_OBJECTS: {why:?}"
                     ))
                 })?;
+            validate_member_status(&required_text(&row, "TARGET_STATUS", "dependency target")?)?;
+            let synonym_chain = if row.text("REFERENCED_TYPE") == Some("SYNONYM") {
+                synonym_chain(
+                    cx,
+                    conn,
+                    &required_text(&row, "REFERENCED_OWNER", "synonym")?,
+                    &required_text(&row, "REFERENCED_NAME", "synonym")?,
+                )
+                .await?
+            } else {
+                Vec::new()
+            };
             dependencies.push(DependencyFact {
+                synonym_chain,
                 member: input.routine.clone(),
                 owner: required_text(&row, "REFERENCED_OWNER", "dependency")?,
                 name: required_text(&row, "REFERENCED_NAME", "dependency")?,
@@ -713,7 +875,7 @@ pub async fn revalidate(
         Ok(facts) => facts,
         Err(result) => return result,
     };
-    if current.key == *key && stored.key == *key {
+    if current.key == *key && stored.key == *key && stored.compare(&current).is_ok() {
         Revalidation::Fresh
     } else {
         Revalidation::Stale("whole-closure fingerprint changed".into())
@@ -1014,6 +1176,7 @@ mod tests {
                 source_sha256: hashes,
             }],
             dependencies: vec![DependencyFact {
+                synonym_chain: Vec::new(),
                 member: root.clone(),
                 owner: "APP".into(),
                 name: "T".into(),

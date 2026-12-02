@@ -67,6 +67,7 @@ the classifier or policy.
 | error class | `BUSY` | admission control is temporarily busy | bounded service admission limit | wait for the advertised retry interval, then retry the idempotent request | `—` |
 | error class | `CHALLENGE_REQUIRED` | operator confirmation has not completed | required step-up task is pending | complete the required operator confirmation before retrying | `oracle_set_session_level` |
 | error class | `CONNECTION_FAILED` | Oracle connection could not be established or was lost | network, credentials, or unavailable database | connect a configured profile, then retry the read once | `oracle_connect` |
+| error class | `CUSTOM_TOOL_QUARANTINED` | custom package tool is quarantined | the activated catalog proof changed or became unavailable | Restore the catalog proof and reload the signed tool definition. | `—` |
 | error class | `FLASHBACK_CAPABILITY_UNAVAILABLE` | database lacks required DBMS_FLASHBACK capability | selected database/version lacks DBMS_FLASHBACK | use a profile/database with DBMS_FLASHBACK support; do not substitute a current read | `—` |
 | error class | `FLASHBACK_DEFINITION_CHANGED` | flashback crossed a definition change | object definition changed after requested point | use a snapshot before the definition change or query the current definition | `—` |
 | error class | `FLASHBACK_NOT_FLASHBACKABLE` | object or route cannot serve flashback query | remote or unsupported flashback object | query a local flashback-capable object without a database link | `—` |

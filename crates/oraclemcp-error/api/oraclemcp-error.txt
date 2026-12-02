@@ -52,11 +52,109 @@ pub unsafe fn oraclemcp_error::CancelOutcome::clone_to_uninit(&self, *mut u8)
 impl<T> core::convert::From<T> for oraclemcp_error::CancelOutcome
 pub fn oraclemcp_error::CancelOutcome::from(T) -> T
 impl<T> serde_core::de::DeserializeOwned for oraclemcp_error::CancelOutcome where T: for<'de> serde_core::de::Deserialize<'de>
+pub enum oraclemcp_error::ClosureComponent
+pub oraclemcp_error::ClosureComponent::Catalog
+pub oraclemcp_error::ClosureComponent::DatabaseIdentity
+pub oraclemcp_error::ClosureComponent::Dependency
+pub oraclemcp_error::ClosureComponent::ExecutionPlan
+pub oraclemcp_error::ClosureComponent::Member
+pub oraclemcp_error::ClosureComponent::NameCapture
+pub oraclemcp_error::ClosureComponent::Trigger
+impl core::clone::Clone for oraclemcp_error::ClosureComponent
+pub fn oraclemcp_error::ClosureComponent::clone(&self) -> oraclemcp_error::ClosureComponent
+impl core::cmp::Eq for oraclemcp_error::ClosureComponent
+impl core::cmp::PartialEq for oraclemcp_error::ClosureComponent
+pub fn oraclemcp_error::ClosureComponent::eq(&self, &oraclemcp_error::ClosureComponent) -> bool
+impl core::fmt::Debug for oraclemcp_error::ClosureComponent
+pub fn oraclemcp_error::ClosureComponent::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for oraclemcp_error::ClosureComponent
+impl core::marker::StructuralPartialEq for oraclemcp_error::ClosureComponent
+impl serde_core::ser::Serialize for oraclemcp_error::ClosureComponent
+pub fn oraclemcp_error::ClosureComponent::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for oraclemcp_error::ClosureComponent
+pub fn oraclemcp_error::ClosureComponent::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for oraclemcp_error::ClosureComponent
+impl core::marker::Send for oraclemcp_error::ClosureComponent
+impl core::marker::Sync for oraclemcp_error::ClosureComponent
+impl core::marker::Unpin for oraclemcp_error::ClosureComponent
+impl core::marker::UnsafeUnpin for oraclemcp_error::ClosureComponent
+impl core::panic::unwind_safe::RefUnwindSafe for oraclemcp_error::ClosureComponent
+impl core::panic::unwind_safe::UnwindSafe for oraclemcp_error::ClosureComponent
+impl<T, U> core::convert::Into<U> for oraclemcp_error::ClosureComponent where U: core::convert::From<T>
+pub fn oraclemcp_error::ClosureComponent::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for oraclemcp_error::ClosureComponent where U: core::convert::Into<T>
+pub type oraclemcp_error::ClosureComponent::Error = core::convert::Infallible
+pub fn oraclemcp_error::ClosureComponent::try_from(U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for oraclemcp_error::ClosureComponent where U: core::convert::TryFrom<T>
+pub type oraclemcp_error::ClosureComponent::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn oraclemcp_error::ClosureComponent::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> alloc::borrow::ToOwned for oraclemcp_error::ClosureComponent where T: core::clone::Clone
+pub type oraclemcp_error::ClosureComponent::Owned = T
+pub fn oraclemcp_error::ClosureComponent::clone_into(&self, &mut T)
+pub fn oraclemcp_error::ClosureComponent::to_owned(&self) -> T
+impl<T> core::any::Any for oraclemcp_error::ClosureComponent where T: 'static + ?core::marker::Sized
+pub fn oraclemcp_error::ClosureComponent::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for oraclemcp_error::ClosureComponent where T: ?core::marker::Sized
+pub fn oraclemcp_error::ClosureComponent::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for oraclemcp_error::ClosureComponent where T: ?core::marker::Sized
+pub fn oraclemcp_error::ClosureComponent::borrow_mut(&mut self) -> &mut T
+impl<T> core::clone::CloneToUninit for oraclemcp_error::ClosureComponent where T: core::clone::Clone
+pub unsafe fn oraclemcp_error::ClosureComponent::clone_to_uninit(&self, *mut u8)
+impl<T> core::convert::From<T> for oraclemcp_error::ClosureComponent
+pub fn oraclemcp_error::ClosureComponent::from(T) -> T
+impl<T> serde_core::de::DeserializeOwned for oraclemcp_error::ClosureComponent where T: for<'de> serde_core::de::Deserialize<'de>
+pub enum oraclemcp_error::ClosureDriftReason
+pub oraclemcp_error::ClosureDriftReason::Stale
+pub oraclemcp_error::ClosureDriftReason::Unknown
+impl core::clone::Clone for oraclemcp_error::ClosureDriftReason
+pub fn oraclemcp_error::ClosureDriftReason::clone(&self) -> oraclemcp_error::ClosureDriftReason
+impl core::cmp::Eq for oraclemcp_error::ClosureDriftReason
+impl core::cmp::PartialEq for oraclemcp_error::ClosureDriftReason
+pub fn oraclemcp_error::ClosureDriftReason::eq(&self, &oraclemcp_error::ClosureDriftReason) -> bool
+impl core::fmt::Debug for oraclemcp_error::ClosureDriftReason
+pub fn oraclemcp_error::ClosureDriftReason::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for oraclemcp_error::ClosureDriftReason
+impl core::marker::StructuralPartialEq for oraclemcp_error::ClosureDriftReason
+impl serde_core::ser::Serialize for oraclemcp_error::ClosureDriftReason
+pub fn oraclemcp_error::ClosureDriftReason::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for oraclemcp_error::ClosureDriftReason
+pub fn oraclemcp_error::ClosureDriftReason::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for oraclemcp_error::ClosureDriftReason
+impl core::marker::Send for oraclemcp_error::ClosureDriftReason
+impl core::marker::Sync for oraclemcp_error::ClosureDriftReason
+impl core::marker::Unpin for oraclemcp_error::ClosureDriftReason
+impl core::marker::UnsafeUnpin for oraclemcp_error::ClosureDriftReason
+impl core::panic::unwind_safe::RefUnwindSafe for oraclemcp_error::ClosureDriftReason
+impl core::panic::unwind_safe::UnwindSafe for oraclemcp_error::ClosureDriftReason
+impl<T, U> core::convert::Into<U> for oraclemcp_error::ClosureDriftReason where U: core::convert::From<T>
+pub fn oraclemcp_error::ClosureDriftReason::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for oraclemcp_error::ClosureDriftReason where U: core::convert::Into<T>
+pub type oraclemcp_error::ClosureDriftReason::Error = core::convert::Infallible
+pub fn oraclemcp_error::ClosureDriftReason::try_from(U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for oraclemcp_error::ClosureDriftReason where U: core::convert::TryFrom<T>
+pub type oraclemcp_error::ClosureDriftReason::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn oraclemcp_error::ClosureDriftReason::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> alloc::borrow::ToOwned for oraclemcp_error::ClosureDriftReason where T: core::clone::Clone
+pub type oraclemcp_error::ClosureDriftReason::Owned = T
+pub fn oraclemcp_error::ClosureDriftReason::clone_into(&self, &mut T)
+pub fn oraclemcp_error::ClosureDriftReason::to_owned(&self) -> T
+impl<T> core::any::Any for oraclemcp_error::ClosureDriftReason where T: 'static + ?core::marker::Sized
+pub fn oraclemcp_error::ClosureDriftReason::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for oraclemcp_error::ClosureDriftReason where T: ?core::marker::Sized
+pub fn oraclemcp_error::ClosureDriftReason::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for oraclemcp_error::ClosureDriftReason where T: ?core::marker::Sized
+pub fn oraclemcp_error::ClosureDriftReason::borrow_mut(&mut self) -> &mut T
+impl<T> core::clone::CloneToUninit for oraclemcp_error::ClosureDriftReason where T: core::clone::Clone
+pub unsafe fn oraclemcp_error::ClosureDriftReason::clone_to_uninit(&self, *mut u8)
+impl<T> core::convert::From<T> for oraclemcp_error::ClosureDriftReason
+pub fn oraclemcp_error::ClosureDriftReason::from(T) -> T
+impl<T> serde_core::de::DeserializeOwned for oraclemcp_error::ClosureDriftReason where T: for<'de> serde_core::de::Deserialize<'de>
 #[non_exhaustive] pub enum oraclemcp_error::ErrorClass
 pub oraclemcp_error::ErrorClass::AtCapacity
 pub oraclemcp_error::ErrorClass::Busy
 pub oraclemcp_error::ErrorClass::ChallengeRequired
 pub oraclemcp_error::ErrorClass::ConnectionFailed
+pub oraclemcp_error::ErrorClass::CustomToolQuarantined
 pub oraclemcp_error::ErrorClass::FlashbackCapabilityUnavailable
 pub oraclemcp_error::ErrorClass::FlashbackDefinitionChanged
 pub oraclemcp_error::ErrorClass::FlashbackNotFlashbackable
@@ -80,7 +178,7 @@ pub oraclemcp_error::ErrorClass::SyntaxError
 pub oraclemcp_error::ErrorClass::Timeout
 pub oraclemcp_error::ErrorClass::Transient
 impl oraclemcp_error::ErrorClass
-pub const oraclemcp_error::ErrorClass::ALL: [Self; 26]
+pub const oraclemcp_error::ErrorClass::ALL: [Self; 27]
 pub fn oraclemcp_error::ErrorClass::default_suggested_tool(self) -> core::option::Option<&'static str>
 pub fn oraclemcp_error::ErrorClass::is_retryable(self) -> bool
 pub const fn oraclemcp_error::ErrorClass::meaning(self) -> &'static str
@@ -401,8 +499,55 @@ pub unsafe fn oraclemcp_error::StatementOutcome::clone_to_uninit(&self, *mut u8)
 impl<T> core::convert::From<T> for oraclemcp_error::StatementOutcome
 pub fn oraclemcp_error::StatementOutcome::from(T) -> T
 impl<T> serde_core::de::DeserializeOwned for oraclemcp_error::StatementOutcome where T: for<'de> serde_core::de::Deserialize<'de>
+pub struct oraclemcp_error::CustomToolQuarantine
+pub oraclemcp_error::CustomToolQuarantine::component: oraclemcp_error::ClosureComponent
+pub oraclemcp_error::CustomToolQuarantine::reason: oraclemcp_error::ClosureDriftReason
+impl core::clone::Clone for oraclemcp_error::CustomToolQuarantine
+pub fn oraclemcp_error::CustomToolQuarantine::clone(&self) -> oraclemcp_error::CustomToolQuarantine
+impl core::cmp::Eq for oraclemcp_error::CustomToolQuarantine
+impl core::cmp::PartialEq for oraclemcp_error::CustomToolQuarantine
+pub fn oraclemcp_error::CustomToolQuarantine::eq(&self, &oraclemcp_error::CustomToolQuarantine) -> bool
+impl core::fmt::Debug for oraclemcp_error::CustomToolQuarantine
+pub fn oraclemcp_error::CustomToolQuarantine::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for oraclemcp_error::CustomToolQuarantine
+impl core::marker::StructuralPartialEq for oraclemcp_error::CustomToolQuarantine
+impl serde_core::ser::Serialize for oraclemcp_error::CustomToolQuarantine
+pub fn oraclemcp_error::CustomToolQuarantine::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for oraclemcp_error::CustomToolQuarantine
+pub fn oraclemcp_error::CustomToolQuarantine::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for oraclemcp_error::CustomToolQuarantine
+impl core::marker::Send for oraclemcp_error::CustomToolQuarantine
+impl core::marker::Sync for oraclemcp_error::CustomToolQuarantine
+impl core::marker::Unpin for oraclemcp_error::CustomToolQuarantine
+impl core::marker::UnsafeUnpin for oraclemcp_error::CustomToolQuarantine
+impl core::panic::unwind_safe::RefUnwindSafe for oraclemcp_error::CustomToolQuarantine
+impl core::panic::unwind_safe::UnwindSafe for oraclemcp_error::CustomToolQuarantine
+impl<T, U> core::convert::Into<U> for oraclemcp_error::CustomToolQuarantine where U: core::convert::From<T>
+pub fn oraclemcp_error::CustomToolQuarantine::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for oraclemcp_error::CustomToolQuarantine where U: core::convert::Into<T>
+pub type oraclemcp_error::CustomToolQuarantine::Error = core::convert::Infallible
+pub fn oraclemcp_error::CustomToolQuarantine::try_from(U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for oraclemcp_error::CustomToolQuarantine where U: core::convert::TryFrom<T>
+pub type oraclemcp_error::CustomToolQuarantine::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn oraclemcp_error::CustomToolQuarantine::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> alloc::borrow::ToOwned for oraclemcp_error::CustomToolQuarantine where T: core::clone::Clone
+pub type oraclemcp_error::CustomToolQuarantine::Owned = T
+pub fn oraclemcp_error::CustomToolQuarantine::clone_into(&self, &mut T)
+pub fn oraclemcp_error::CustomToolQuarantine::to_owned(&self) -> T
+impl<T> core::any::Any for oraclemcp_error::CustomToolQuarantine where T: 'static + ?core::marker::Sized
+pub fn oraclemcp_error::CustomToolQuarantine::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for oraclemcp_error::CustomToolQuarantine where T: ?core::marker::Sized
+pub fn oraclemcp_error::CustomToolQuarantine::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for oraclemcp_error::CustomToolQuarantine where T: ?core::marker::Sized
+pub fn oraclemcp_error::CustomToolQuarantine::borrow_mut(&mut self) -> &mut T
+impl<T> core::clone::CloneToUninit for oraclemcp_error::CustomToolQuarantine where T: core::clone::Clone
+pub unsafe fn oraclemcp_error::CustomToolQuarantine::clone_to_uninit(&self, *mut u8)
+impl<T> core::convert::From<T> for oraclemcp_error::CustomToolQuarantine
+pub fn oraclemcp_error::CustomToolQuarantine::from(T) -> T
+impl<T> serde_core::de::DeserializeOwned for oraclemcp_error::CustomToolQuarantine where T: for<'de> serde_core::de::Deserialize<'de>
 pub struct oraclemcp_error::ErrorEnvelope
 pub oraclemcp_error::ErrorEnvelope::cancel_outcome: core::option::Option<oraclemcp_error::CancelOutcome>
+pub oraclemcp_error::ErrorEnvelope::custom_tool_quarantine: core::option::Option<oraclemcp_error::CustomToolQuarantine>
 pub oraclemcp_error::ErrorEnvelope::error_class: oraclemcp_error::ErrorClass
 pub oraclemcp_error::ErrorEnvelope::fuzzy_matches: alloc::vec::Vec<alloc::string::String>
 pub oraclemcp_error::ErrorEnvelope::impact_decisive: core::option::Option<oraclemcp_error::ImpactDecisiveDetail>
