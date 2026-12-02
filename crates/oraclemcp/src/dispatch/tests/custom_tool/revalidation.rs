@@ -55,6 +55,7 @@ struct Fixture {
     schema_capture: bool,
     calls: AtomicUsize,
     physical: Mutex<Option<(&'static str, &'static str)>>,
+    reads: Mutex<Vec<CatalogQueryId>>,
     next_member_read: Mutex<Option<Arc<asupersync::sync::Barrier>>>,
 }
 struct Wire(Arc<Fixture>);
@@ -108,6 +109,7 @@ impl OracleConnection for Wire {
         else {
             return Ok(Vec::new());
         };
+        self.0.reads.lock().unwrap().push(id);
         Ok(match id {
             CatalogQueryId::ExecutionIdentity | CatalogQueryId::PdbIdentity => {
                 let (pdb, instance) = self.0.physical.lock().unwrap().unwrap_or(("2", "free"));
@@ -372,11 +374,21 @@ impl Activated {
         declared_level: Option<OperatingLevel>,
         change: Change,
     ) -> Self {
+        Self::with_wires(cx, declared_level, change, None).await
+    }
+
+    async fn with_wires(
+        cx: &Cx,
+        declared_level: Option<OperatingLevel>,
+        change: Change,
+        isolated: Option<Arc<Fixture>>,
+    ) -> Self {
         let fixture = Arc::new(Fixture::default());
         *fixture.change.lock().unwrap() = change;
         let wire = Wire(fixture.clone());
         let mut def = signed_definition().definition().clone();
         def.declared_level = declared_level.map(|level| level.as_str().to_owned());
+        def.output.dbms_output.enabled = isolated.is_some();
         let mut source = read_pinned_mutation_routine_source(
             cx,
             &wire,
@@ -419,15 +431,20 @@ impl Activated {
             level.as_str()
         ))
         .unwrap();
-        let dispatcher = Arc::new(
-            OracleDispatcher::new_with_profile_level(
-                Box::new(wire),
-                Some("lab".into()),
-                session_level,
-            )
-            .with_profile_drain_state(ProfileDrainState::from_config(config))
-            .with_auditor(Arc::new(auditor)),
-        );
+        let mut dispatcher = OracleDispatcher::new_with_profile_level(
+            Box::new(wire),
+            Some("lab".into()),
+            session_level,
+        )
+        .with_profile_drain_state(ProfileDrainState::from_config(config))
+        .with_auditor(Arc::new(auditor));
+        if let Some(isolated) = isolated {
+            dispatcher.connector = Some(Arc::new(move |_, _| {
+                let wire = Wire(Arc::clone(&isolated));
+                Box::pin(async move { Ok(ProfileConnectionBundle::new(Box::new(wire), None)) })
+            }));
+        }
+        let dispatcher = Arc::new(dispatcher);
         dispatcher.state.lock(cx).await.unwrap().custom_catalog =
             ActiveCustomCatalog::new(1, CustomToolCatalog::with_pending(vec![], vec![signed]));
         let result = Self {
@@ -552,6 +569,7 @@ fn confirmed_package_refuses_changed_database_destination() {
             .unwrap()
             .to_owned();
         for physical in [("3", "free"), ("2", "peer")] {
+            activated.fixture.reads.lock().unwrap().clear();
             *activated.fixture.physical.lock().unwrap() = Some(physical);
             let result = ToolDispatch::dispatch(
                 activated.dispatcher.as_ref(),
@@ -571,7 +589,12 @@ fn confirmed_package_refuses_changed_database_destination() {
             );
             assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
             assert_eq!(activated.fixture.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                *activated.fixture.reads.lock().unwrap(),
+                [CatalogQueryId::ExecutionIdentity]
+            );
         }
+        activated.fixture.reads.lock().unwrap().clear();
         *activated.fixture.physical.lock().unwrap() = None;
         let result = ToolDispatch::dispatch(
             activated.dispatcher.as_ref(),
@@ -583,6 +606,52 @@ fn confirmed_package_refuses_changed_database_destination() {
         .await;
         assert!(matches!(result, Outcome::Ok(_)), "{result:?}");
         assert_eq!(activated.fixture.calls.load(Ordering::SeqCst), 1);
+        let reads = activated.fixture.reads.lock().unwrap();
+        assert_eq!(reads.first(), Some(&CatalogQueryId::ExecutionIdentity));
+        assert!(reads.contains(&CatalogQueryId::ClosureMemberObject));
+    });
+}
+
+#[test]
+fn confirmed_package_checks_isolated_destination_before_any_target_read() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let other = Arc::new(Fixture::default());
+        *other.physical.lock().unwrap() = Some(("2", "peer"));
+        let activated = Activated::with_wires(
+            &cx,
+            Some(OperatingLevel::ReadWrite),
+            Change::None,
+            Some(other.clone()),
+        )
+        .await;
+        let token = activated.call(&cx).await.unwrap()["confirmation_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let reply = ToolDispatch::dispatch(
+            activated.dispatcher.as_ref(),
+            &cx,
+            DispatchContext::default(),
+            "app_increment",
+            json!({"x":41, "confirm":token}),
+        )
+        .await;
+        let Outcome::Err(error) = reply else {
+            panic!("isolated destination changed: {reply:?}")
+        };
+        assert_eq!(
+            error.error_class,
+            ErrorClass::RepreviewRequired,
+            "{error:?}"
+        );
+        assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+        assert_eq!(
+            *other.reads.lock().unwrap(),
+            [CatalogQueryId::ExecutionIdentity]
+        );
+        assert_eq!(other.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(activated.fixture.calls.load(Ordering::SeqCst), 0);
     });
 }
 

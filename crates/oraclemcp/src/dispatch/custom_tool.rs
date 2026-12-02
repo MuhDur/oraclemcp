@@ -891,20 +891,7 @@ fn package_call_args(
     })
 }
 
-fn package_approval(
-    plan: &PackageCallPlan,
-    args: &PackageCallArgs,
-    generations: ImpactGenerations,
-    masked: bool,
-    execution_identity: Option<[u8; 32]>,
-) -> Result<
-    (
-        oraclemcp_guard::ImpactBindingV1,
-        oraclemcp_guard::GrantMaterial,
-    ),
-    ErrorEnvelope,
-> {
-    use oraclemcp_guard::impact_binding::DecisiveField;
+fn package_approval_envelope(plan: &PackageCallPlan, args: &PackageCallArgs) -> String {
     let def = plan.signed.definition();
     let envelope = action_envelope_material(ActionEnvelopeInput {
         sql: &plan.wrapper.sql,
@@ -926,10 +913,28 @@ fn package_approval(
         timeout_seconds: None,
         scoped_grant: None,
     });
-    let envelope = format!(
+    format!(
         "{envelope}:package-definition:{}",
         hex_bytes(&package_digest(&(&def.name, &def.signature)))
-    );
+    )
+}
+
+fn package_approval(
+    plan: &PackageCallPlan,
+    args: &PackageCallArgs,
+    generations: ImpactGenerations,
+    masked: bool,
+    execution_identity: Option<[u8; 32]>,
+) -> Result<
+    (
+        oraclemcp_guard::ImpactBindingV1,
+        oraclemcp_guard::GrantMaterial,
+    ),
+    ErrorEnvelope,
+> {
+    use oraclemcp_guard::impact_binding::DecisiveField;
+    let def = plan.signed.definition();
+    let envelope = package_approval_envelope(plan, args);
     let mut binding = local_impact(&envelope, generations);
     if plan.required_level > OperatingLevel::ReadOnly {
         binding.decisive.action_fields.insert(
@@ -1006,6 +1011,32 @@ fn decode_package_digest(value: &str) -> Result<[u8; 32], ErrorEnvelope> {
             .map_err(|_| package_unknown("producer fingerprint is invalid"))?;
     }
     Ok(output)
+}
+
+async fn package_execution_identity(
+    ctx: &DbToolCtx<'_>,
+    plan: &PackageCallPlan,
+    args: &PackageCallArgs,
+) -> Result<Option<[u8; 32]>, ErrorEnvelope> {
+    if plan.required_level == OperatingLevel::ReadOnly {
+        return Ok(None);
+    }
+    let approved = if let Some(token) = &args.confirm {
+        let reference = verify_execute_grant_reference(token, ctx.grant_binding, ctx.active_profile, plan.required_level)
+            .ok_or_else(|| write_not_started(ErrorEnvelope::new(ErrorClass::ChallengeRequired,
+                "package confirmation is invalid for this profile, lane, principal, generation or level")))?;
+        Some(reference.approved_material(ctx.execute_grants, ctx.grant_binding, plan.required_level,
+            &ActionEnvelopeV1::statement_digest(&package_approval_envelope(plan, args)))
+            .map_err(|error| write_not_started(confirmation_grant_error(error, &plan.signed.definition().name,
+                "preview this package call again, then submit its single-use confirmation token")))?)
+    } else {
+        None
+    };
+    let identity = read_execution_identity(ctx.cx, ctx.conn).await?;
+    if approved.is_some_and(|approved| !approved.matches_execution_identity(identity)) {
+        return Err(repreview_required());
+    }
+    Ok(Some(identity))
 }
 
 async fn recheck_package_plan(
@@ -1150,15 +1181,11 @@ impl OracleDispatcher {
             .map_err(|_| package_unavailable("masking state is unavailable"))?
             .is_some();
         let strict = ctx.profile_classifier.requires_security_feature_evidence();
+        let execution_identity = package_execution_identity(&ctx, plan, &parsed).await?;
         let fresh = Box::pin(recheck_package_plan(
             &ctx, ctx.conn, plan, gate, generation, masked, strict,
         ))
         .await?;
-        let execution_identity = if write {
-            Some(read_execution_identity(ctx.cx, ctx.conn).await?)
-        } else {
-            None
-        };
         let (binding, mut material) = package_approval(
             &fresh,
             &parsed,
@@ -1233,6 +1260,11 @@ impl OracleDispatcher {
                     Some(ctx.request_budget.db_quota()),
                 )
                 .map_err(DbError::into_envelope)?;
+                if let Some(approval) = &confirmation {
+                    approval
+                        .check_destination(ctx.cx, connection.as_ref())
+                        .await?;
+                }
                 let primary = describe_conn(ctx.cx, ctx.conn)
                     .await
                     .map_err(DbError::into_envelope)?;
@@ -1318,6 +1350,9 @@ impl OracleDispatcher {
                 }
             }
         } else {
+            if let Some(approval) = &confirmation {
+                approval.check_destination(ctx.cx, ctx.conn).await?;
+            }
             if write {
                 clear_read_only_transaction_before_write(&ctx).await?;
             }
@@ -1351,6 +1386,19 @@ struct ConfirmedPackageCall {
     execution_identity: [u8; 32],
 }
 
+impl ConfirmedPackageCall {
+    async fn check_destination(
+        &self,
+        cx: &Cx,
+        conn: &dyn OracleConnection,
+    ) -> Result<(), ErrorEnvelope> {
+        if read_execution_identity(cx, conn).await? != self.execution_identity {
+            return Err(repreview_required());
+        }
+        Ok(())
+    }
+}
+
 async fn run_package_wire(
     ctx: &DbToolCtx<'_>,
     conn: &dyn OracleConnection,
@@ -1362,10 +1410,8 @@ async fn run_package_wire(
 ) -> Result<Value, ErrorEnvelope> {
     output::guard_masked_output(plan.signed.definition(), masked)?;
     output::guard_backend_output(plan.signed.definition(), conn.backend())?;
-    if let Some(approval) = confirmation
-        && read_execution_identity(ctx.cx, conn).await? != approval.execution_identity
-    {
-        return Err(repreview_required());
+    if let Some(approval) = confirmation {
+        approval.check_destination(ctx.cx, conn).await?;
     }
     let ddl = plan
         .effects

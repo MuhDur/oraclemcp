@@ -91,7 +91,7 @@ pub(super) struct VerifiedGrantReference {
 }
 
 impl VerifiedGrantReference {
-    fn approved_material(
+    pub(super) fn approved_material(
         &self,
         grants: &ExecGrantStore,
         binding: &ExecGrantBinding,
