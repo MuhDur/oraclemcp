@@ -11044,7 +11044,15 @@ async fn compile_object_inner(
                     before: stored.source(),
                     after: None,
                 },
-            );
+                Some(impact::SourceImpactCatalog {
+                    cx,
+                    conn,
+                    owner: &owner,
+                    name: &object_name,
+                    object_type: &object_type,
+                }),
+            )
+            .await;
         }
         proof.attach_compile_parse_binding(&mut preview);
         return Ok(preview);
@@ -12191,7 +12199,15 @@ async fn patch_source_inner(
                     ),
                     after: Some(&patched_ddl),
                 },
-            );
+                Some(impact::SourceImpactCatalog {
+                    cx,
+                    conn,
+                    owner: &owner,
+                    name: &object_name,
+                    object_type: &object_type,
+                }),
+            )
+            .await;
         }
         proof.attach_compile_parse_binding(&mut preview);
         return Ok((preview, preview_entry));
@@ -12668,7 +12684,15 @@ async fn create_or_replace_inner(
                     before: stored.source(),
                     after: Some(&source),
                 },
-            );
+                Some(impact::SourceImpactCatalog {
+                    cx,
+                    conn,
+                    owner: &object.owner,
+                    name: &object.name,
+                    object_type: &object.object_type,
+                }),
+            )
+            .await;
         }
         proof.attach_compile_parse_binding(&mut preview);
         return Ok(preview);

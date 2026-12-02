@@ -1270,7 +1270,17 @@ impl BoundImpact {
                         before: stored.source(),
                         after: (!matches!(action, ActionKind::CompileObject)).then_some(sql),
                     };
-                    display.effects = impact::compute_effects_impact(&change);
+                    display.effects = impact::compute_effects_impact(
+                        &change,
+                        Some(impact::SourceImpactCatalog {
+                            cx: context.cx,
+                            conn: context.conn,
+                            owner: &root.owner,
+                            name: &root.name,
+                            object_type: &root.object_type,
+                        }),
+                    )
+                    .await;
                     display.sast = impact::compute_sast_impact(change.after);
                     let effects = match &display.effects {
                         FieldStatus::Computed { value }

@@ -44,6 +44,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 mod catalog_impact;
+mod project_columns;
 mod sast_source;
 mod source_limits;
 
@@ -3205,9 +3206,10 @@ fn catalog_row_set(row_set: CatalogRowSetName) -> CatalogRowSet {
 }
 
 fn analyze_local_project(project_root: &str) -> Result<plsql_engine::AnalysisRun, ErrorEnvelope> {
-    source_limits::validate_project(Path::new(project_root))?;
+    let sql_columns = source_limits::validated_project_columns(Path::new(project_root))?;
     analyze_project(AnalysisRequest {
         project_root: PathBuf::from(project_root),
+        sql_columns,
         ..AnalysisRequest::default()
     })
     .map_err(|error| {
@@ -3250,11 +3252,18 @@ pub(crate) struct SourceSast {
 /// invocation closure. A non-clean run or closure, or a source in which the
 /// engine finds no routine, adds Unknown; it is never reported as no effect.
 pub(crate) fn analyze_source_impact(source: &str) -> Result<SourceImpactAnalysis, ErrorEnvelope> {
+    analyze_source_impact_with_columns(source, Default::default())
+}
+
+pub(crate) fn analyze_source_impact_with_columns(
+    source: &str,
+    sql_columns: plsql_engine::SqlColumnEvidence,
+) -> Result<SourceImpactAnalysis, ErrorEnvelope> {
     validate_engine_source(source)?;
     // Grammar-backed analysis recurses deeply. Previews reach this from
     // callers on default-sized stacks, so it gets the lane thread's stack
     // (oraclemcp-core lane.rs) regardless of where it is called from.
-    on_engine_stack(|| analyze_source_impact_on_stack(source))?
+    on_engine_stack(|| analyze_source_impact_on_stack(source, sql_columns))?
 }
 
 /// Share the existing parser stack boundary across source-proof consumers.
@@ -3274,7 +3283,10 @@ pub(crate) fn on_engine_stack<T: Send>(
     })
 }
 
-fn analyze_source_impact_on_stack(source: &str) -> Result<SourceImpactAnalysis, ErrorEnvelope> {
+fn analyze_source_impact_on_stack(
+    source: &str,
+    sql_columns: plsql_engine::SqlColumnEvidence,
+) -> Result<SourceImpactAnalysis, ErrorEnvelope> {
     let workspace_error = |_| {
         ErrorEnvelope::new(
             ErrorClass::Internal,
@@ -3285,6 +3297,7 @@ fn analyze_source_impact_on_stack(source: &str) -> Result<SourceImpactAnalysis, 
     std::fs::write(project.path().join("unit.sql"), source).map_err(workspace_error)?;
     let run = analyze_project(AnalysisRequest {
         project_root: project.path().to_owned(),
+        sql_columns,
         cache: plsql_engine::CacheConfig {
             enabled: false,
             ..Default::default()
@@ -3450,6 +3463,39 @@ fn sast_rules() -> Vec<Box<dyn Rule>> {
 mod tests {
     use super::*;
     use oraclemcp_guard::{DangerLevel, OperatingLevel};
+
+    #[test]
+    fn project_columns_bind_only_declared_names_in_the_served_dependency_graph() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::write(root.join("f.sql"), "CREATE FUNCTION app.f RETURN NUMBER IS n NUMBER; BEGIN SELECT amount INTO n FROM app.orders; RETURN n; END;").unwrap();
+        for (ddl, unknown) in [
+            ("CREATE TABLE app.orders (amount NUMBER)", false),
+            ("CREATE TABLE app.orders (other_col NUMBER)", true),
+            (
+                "CREATE TABLE app.orders AS SELECT amount FROM app.history",
+                true,
+            ),
+            (
+                "CREATE TABLE app.orders (amount NUMBER); CREATE TABLE app.orders (other_col NUMBER)",
+                true,
+            ),
+        ] {
+            std::fs::write(root.join("t.sql"), ddl).unwrap();
+            let report = run_analyze(AnalyzeArgs {
+                project_root: root.to_str().unwrap().to_owned(),
+            })
+            .unwrap();
+            let dependencies = report["ide"]["dependency_sample"].as_array().unwrap();
+            let from_f = |target: &str| {
+                dependencies
+                    .iter()
+                    .any(|e| e["from"] == "APP.F" && e["to"] == target)
+            };
+            assert!(from_f("APP.ORDERS"), "{dependencies:?}");
+            assert_eq!(from_f("EFFECT::Unknown"), unknown, "{ddl}");
+        }
+    }
 
     #[test]
     fn definition_sample_orders_duplicate_logical_ids_across_runs() {

@@ -606,6 +606,149 @@ pub(super) struct SourceChange<'a> {
     pub after: Option<&'a str>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SourceImpactCatalog<'a> {
+    pub cx: &'a Cx,
+    pub conn: &'a dyn OracleConnection,
+    pub owner: &'a str,
+    pub name: &'a str,
+    pub object_type: &'a str,
+}
+
+#[cfg(feature = "plsql-intelligence")]
+impl SourceImpactCatalog<'_> {
+    async fn columns(&self, source: &str) -> plsql_engine::SqlColumnEvidence {
+        use oraclemcp_db::{
+            CompileParseEffectOracle, OracleCatalogResolver, read_catalog_resolve_context,
+        };
+        use oraclemcp_guard::classifier::compile_static_sql_relations;
+        let empty = plsql_engine::SqlColumnEvidence::default();
+        let Ok(statements) = crate::mutation_closure::EngineMutationEffects.static_sql(source)
+        else {
+            return empty;
+        };
+        let mut names = Vec::new();
+        for sql in statements {
+            if let Ok(relations) = compile_static_sql_relations(&sql) {
+                for relation in relations {
+                    if !names.contains(&relation) {
+                        names.push(relation);
+                        if names.len() > oraclemcp_db::mutation_closure::MAX_MUTATION_SCOPES {
+                            return empty;
+                        }
+                    }
+                }
+            }
+        }
+        if names.is_empty() {
+            return empty;
+        }
+        let default_owner = if names.iter().any(|name| name.parts.len() == 1)
+            && self.single_definer(source).await
+        {
+            Some(self.owner)
+        } else {
+            None
+        };
+        names.retain(|name| {
+            name.db_link.is_none() && (name.parts.len() == 2 || default_owner.is_some())
+        });
+        if names.is_empty() {
+            return empty;
+        }
+        let Ok(mut context) = read_catalog_resolve_context(
+            self.cx,
+            self.conn,
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        else {
+            return empty;
+        };
+        let Ok(resolver) = OracleCatalogResolver::load_for_schema(
+            self.cx, self.conn, &names, &context, self.owner,
+        )
+        .await
+        else {
+            return empty;
+        };
+        context.current_schema = self.owner.to_owned();
+        let relations = names
+            .iter()
+            .filter_map(|name| {
+                let Resolution::Resolved(object) = resolver.resolve(name, &context) else {
+                    return None;
+                };
+                (matches!(
+                    object.kind,
+                    CatalogObjectKind::Table | CatalogObjectKind::View
+                ) && object.identity.object_id != 0
+                    && object.db_link.is_none())
+                .then_some((object.owner, object.name))
+            })
+            .collect();
+        crate::mutation_closure::sql_column_evidence(self.cx, self.conn, default_owner, relations)
+            .await
+    }
+
+    async fn single_definer(&self, source: &str) -> bool {
+        use oraclemcp_core::source_history::source_object_from_create_or_replace_sql;
+        use sqlparser::{
+            dialect::OracleDialect,
+            tokenizer::{Token, Tokenizer},
+        };
+        let Some(unit) = source_object_from_create_or_replace_sql(source) else {
+            return false;
+        };
+        if unit.name != self.name
+            || unit.object_type != self.object_type
+            || unit
+                .owner
+                .as_deref()
+                .is_some_and(|owner| owner != self.owner)
+        {
+            return false;
+        }
+        let Ok(tokens) = Tokenizer::new(&OracleDialect {}, source).tokenize() else {
+            return false;
+        };
+        let words: Vec<_> = tokens
+            .iter()
+            .filter(|t| !matches!(t, Token::Whitespace(_)))
+            .collect();
+        let keyword = |t: &Token, s: &str| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(s));
+        if words.iter().filter(|t| keyword(t, "CREATE")).count() != 1
+            || words
+                .windows(2)
+                .any(|w| keyword(w[0], "AUTHID") && !keyword(w[1], "DEFINER"))
+        {
+            return false;
+        }
+        // Bodies inherit their specification's AUTHID. A missing or ambiguous
+        // spec leaves unqualified names unresolved even on a known owner.
+        if matches!(self.object_type, "PACKAGE BODY" | "TYPE BODY") {
+            let rows = run_catalog_query(
+                self.cx,
+                self.conn,
+                CatalogQueryId::ClosureRoutineAuthid,
+                &[
+                    self.owner.into(),
+                    self.name.into(),
+                    OracleBind::Null,
+                    OracleBind::Null,
+                    2_i64.into(),
+                ],
+            )
+            .await;
+            return rows.is_ok_and(
+                |rows| matches!(rows.as_slice(), [row] if row.text("AUTHID") == Some("DEFINER")),
+            );
+        }
+        true
+    }
+}
+
 /// The stored unit a preview would replace or recompile, normalized exactly
 /// like a patched candidate so the engine compares like with like.
 pub(super) enum StoredUnit {
@@ -696,16 +839,25 @@ pub(super) async fn attach_ddl_source_impact(
             before: stored.source(),
             after: Some(sql),
         },
-    );
+        Some(SourceImpactCatalog {
+            cx,
+            conn,
+            owner: &object.owner,
+            name: &object.name,
+            object_type: &object.object_type,
+        }),
+    )
+    .await;
 }
 
 /// Attach the engine's effect and SAST facts for one source change. This is
 /// offline analysis of exact source text: nothing reaches Oracle, and the
 /// preview's gate and confirmation are untouched.
-pub(super) fn attach_source_impact(
+pub(super) async fn attach_source_impact(
     response: &mut Value,
     object_type: &str,
     change: &SourceChange<'_>,
+    catalog: Option<SourceImpactCatalog<'_>>,
 ) {
     let Some(fields) = response.as_object_mut() else {
         return;
@@ -715,7 +867,7 @@ pub(super) fn attach_source_impact(
         .and_then(|value| serde_json::from_value::<ImpactV1>(value.clone()).ok())
         .unwrap_or_default();
     if is_plsql_unit_type(object_type) {
-        impact.effects = compute_effects_impact(change);
+        impact.effects = compute_effects_impact(change, catalog).await;
         impact.sast = compute_sast_impact(change.after);
     } else {
         impact.effects = FieldStatus::NotApplicable {
@@ -731,9 +883,21 @@ pub(super) fn attach_source_impact(
 }
 
 /// W7 effect sets of the stored and the candidate unit, with their diff.
-pub(super) fn compute_effects_impact(change: &SourceChange<'_>) -> FieldStatus<Value> {
+pub(super) async fn compute_effects_impact(
+    change: &SourceChange<'_>,
+    catalog: Option<SourceImpactCatalog<'_>>,
+) -> FieldStatus<Value> {
     #[cfg(not(feature = "plsql-intelligence"))]
     {
+        if let Some(catalog) = catalog {
+            let _ = (
+                catalog.cx,
+                catalog.conn,
+                catalog.owner,
+                catalog.name,
+                catalog.object_type,
+            );
+        }
         if let StoredSource::Text(source) = change.before {
             let _ = (source, change.after);
         }
@@ -743,7 +907,19 @@ pub(super) fn compute_effects_impact(change: &SourceChange<'_>) -> FieldStatus<V
     }
     #[cfg(feature = "plsql-intelligence")]
     {
-        use crate::plsql_tools::analyze_source_impact;
+        let analyze = async |source: &str| {
+            use crate::plsql_tools::{analyze_source_impact, analyze_source_impact_with_columns};
+            let analysis = analyze_source_impact(source)?;
+            if !analysis.observations.is_empty()
+                && let Some(catalog) = catalog
+            {
+                let columns = catalog.columns(source).await;
+                if !columns.relations.is_empty() {
+                    return analyze_source_impact_with_columns(source, columns);
+                }
+            }
+            Ok(analysis)
+        };
         use std::collections::BTreeSet;
         let stored = match change.before {
             StoredSource::Text(source) => Some(source),
@@ -754,7 +930,7 @@ pub(super) fn compute_effects_impact(change: &SourceChange<'_>) -> FieldStatus<V
                 reason: NotApplicableReason::NoSource,
             };
         };
-        let after = match analyze_source_impact(after_source) {
+        let after = match analyze(after_source).await {
             Ok(after) => after,
             Err(error) => {
                 return FieldStatus::Unavailable {
@@ -780,6 +956,11 @@ pub(super) fn compute_effects_impact(change: &SourceChange<'_>) -> FieldStatus<V
                     .collect(),
             )
         };
+        // A recompile compares the same source. Use one catalog snapshot for both sides.
+        let before_report = match stored {
+            Some(source) if source != after_source => Some(analyze(source).await),
+            _ => None,
+        };
         let (before, before_status, before_unknown, added, removed) = match change.before {
             StoredSource::Absent => {
                 before_observations = json!([]);
@@ -791,38 +972,46 @@ pub(super) fn compute_effects_impact(change: &SourceChange<'_>) -> FieldStatus<V
                     Value::Array(Vec::new()),
                 )
             }
-            StoredSource::Text(source) => match analyze_source_impact(source) {
-                Ok(before) => {
-                    let before_set: BTreeSet<_> = before.effects.iter().collect();
-                    before_observations = json!(before.observations);
-                    (
-                        names(&before_set),
-                        "computed",
-                        json!(before.unknown_reasons),
-                        names(&after_set.difference(&before_set).copied().collect()),
-                        names(&before_set.difference(&after_set).copied().collect()),
-                    )
+            StoredSource::Text(_) => {
+                match before_report.as_ref().map_or(Ok(&after), Result::as_ref) {
+                    Ok(before) => {
+                        let before_set: BTreeSet<_> = before.effects.iter().collect();
+                        before_observations = json!(before.observations);
+                        (
+                            names(&before_set),
+                            "computed",
+                            json!(before.unknown_reasons),
+                            names(&after_set.difference(&before_set).copied().collect()),
+                            names(&before_set.difference(&after_set).copied().collect()),
+                        )
+                    }
+                    Err(_) => unknown_diff(),
                 }
-                Err(_) => unknown_diff(),
-            },
+            }
             // The diff needs both sides. Without the stored side it is
             // unknown, not "everything was added".
             StoredSource::Unavailable => unknown_diff(),
         };
-        FieldStatus::Computed {
-            value: json!({
-                "contract": "RoutineEffectsV1",
-                "before": before,
-                "before_status": before_status,
-                "after": names(&after_set),
-                "added": added,
-                "removed": removed,
-                "unknown_reasons": {"before": before_unknown, "after": after.unknown_reasons},
-                "observations": {"before": before_observations, "after": after.observations},
-                "engine_version": crate::plsql_tools::ENGINE_VERSION,
-                "ruleset_digest": hex_digest(&crate::plsql_tools::sast_ruleset_digest()),
-            }),
+        let mut value = json!({
+            "contract": "RoutineEffectsV1",
+            "before": before,
+            "before_status": before_status,
+            "after": names(&after_set),
+            "added": added,
+            "removed": removed,
+            "unknown_reasons": {"before": before_unknown, "after": after.unknown_reasons},
+            "engine_version": crate::plsql_tools::ENGINE_VERSION,
+            "ruleset_digest": hex_digest(&crate::plsql_tools::sast_ruleset_digest()),
+        });
+        if before_observations
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+            || !after.observations.is_empty()
+        {
+            value["observations"] =
+                json!({"before":before_observations, "after":after.observations});
         }
+        FieldStatus::Computed { value }
     }
 }
 
@@ -1892,6 +2081,8 @@ mod tests {
     #[derive(Default)]
     struct CountingConnection {
         calls: Mutex<Vec<String>>,
+        #[cfg(feature = "plsql-intelligence")]
+        source_column_access: Option<bool>,
     }
 
     #[async_trait::async_trait(?Send)]
@@ -1925,6 +2116,10 @@ mod tests {
             _binds: &[OracleBind],
         ) -> Result<Vec<OracleRow>, DbError> {
             self.calls.lock().expect("calls").push("query".to_owned());
+            #[cfg(feature = "plsql-intelligence")]
+            if let Some(access) = self.source_column_access {
+                return source_impact::catalog_rows(_sql, _binds, access);
+            }
             Ok(Vec::new())
         }
 
@@ -2400,6 +2595,130 @@ mod tests {
     mod source_impact {
         use super::*;
 
+        pub(super) fn catalog_rows(
+            sql: &str,
+            binds: &[OracleBind],
+            access: bool,
+        ) -> Result<Vec<OracleRow>, DbError> {
+            let row = |cells: &[(&str, &str, &str)]| OracleRow {
+                columns: cells
+                    .iter()
+                    .map(|(key, ty, value)| {
+                        (
+                            (*key).to_owned(),
+                            oraclemcp_db::OracleCell::new(*ty, Some((*value).to_owned())),
+                        )
+                    })
+                    .collect(),
+            };
+            if sql == CatalogQueryId::SessionContext.spec().sql {
+                return Ok(vec![row(&[
+                    ("SESSION_USER", "VARCHAR2", "REVIEWER"),
+                    ("CURRENT_SCHEMA", "VARCHAR2", "REVIEWER"),
+                    ("EDITION_NAME", "VARCHAR2", "ORA$BASE"),
+                ])]);
+            }
+            if sql == CatalogQueryId::SessionRoles.spec().sql {
+                return Ok(vec![]);
+            }
+            assert_eq!(binds.first(), Some(&OracleBind::from("APP")));
+            let Some(OracleBind::String(table)) = binds.get(1) else {
+                panic!("table bind expected")
+            };
+            if sql == CatalogQueryId::Objects.spec().sql {
+                return Ok(vec![row(&[
+                    ("OWNER", "VARCHAR2", "APP"),
+                    ("OBJECT_NAME", "VARCHAR2", table),
+                    ("OBJECT_TYPE", "VARCHAR2", "TABLE"),
+                    (
+                        "OBJECT_ID",
+                        "NUMBER",
+                        if table == "T" { "55" } else { "56" },
+                    ),
+                    ("STATUS", "VARCHAR2", "VALID"),
+                ])]);
+            }
+            if sql == CatalogQueryId::EffectRelationColumns.spec().sql {
+                if !access {
+                    return Err(DbError::Query("column catalog unavailable".into()));
+                }
+                return Ok(vec![row(&[
+                    ("OWNER", "VARCHAR2", "APP"),
+                    ("TABLE_NAME", "VARCHAR2", table),
+                    (
+                        "COLUMN_NAME",
+                        "VARCHAR2",
+                        if table == "T" { "ID" } else { "OTHER_ID" },
+                    ),
+                    ("COLUMN_ID", "NUMBER", "1"),
+                ])]);
+            }
+            panic!("unexpected source impact catalog query {sql}")
+        }
+
+        fn catalog_effects(before: &str, after: &str, access: bool) -> Value {
+            run_with_cx(|cx| async move {
+                let conn = CountingConnection {
+                    source_column_access: Some(access),
+                    ..Default::default()
+                };
+                let change = SourceChange {
+                    before: StoredSource::Text(before),
+                    after: Some(after),
+                };
+                let catalog = SourceImpactCatalog {
+                    cx: &cx,
+                    conn: &conn,
+                    owner: "APP",
+                    name: "F",
+                    object_type: "FUNCTION",
+                };
+                match compute_effects_impact(&change, Some(catalog)).await {
+                    FieldStatus::Computed { value } => value,
+                    other => panic!("missing effects {other:?}"),
+                }
+            })
+        }
+
+        #[test]
+        fn live_source_columns_preserve_the_effects_golden_and_unbound_observations() {
+            let golden: Value = serde_json::from_slice(
+                &std::fs::read(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../tests/golden/w4/impact/effects.json"),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(catalog_effects(READ_ONLY_FN, DML_FN, true), golden["value"]);
+            let different_table = DML_FN.replace("APP.T", "APP.U");
+            let report = catalog_effects(READ_ONLY_FN, &different_table, true);
+            assert_eq!(report["observations"]["before"], json!([]));
+            assert_eq!(report["observations"]["after"], unbound_id());
+            let unavailable = catalog_effects(READ_ONLY_FN, DML_FN, false);
+            for side in ["before", "after"] {
+                assert_eq!(unavailable["observations"][side], unbound_id());
+            }
+        }
+
+        #[test]
+        fn live_unqualified_source_columns_require_a_definer_for_each_side() {
+            let definer = READ_ONLY_FN.replace("FROM APP.T", "FROM T");
+            let invoker = definer.replace("NUMBER IS n", "NUMBER AUTHID CURRENT_USER IS n");
+            let report = catalog_effects(&invoker, &definer, true);
+            assert_eq!(report["observations"]["before"], unbound_id());
+            assert_eq!(report["observations"]["after"], json!([]));
+            let other = definer.replace("FUNCTION APP.F", "FUNCTION OTHER.F");
+            let report = catalog_effects(&definer, &other, true);
+            assert_eq!(report["observations"]["before"], json!([]));
+            assert_eq!(
+                report["observations"]["after"],
+                json!([{
+                    "kind": "unbound_sql_name", "routine": "OTHER.F", "identifier": "ID"
+                }])
+            );
+        }
+
         const READ_ONLY_FN: &str = "CREATE OR REPLACE FUNCTION APP.F RETURN NUMBER IS n NUMBER; BEGIN SELECT ID INTO n FROM APP.T WHERE ID = 1; RETURN n; END;";
         const DML_FN: &str = "CREATE OR REPLACE FUNCTION APP.F RETURN NUMBER IS n NUMBER; BEGIN SELECT ID INTO n FROM APP.T WHERE ID = 1; INSERT INTO APP.T (ID) VALUES (2); RETURN n; END;";
         const AUTONOMOUS_FN: &str = "CREATE OR REPLACE FUNCTION APP.F RETURN NUMBER IS PRAGMA AUTONOMOUS_TRANSACTION; n NUMBER; BEGIN SELECT ID INTO n FROM APP.T WHERE ID = 1; INSERT INTO APP.T (ID) VALUES (2); COMMIT; RETURN n; END;";
@@ -2408,7 +2727,9 @@ mod tests {
         const CLEAN_PROC: &str = "CREATE OR REPLACE PROCEDURE APP.P(s VARCHAR2) IS BEGIN DELETE FROM APP.T WHERE ID = s; END;";
 
         fn effects(before: StoredSource<'_>, after: Option<&str>) -> Value {
-            match compute_effects_impact(&SourceChange { before, after }) {
+            match run_with_cx(|_| async {
+                compute_effects_impact(&SourceChange { before, after }, None).await
+            }) {
                 FieldStatus::Computed { value } => value,
                 other => panic!("effects not computed: {other:?}"),
             }
@@ -2547,14 +2868,18 @@ mod tests {
             );
             // The stored side's finding is not reported for a clean candidate.
             let mut response = json!({"preview": true, "confirmation": {}});
-            attach_source_impact(
-                &mut response,
-                "PROCEDURE",
-                &SourceChange {
-                    before: StoredSource::Text(INJECTION_PROC),
-                    after: Some(CLEAN_PROC),
-                },
-            );
+            run_with_cx(|_| async {
+                attach_source_impact(
+                    &mut response,
+                    "PROCEDURE",
+                    &SourceChange {
+                        before: StoredSource::Text(INJECTION_PROC),
+                        after: Some(CLEAN_PROC),
+                    },
+                    None,
+                )
+                .await
+            });
             let sast = &response["impact"]["sast"];
             assert_eq!(sast["status"], "estimated", "{sast}");
             assert_eq!(sast["value"]["complete"], false, "{sast}");
@@ -2618,14 +2943,18 @@ mod tests {
         #[test]
         fn impact_non_plsql_unit_has_no_source_fields() {
             let mut response = json!({"preview": true, "confirmation": {}});
-            attach_source_impact(
-                &mut response,
-                "VIEW",
-                &SourceChange {
-                    before: StoredSource::Absent,
-                    after: Some("CREATE OR REPLACE VIEW APP.V AS SELECT 1 X FROM DUAL"),
-                },
-            );
+            run_with_cx(|_| async {
+                attach_source_impact(
+                    &mut response,
+                    "VIEW",
+                    &SourceChange {
+                        before: StoredSource::Absent,
+                        after: Some("CREATE OR REPLACE VIEW APP.V AS SELECT 1 X FROM DUAL"),
+                    },
+                    None,
+                )
+                .await
+            });
             for field in ["effects", "sast"] {
                 assert_eq!(response["impact"][field]["status"], "not_applicable");
                 assert_eq!(response["impact"][field]["reason"], "no_source");

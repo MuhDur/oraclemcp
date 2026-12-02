@@ -103,7 +103,9 @@ pub(super) fn validate_source(source: &str) -> Result<(), ErrorEnvelope> {
     Ok(())
 }
 
-pub(super) fn validate_project(project_root: &Path) -> Result<(), ErrorEnvelope> {
+pub(super) fn validated_project_columns(
+    project_root: &Path,
+) -> Result<plsql_engine::SqlColumnEvidence, ErrorEnvelope> {
     let manifest = plsql_project::ProjectManifest::load(project_root).map_err(|_| {
         ErrorEnvelope::new(
             ErrorClass::InvalidArguments,
@@ -116,6 +118,8 @@ pub(super) fn validate_project(project_root: &Path) -> Result<(), ErrorEnvelope>
             "cannot discover PL/SQL project sources",
         )
     })?;
+    let mut columns =
+        super::project_columns::ProjectColumns::new(manifest.default_schema.as_deref());
     let mut count = 0;
     let mut bytes = 0;
     for file in files
@@ -147,8 +151,9 @@ pub(super) fn validate_project(project_root: &Path) -> Result<(), ErrorEnvelope>
             return Err(refused("project exceeds 4194304 source bytes"));
         }
         validate_source(&source)?;
+        columns.observe(&source);
     }
-    Ok(())
+    Ok(columns.finish())
 }
 
 #[cfg(test)]
