@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use oraclemcp_core::ToolBody;
 use oraclemcp_core::custom_tools::PackageRunGate;
+use oraclemcp_core::doctor::CustomToolReason;
 use oraclemcp_db::OracleBind;
 use oraclemcp_error::{
     ClosureComponent, ClosureDriftReason, CustomToolQuarantine, ErrorClass, ErrorEnvelope,
@@ -137,6 +138,66 @@ fn package_digest(value: &impl serde::Serialize) -> [u8; 32] {
     Sha256::digest(serde_json::to_vec(value).expect("typed package facts serialize")).into()
 }
 
+#[derive(Debug)]
+struct ActivationFailure {
+    reason: CustomToolReason,
+    envelope: ErrorEnvelope,
+}
+
+impl From<ErrorEnvelope> for ActivationFailure {
+    fn from(envelope: ErrorEnvelope) -> Self {
+        Self {
+            reason: CustomToolReason::ClosureUnproven,
+            envelope,
+        }
+    }
+}
+
+impl OracleDispatcher {
+    /// Run the same bounded read-only activation proof as the serving dispatcher.
+    /// No descriptor is registered and the package wrapper is never called.
+    pub async fn diagnose_packages(
+        cx: &Cx,
+        conn: &dyn OracleConnection,
+        definitions: &[SignedPackageDefinition],
+        ceiling: OperatingLevel,
+        masked: bool,
+        strict: bool,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<oraclemcp_core::doctor::CustomToolFinding>, DbError> {
+        let budget = RequestBudget::from_call_timeout(cx.now(), timeout);
+        let limits = ConnectionLimitGuard::install(
+            cx,
+            conn,
+            None,
+            None,
+            budget.deadline(),
+            Some(budget.db_quota()),
+        )?;
+        let mut findings = Vec::new();
+        for signed in definitions {
+            let reason = if budget.enforce(cx).is_err() {
+                Some(CustomToolReason::ActivationBudgetExhausted)
+            } else {
+                Box::pin(prove_package_activation(
+                    cx, conn, signed, ceiling, masked, strict,
+                ))
+                .await
+                .err()
+                .map(|error| error.reason)
+            };
+            if let Some(reason) = reason {
+                findings.push(oraclemcp_core::doctor::CustomToolFinding::new(
+                    &signed.definition().name,
+                    reason,
+                ));
+            }
+        }
+        limits.restore()?;
+        Ok(findings)
+    }
+}
+
 impl OracleDispatcher {
     /// Pending definitions never enter a registry. This transition belongs to
     /// one pinned profile generation and publishes only completed live proofs.
@@ -245,6 +306,17 @@ impl OracleDispatcher {
     }
 }
 
+#[cfg(feature = "plsql-intelligence")]
+fn name_capture_failure(envelope: ErrorEnvelope) -> ActivationFailure {
+    // The name check returns PolicyDenied only for a positively observed collision.
+    let reason = if envelope.error_class == ErrorClass::PolicyDenied {
+        CustomToolReason::NameCapture
+    } else {
+        CustomToolReason::ClosureUnproven
+    };
+    ActivationFailure { reason, envelope }
+}
+
 async fn collect_package_plan(
     cx: &Cx,
     conn: &dyn OracleConnection,
@@ -253,15 +325,42 @@ async fn collect_package_plan(
     masked: bool,
     strict_security: bool,
 ) -> Result<PackageCallPlan, ErrorEnvelope> {
+    Box::pin(prove_package_activation(
+        cx,
+        conn,
+        signed,
+        max_level,
+        masked,
+        strict_security,
+    ))
+    .await
+    .map_err(|error| error.envelope)
+}
+
+async fn prove_package_activation(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    signed: &SignedPackageDefinition,
+    max_level: OperatingLevel,
+    masked: bool,
+    strict_security: bool,
+) -> Result<PackageCallPlan, ActivationFailure> {
     let def = signed.definition();
-    output::guard_masked_output(def, masked)?;
-    output::guard_backend_output(def, conn.backend())?;
+    output::guard_masked_output(def, masked).map_err(|envelope| ActivationFailure {
+        reason: CustomToolReason::MaskedOutput,
+        envelope,
+    })?;
+    output::guard_backend_output(def, conn.backend()).map_err(|envelope| ActivationFailure {
+        reason: CustomToolReason::OutputUnavailable,
+        envelope,
+    })?;
     #[cfg(not(feature = "plsql-intelligence"))]
     {
         let _ = (cx, conn, max_level, strict_security);
-        Err(package_unavailable(
-            "package-call activation requires the PL/SQL engine",
-        ))
+        Err(ActivationFailure {
+            reason: CustomToolReason::EngineUnavailable,
+            envelope: package_unavailable("package-call activation requires the PL/SQL engine"),
+        })
     }
     #[cfg(feature = "plsql-intelligence")]
     {
@@ -280,7 +379,9 @@ async fn collect_package_plan(
         )
         .await
         .map_err(|_| package_unknown("session visibility unreadable"))?;
-        check_package_name_capture(cx, conn, &context.current_schema, &routine.owner).await?;
+        check_package_name_capture(cx, conn, &context.current_schema, &routine.owner)
+            .await
+            .map_err(name_capture_failure)?;
         if def.output.dbms_output.enabled
             || def.args.iter().any(|arg| {
                 matches!(
@@ -292,7 +393,9 @@ async fn collect_package_plan(
                 )
             })
         {
-            check_package_name_capture(cx, conn, &context.current_schema, "SYS").await?;
+            check_package_name_capture(cx, conn, &context.current_schema, "SYS")
+                .await
+                .map_err(name_capture_failure)?;
         }
         let identities = run_catalog_query(
             cx,
@@ -309,21 +412,35 @@ async fn collect_package_plan(
         .await
         .map_err(|_| package_unknown("routine identity unreadable"))?;
         if identities.len() >= 33 {
-            return Err(package_unknown("routine identity projection truncated"));
+            return Err(package_unknown("routine identity projection truncated").into());
         }
         let selected: Vec<_> = identities
             .iter()
             .filter(|row| row.parse_i64("SUBPROGRAM_ID") == Some(i64::from(routine.subprogram_id)))
             .collect();
         let [identity] = selected.as_slice() else {
-            return Err(package_unknown("pinned subprogram is absent or ambiguous"));
+            return Err(ActivationFailure {
+                reason: if selected.is_empty() {
+                    CustomToolReason::UnresolvedOverload
+                } else {
+                    CustomToolReason::AmbiguousOverload
+                },
+                envelope: package_unknown("pinned subprogram is absent or ambiguous"),
+            });
         };
         if identity.text("OVERLOAD") != routine.overload.as_deref()
             || identity.text("AUTHID") != Some("DEFINER")
         {
-            return Err(package_unknown(
-                "overload or definer-rights identity differs",
-            ));
+            return Err(ActivationFailure {
+                reason: if identity.text("OVERLOAD") != routine.overload.as_deref() {
+                    CustomToolReason::UnresolvedOverload
+                } else if identity.text("AUTHID").is_none() {
+                    CustomToolReason::ClosureUnproven
+                } else {
+                    CustomToolReason::InvalidMember
+                },
+                envelope: package_unknown("overload or definer-rights identity differs"),
+            });
         }
         let rows = run_catalog_query(
             cx,
@@ -339,11 +456,11 @@ async fn collect_package_plan(
         .await
         .map_err(|_| package_unknown("argument metadata unreadable"))?;
         let wrapper = oraclemcp_core::package_call_wrapper(def, &rows).map_err(|error| match error {
-            oraclemcp_core::LoadError::OutputUnavailable { channel, .. } => package_unavailable(format!("CUSTOM_TOOL_OUTPUT_UNAVAILABLE: {channel} is outside the supported bounded executor"))
-                .with_next_step("Use explicit OUT parameters or a capped REF_CURSOR; implicit results remain unsupported"),
-            other => package_unknown(other),
+            oraclemcp_core::LoadError::OutputUnavailable { channel, .. } => ActivationFailure { reason: CustomToolReason::OutputUnavailable, envelope: package_unavailable(format!("CUSTOM_TOOL_OUTPUT_UNAVAILABLE: {channel} is outside the supported bounded executor"))
+                .with_next_step("Use explicit OUT parameters or a capped REF_CURSOR; implicit results remain unsupported") },
+            other => ActivationFailure::from(package_unknown(other)),
         })?;
-        let mut source = read_pinned_mutation_routine_source(
+        let source = read_pinned_mutation_routine_source(
             cx,
             conn,
             &routine.owner,
@@ -352,22 +469,51 @@ async fn collect_package_plan(
             Some(&routine.member),
             Some(routine.subprogram_id),
         )
-        .await
-        .map_err(package_unknown)?;
+        .await;
+        let mut source = match source {
+            Ok(source) => source,
+            Err(error) => {
+                use oraclemcp_guard::mutation_closure::MutationUnavailableReason::SourceUnavailable;
+                let invalid = error == SourceUnavailable && run_catalog_query(
+                    cx, conn, CatalogQueryId::ClosureMemberObject,
+                    &[routine.owner.as_str().into(), routine.package.as_str().into(),
+                      "PACKAGE BODY".into(), 2_i64.into()],
+                ).await.is_ok_and(|rows| {
+                    matches!(rows.as_slice(), [row] if row.text("STATUS") == Some("INVALID"))
+                });
+                let reason = if invalid {
+                    CustomToolReason::InvalidMember
+                } else {
+                    CustomToolReason::ClosureUnproven
+                };
+                return Err(ActivationFailure {
+                    reason,
+                    envelope: package_unknown(error),
+                });
+            }
+        };
         source.use_context = MutationRoutineUse::CustomToolCall;
         let proof = crate::mutation_closure::EngineMutationEffects
             .prove_package_call(cx, conn, &source, &def.args)
             .await
-            .map_err(package_unknown)?;
+            .map_err(|error| ActivationFailure {
+                reason: error.reason(),
+                envelope: package_unknown(error),
+            })?;
         if def.closure_sha256.as_deref() != Some(proof.proof.closure_fingerprint.as_str()) {
-            return Err(ErrorEnvelope::new(
-                ErrorClass::ForbiddenStatement,
-                format!(
-                    "CUSTOM_TOOL_CLOSURE_PIN_MISMATCH: observed closure_sha256={}",
-                    proof.proof.closure_fingerprint
-                ),
-            )
-            .with_statement_outcome(StatementOutcome::NotStarted));
+            return Err(ActivationFailure {
+                reason: CustomToolReason::ClosureHashMismatch {
+                    observed_sha256: proof.proof.closure_fingerprint.clone(),
+                },
+                envelope: ErrorEnvelope::new(
+                    ErrorClass::ForbiddenStatement,
+                    format!(
+                        "CUSTOM_TOOL_CLOSURE_PIN_MISMATCH: observed closure_sha256={}",
+                        proof.proof.closure_fingerprint
+                    ),
+                )
+                .with_statement_outcome(StatementOutcome::NotStarted),
+            });
         }
         let mut effects = proof.proof.effects.clone();
         if def.output.dbms_output.enabled {
@@ -386,11 +532,14 @@ async fn collect_package_plan(
             .and_then(OperatingLevel::parse)
             .map_or(derived, |floor| floor.max(derived));
         if required_level > max_level {
-            return Err(ErrorEnvelope::new(
-                ErrorClass::PolicyDenied,
-                "custom routine exceeds the profile ceiling",
-            )
-            .with_statement_outcome(StatementOutcome::NotStarted));
+            return Err(ActivationFailure {
+                reason: CustomToolReason::AboveMaxLevel,
+                envelope: ErrorEnvelope::new(
+                    ErrorClass::PolicyDenied,
+                    "custom routine exceeds the profile ceiling",
+                )
+                .with_statement_outcome(StatementOutcome::NotStarted),
+            });
         }
         let fresh = oraclemcp_db::read_catalog_resolve_context(
             cx,
@@ -401,11 +550,11 @@ async fn collect_package_plan(
         .await
         .map_err(|_| package_unknown("session visibility unreadable"))?;
         if fresh != context {
-            return Err(package_unknown(
-                "session visibility changed during activation",
-            ));
+            return Err(package_unknown("session visibility changed during activation").into());
         }
-        check_package_name_capture(cx, conn, &context.current_schema, &routine.owner).await?;
+        check_package_name_capture(cx, conn, &context.current_schema, &routine.owner)
+            .await
+            .map_err(name_capture_failure)?;
         let database = oraclemcp_db::read_closure_database_identity(cx, conn)
             .await
             .map_err(|_| package_unknown("database identity unreadable"))?;
@@ -422,9 +571,18 @@ async fn collect_package_plan(
             .await;
             let callback_level = closure.admit().map_err(package_unknown)?;
             if callback_level >= OperatingLevel::Ddl {
-                return Err(package_unknown(
-                    "implicit mutation introduces DDL/Admin into a DML call",
-                ));
+                return Err(ActivationFailure {
+                    reason: if callback_level == OperatingLevel::Ddl {
+                        CustomToolReason::MixedDmlDdl
+                    } else {
+                        CustomToolReason::RefusedEffect {
+                            effect: oraclemcp_guard::RoutineEffect::Admin,
+                        }
+                    },
+                    envelope: package_unknown(
+                        "implicit mutation introduces DDL/Admin into a DML call",
+                    ),
+                });
             }
             for mechanism in &closure.mechanisms {
                 effects = effects.union(&mechanism.effects);
@@ -442,7 +600,8 @@ async fn collect_package_plan(
             if context.connected_schema != routine.owner {
                 return Err(package_unknown(
                     "DDL definer differs from the connected trigger context",
-                ));
+                )
+                .into());
             }
             for sql in &proof.literal_sql {
                 let event = oraclemcp_guard::ddl_closure::ddl_event_for_statement(sql)
@@ -453,7 +612,8 @@ async fn collect_package_plan(
                 if owner.as_deref().is_some_and(|owner| owner != routine.owner) {
                     return Err(package_unknown(
                         "DDL target schema differs from the proven trigger context",
-                    ));
+                    )
+                    .into());
                 }
                 let closure = crate::ddl_closure::collect_ddl_effect_closure(
                     cx,
@@ -507,7 +667,8 @@ async fn collect_package_plan(
                     if !calls.is_empty() {
                         return Err(package_unknown(
                             "literal DDL contains an unproven runtime callback",
-                        ));
+                        )
+                        .into());
                     }
                 }
             }
@@ -580,9 +741,10 @@ async fn collect_package_plan(
         // currently exceed a passing source's ceiling. Retain this final check
         // for future effect-port expansion.
         if required_level > max_level {
-            return Err(package_unknown(
-                "implicit effects exceed the profile ceiling",
-            ));
+            return Err(ActivationFailure {
+                reason: CustomToolReason::AboveMaxLevel,
+                envelope: package_unknown("implicit effects exceed the profile ceiling"),
+            });
         }
         let facts_digest = package_digest(&(
             "custom-package-activation/v1",
@@ -859,7 +1021,7 @@ async fn recheck_package_plan(
     output::guard_masked_output(activated.signed.definition(), masked)?;
     output::guard_backend_output(activated.signed.definition(), conn.backend())?;
     facts.recheck(ctx.cx, conn, closure).await.map_err(refuse)?;
-    let checked = Box::pin(collect_package_plan(
+    let checked = Box::pin(prove_package_activation(
         ctx.cx,
         conn,
         &activated.signed,
@@ -869,16 +1031,14 @@ async fn recheck_package_plan(
     ))
     .await
     .map_err(|error| {
-        let (reason, component) = if error.message.starts_with("CUSTOM_TOOL_NAME_CAPTURE") {
-            (ClosureDriftReason::Stale, ClosureComponent::NameCapture)
-        } else if error
-            .message
-            .starts_with("CUSTOM_TOOL_CLOSURE_PIN_MISMATCH")
-        {
-            (ClosureDriftReason::Stale, ClosureComponent::Member)
-        } else {
-            // Includes typed callback/parse refusals from subordinate collectors.
-            (ClosureDriftReason::Unknown, ClosureComponent::ExecutionPlan)
+        let (reason, component) = match error.reason {
+            CustomToolReason::NameCapture => {
+                (ClosureDriftReason::Stale, ClosureComponent::NameCapture)
+            }
+            CustomToolReason::ClosureHashMismatch { .. } => {
+                (ClosureDriftReason::Stale, ClosureComponent::Member)
+            }
+            _ => (ClosureDriftReason::Unknown, ClosureComponent::ExecutionPlan),
         };
         refuse(CustomToolQuarantine { reason, component })
     })?;

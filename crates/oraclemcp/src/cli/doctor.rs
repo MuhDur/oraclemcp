@@ -84,6 +84,7 @@ mod tests {
                 wallet_error: None,
                 wallet_posture: None,
                 wallet_cert_expiry: None,
+                custom_tool_findings: Vec::new(),
                 ora_code: None,
             }],
             profile_caps: None,

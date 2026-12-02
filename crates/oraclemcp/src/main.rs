@@ -27,6 +27,8 @@ mod audit_evidence;
 mod audit_report;
 mod broker_diagnostics;
 mod broker_service;
+mod doctor_custom_tools;
+use oraclemcp_core::doctor::{CustomToolFinding, CustomToolReason};
 mod cli_audit_report;
 mod demo;
 mod discover;
@@ -385,6 +387,7 @@ struct CustomToolCatalogLoad {
 
 #[derive(Debug, Default)]
 struct CustomToolDefinitions {
+    findings: Vec<CustomToolFinding>,
     defs: Vec<CustomToolDef>,
     skipped: Vec<SkippedCustomTool>,
 }
@@ -924,6 +927,10 @@ fn read_custom_tool_defs_with_policy(
         let source = match std::fs::read_to_string(&path) {
             Ok(source) => source,
             Err(error) if !strict => {
+                loaded.findings.push(CustomToolFinding::new(
+                    &label,
+                    CustomToolReason::FileUnreadable,
+                ));
                 loaded.skipped.push(custom_tool_skip(
                     label,
                     format!("file could not be read: {error}"),
@@ -939,10 +946,15 @@ fn read_custom_tool_defs_with_policy(
         };
         match parse_tools_file(&source) {
             Ok(mut file_defs) => loaded.defs.append(&mut file_defs),
-            Err(error) if !strict => loaded.skipped.push(custom_tool_skip(
-                label,
-                format!("file is malformed: {error}"),
-            )),
+            Err(error) if !strict => {
+                loaded
+                    .findings
+                    .extend(doctor_custom_tools::invalid_file(&source, &label, &error));
+                loaded.skipped.push(custom_tool_skip(
+                    label,
+                    format!("file is malformed: {error}"),
+                ));
+            }
             Err(error) => {
                 return Err(custom_tool_error(format!(
                     "failed to parse custom tool file {}: {error}",
@@ -954,53 +966,19 @@ fn read_custom_tool_defs_with_policy(
     Ok(loaded)
 }
 
-fn doctor_skipped_custom_tools(profile: Option<&str>) -> Vec<SkippedCustomTool> {
-    let Some(dir) = custom_tools_dir() else {
-        return Vec::new();
-    };
-    let mut loaded = match read_custom_tool_defs_with_policy(&dir, false) {
-        Ok(loaded) => loaded,
-        Err(error) => return vec![custom_tool_skip("tools.d", error.message)],
-    };
-    let max_level = OracleMcpConfig::load(None)
-        .ok()
-        .and_then(|config| {
-            selected_config_profile(&config, profile)
-                .ok()
-                .flatten()
-                .map(|selected| oraclemcp_core::session_level_state(selected, false).max_level())
-        })
-        .unwrap_or(OperatingLevel::ReadOnly);
-    if let Err(error) = validate_custom_tool_names(&loaded.defs) {
-        loaded.skipped.push(custom_tool_skip(
-            "tools.d",
-            format!("catalog rejected: {}", error.message),
-        ));
-        return loaded.skipped;
-    }
-    // Load-time classification is deliberately text-local. Every loaded
-    // READ_ONLY Form-A tool must still pass the strict live semantic proof in
-    // `ReadOnlyCustomToolExecutor` before Oracle receives it.
-    let classifier = Classifier::engine_free_baseline(ClassifierConfig::new());
-    for definition in loaded.defs {
-        if let Err(error) = classify_at_load(&definition, &classifier, max_level) {
-            loaded
-                .skipped
-                .push(custom_tool_skip(definition.name, error.to_string()));
-        }
-    }
-    loaded.skipped
-}
-
-fn validate_custom_tool_names(defs: &[CustomToolDef]) -> Result<(), ErrorEnvelope> {
-    let reserved_names: HashSet<String> = registry::tool_registry()
+fn reserved_custom_tool_names() -> HashSet<String> {
+    registry::tool_registry()
         .tools
         .into_iter()
         .map(|tool| tool.name)
         .chain(std::iter::once(
             oraclemcp_core::CAPABILITIES_TOOL.to_owned(),
         ))
-        .collect();
+        .collect()
+}
+
+fn validate_custom_tool_names(defs: &[CustomToolDef]) -> Result<(), ErrorEnvelope> {
+    let reserved_names = reserved_custom_tool_names();
     let mut seen = HashSet::new();
     for def in defs {
         if !seen.insert(def.name.as_str()) {
@@ -1129,52 +1107,17 @@ fn load_custom_catalog_from_sources_with_policy(
     let mut loaded = Vec::with_capacity(definitions.defs.len());
     let mut pending = Vec::new();
     for def in definitions.defs {
-        if def.routine.is_some() {
-            let key = key.as_ref().ok_or_else(|| {
-                custom_tool_error(format!(
-                    "{CUSTOM_TOOLS_HMAC_KEY_ENV} is required for signed package-call definitions"
-                ))
-            })?;
-            let signed = oraclemcp_core::custom_tools::prepare_package_definition(&def, key)
-                .map_err(|error| {
-                    custom_tool_error(format!("failed to load custom tools: {error}"))
-                })?;
-            pending.push(signed);
-            continue;
-        }
-        let classified = if require_signed_tools {
-            let key = key.as_ref().ok_or_else(|| {
-                custom_tool_error(format!(
-                    "{CUSTOM_TOOLS_HMAC_KEY_ENV} is required when this profile requires signed custom tools"
-                ))
-            })?;
-            enforce_signature(&def, key, true)
-                .and_then(|()| classify_at_load(&def, &classifier, max_level))
-        } else if let Some(key) = key.as_ref() {
-            enforce_signature(&def, key, false)
-                .and_then(|()| classify_at_load(&def, &classifier, max_level))
-        } else {
-            classify_at_load(&def, &classifier, max_level)
-        };
-        match classified {
-            Ok(tool) => {
-                if tool.required_level > OperatingLevel::ReadOnly {
-                    let key = key.as_ref().ok_or_else(|| custom_tool_error(format!("{CUSTOM_TOOLS_HMAC_KEY_ENV} is required for write custom-tool definitions")))?;
-                    enforce_signature(&tool.def, key, true).map_err(|error| {
-                        custom_tool_error(format!("failed to load custom tools: {error}"))
-                    })?;
-                }
-                loaded.push(tool);
-            }
-            Err(error) if custom_tool_load_error_is_security_invariant(&error) => {
-                return Err(custom_tool_error(format!(
-                    "failed to load custom tools: {error}"
-                )));
-            }
-            Err(error) if strict => {
-                return Err(custom_tool_error(format!(
-                    "failed to load custom tools: {error}"
-                )));
+        match doctor_custom_tools::prepare_definition(
+            &def,
+            key.as_ref(),
+            require_signed_tools,
+            max_level,
+            &classifier,
+        ) {
+            Ok(doctor_custom_tools::Prepared::Inline(tool)) => loaded.push(tool),
+            Ok(doctor_custom_tools::Prepared::Package(package)) => pending.push(package),
+            Err(error) if strict || error.is_fatal() => {
+                return Err(error.into_startup_error());
             }
             Err(error) => definitions
                 .skipped
@@ -7914,8 +7857,9 @@ fn run_doctor_cmd(
     // Offline by default: profile metadata inspection does not resolve secrets
     // or open Oracle. --online is the explicit live-connect boundary.
     let audit_posture = doctor_audit_posture(profile.as_deref());
-    let profile_ctx = doctor_profile_context(profile.as_deref(), online);
-    let skipped_custom_tools = doctor_skipped_custom_tools(profile.as_deref());
+    let mut profile_ctx = doctor_profile_context(profile.as_deref(), online);
+    let custom_tool_findings =
+        doctor_custom_tools::inspect(profile.as_deref(), online, &mut profile_ctx);
     let state_layout = doctor_state_layout(doctor_audit_path_configured());
     let mut connection_error = profile_ctx.connection_error;
     let connect_detail_enabled = verbose || CONNECT_DETAIL_ENV.get().copied().unwrap_or(false);
@@ -7976,7 +7920,8 @@ fn run_doctor_cmd(
         audit_posture: Some(audit_posture),
         sensitive_values: profile_ctx.sensitive_values,
         credential_env_hint: profile_ctx.credential_env_hint,
-        skipped_custom_tools,
+        skipped_custom_tools: Vec::new(),
+        custom_tool_findings,
     };
     let mut report = block_on_connect(|cx| async move { run_doctor(&cx, &ctx).await });
     if fix {

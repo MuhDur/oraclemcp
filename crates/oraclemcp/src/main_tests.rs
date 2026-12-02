@@ -1881,6 +1881,7 @@ fn qa45_stateless_http_discovery_and_custom_execution_share_the_control_catalog(
                     edition_change_requests: false,
                     active_profile: Some("dev".to_owned()),
                     custom_catalog: oraclemcp_core::McpToolCatalogSnapshot {
+                        package_quarantines: Default::default(),
                         generation: 7,
                         tools: vec![descriptor].into(),
                     },
@@ -2194,6 +2195,7 @@ fn doctor_process_exit_code_matches_cli_contract() {
             wallet_error: None,
             wallet_posture: None,
             wallet_cert_expiry: None,
+            custom_tool_findings: Vec::new(),
             ora_code: None,
         }],
         profile_caps: None,

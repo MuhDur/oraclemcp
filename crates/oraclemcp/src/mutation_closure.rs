@@ -834,17 +834,53 @@ fn constant_policy_returns(
     Ok(returns)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PackageProofFailure {
+    Unavailable(Unknown),
+    RefusedEffect(RoutineEffect),
+    MixedDmlDdl,
+    UnresolvedOverload,
+    AmbiguousOverload,
+}
+
+impl From<Unknown> for PackageProofFailure {
+    fn from(reason: Unknown) -> Self {
+        Self::Unavailable(reason)
+    }
+}
+
+impl PackageProofFailure {
+    fn uncertainty(&self) -> Unknown {
+        match self {
+            Self::Unavailable(reason) => *reason,
+            Self::RefusedEffect(RoutineEffect::Admin) => Unknown::UnsupportedMechanism,
+            _ => Unknown::EffectProofUnavailable,
+        }
+    }
+
+    pub(crate) fn reason(&self) -> oraclemcp_core::doctor::CustomToolReason {
+        use oraclemcp_core::doctor::CustomToolReason as R;
+        match self {
+            Self::Unavailable(_) => R::ClosureUnproven,
+            Self::RefusedEffect(effect) => R::RefusedEffect { effect: *effect },
+            Self::MixedDmlDdl => R::MixedDmlDdl,
+            Self::UnresolvedOverload => R::UnresolvedOverload,
+            Self::AmbiguousOverload => R::AmbiguousOverload,
+        }
+    }
+}
+
 fn analyze(
     sources: &Sources,
 ) -> Result<(plsql_engine::AnalysisRun, plsql_engine::InvocationClosureV1), Unknown> {
-    let analysis = analyze_for_call(sources, None)?;
+    let analysis = analyze_for_call(sources, None).map_err(|error| error.uncertainty())?;
     Ok((analysis.run, analysis.closure))
 }
 
 fn analyze_for_call(
     sources: &Sources,
     arguments: Option<&[oraclemcp_core::PackageArgDef]>,
-) -> Result<AnalyzedRoutine, Unknown> {
+) -> Result<AnalyzedRoutine, PackageProofFailure> {
     crate::plsql_tools::on_engine_stack(|| analyze_for_call_on_stack(sources, arguments))
         .map_err(|_| Unknown::EffectProofUnavailable)?
 }
@@ -852,7 +888,7 @@ fn analyze_for_call(
 fn analyze_for_call_on_stack(
     sources: &Sources,
     arguments: Option<&[oraclemcp_core::PackageArgDef]>,
-) -> Result<AnalyzedRoutine, Unknown> {
+) -> Result<AnalyzedRoutine, PackageProofFailure> {
     let project = tempfile::tempdir().map_err(|_| Unknown::EffectProofUnavailable)?;
     let mut literals = Vec::new();
     for (index, source) in sources.members.iter().enumerate() {
@@ -881,7 +917,7 @@ fn analyze_for_call_on_stack(
         || !run.completeness.catalog_available
     {
         tracing::debug!(posture = ?run.completeness.posture, catalog = run.completeness.catalog_available, "routine engine analysis is incomplete");
-        return Err(Unknown::EffectProofUnavailable);
+        return Err(Unknown::EffectProofUnavailable.into());
     }
     let id = qualified_id(&sources.root);
     // InvocationIndex package units use PACKAGE.MEMBER, unlike standalone
@@ -894,7 +930,7 @@ fn analyze_for_call_on_stack(
             .iter()
             .any(|member| member.owner != sources.root.owner)
         {
-            return Err(Unknown::IdentityMismatch);
+            return Err(Unknown::IdentityMismatch.into());
         }
         let member = sources
             .root
@@ -907,7 +943,7 @@ fn analyze_for_call_on_stack(
             .get(&sources.root.name)
             .ok_or(Unknown::EffectProofUnavailable)?;
         if !package.has_spec || !package.has_body || !package.complete {
-            return Err(Unknown::EffectProofUnavailable);
+            return Err(Unknown::EffectProofUnavailable.into());
         }
         Some(format!("{}.{member}", sources.root.name))
     } else {
@@ -945,7 +981,11 @@ fn analyze_for_call_on_stack(
         .collect();
     let [unit] = selected.as_slice() else {
         tracing::debug!(root = id, candidates = selected.len(), units = ?run.invocation_index.units.iter().map(|(id, unit)| (id, unit.params.iter().map(|param| (&param.name, &param.type_text)).collect::<Vec<_>>())).collect::<Vec<_>>(), "routine invocation signature is not unique");
-        return Err(Unknown::EffectProofUnavailable);
+        return Err(if selected.is_empty() {
+            PackageProofFailure::UnresolvedOverload
+        } else {
+            PackageProofFailure::AmbiguousOverload
+        });
     };
     let closure = run
         .invocation_index
@@ -960,13 +1000,22 @@ fn analyze_for_call_on_stack(
             ..Default::default()
         });
     if !closure.clean || !closure.unknown_reasons.is_empty() || !closure.units.contains(&unit.id) {
+        if arguments.is_some() {
+            // Incomplete evidence can only refine a refusal. It never grants activation.
+            let effects = crate::plsql_tools::map_engine_effects(&closure.effects);
+            if let Err(failure @ PackageProofFailure::RefusedEffect(_)) =
+                package_effects_level(&effects)
+            {
+                return Err(failure);
+            }
+        }
         tracing::debug!(clean = closure.clean, reasons = ?closure.unknown_reasons, "routine invocation closure is incomplete");
-        return Err(Unknown::EffectProofUnavailable);
+        return Err(Unknown::EffectProofUnavailable.into());
     }
     if sources.root.use_context == MutationRoutineUse::VpdPolicy
         && constant_policy_returns(&qualified_source(&sources.root)?, &unit.statements)? == 0
     {
-        return Err(Unknown::EffectProofUnavailable);
+        return Err(Unknown::EffectProofUnavailable.into());
     }
     Ok(AnalyzedRoutine {
         run,
@@ -1018,7 +1067,7 @@ impl EngineMutationEffects {
         conn: &dyn OracleConnection,
         source: &MutationRoutineSource,
         arguments: &[oraclemcp_core::PackageArgDef],
-    ) -> Result<PackageCallEffects, Unknown> {
+    ) -> Result<PackageCallEffects, PackageProofFailure> {
         let identity = read_closure_database_identity(cx, conn)
             .await
             .map_err(|_| Unknown::CatalogUnreadable)?;
@@ -1046,7 +1095,7 @@ impl EngineMutationEffects {
                 edges = run.dep_graph.edges.len(),
                 "package DML has no attested mutation target"
             );
-            return Err(Unknown::EffectProofUnavailable);
+            return Err(Unknown::EffectProofUnavailable.into());
         }
         let mut literal_sql = Vec::new();
         let mut static_sql = Vec::new();
@@ -1069,10 +1118,10 @@ impl EngineMutationEffects {
                 .iter()
                 .any(|sql| oraclemcp_guard::semantic_read_plan_checked(sql).is_err())
         {
-            return Err(Unknown::UnsupportedMechanism);
+            return Err(Unknown::UnsupportedMechanism.into());
         }
         if has(RoutineEffect::Ddl) && literal_sql.is_empty() {
-            return Err(Unknown::EffectProofUnavailable);
+            return Err(Unknown::EffectProofUnavailable.into());
         }
         let current = load_sources(cx, conn, source).await?;
         if encoded(&sources.members) != encoded(&current.members)
@@ -1084,7 +1133,7 @@ impl EngineMutationEffects {
                 .map_err(|_| Unknown::CatalogUnreadable)?
                 != identity
         {
-            return Err(Unknown::EffectSourceMismatch);
+            return Err(Unknown::EffectSourceMismatch.into());
         }
         let fingerprint = source_fingerprint(
             (
@@ -1146,17 +1195,25 @@ impl EngineMutationEffects {
 
 fn package_effects_level(
     effects: &oraclemcp_guard::RoutineEffectsV1,
-) -> Result<oraclemcp_guard::OperatingLevel, Unknown> {
+) -> Result<oraclemcp_guard::OperatingLevel, PackageProofFailure> {
     let level = oraclemcp_guard::admit(effects, oraclemcp_guard::AdmissionContext::CustomToolCall)
-        .map_err(|_| Unknown::EffectProofUnavailable)?;
+        .map_err(|error| match error {
+            oraclemcp_guard::EffectRefusal::AlwaysRefused(effect)
+            | oraclemcp_guard::EffectRefusal::DdlTriggerEffect(effect) => {
+                PackageProofFailure::RefusedEffect(effect)
+            }
+            oraclemcp_guard::EffectRefusal::ImpactReportNotExecutable => {
+                Unknown::EffectProofUnavailable.into()
+            }
+        })?;
     let has = |wanted| effects.iter().any(|effect| effect == wanted);
-    if has(RoutineEffect::Dml) && (has(RoutineEffect::Ddl) || has(RoutineEffect::Admin)) {
-        return Err(Unknown::EffectProofUnavailable);
+    if has(RoutineEffect::Dml) && has(RoutineEffect::Ddl) {
+        return Err(PackageProofFailure::MixedDmlDdl);
     }
     // Administrative SQL has no exact object/event projection in this port.
     // In particular, its implicit commit must never be treated as DML rollback.
     if has(RoutineEffect::Admin) {
-        return Err(Unknown::UnsupportedMechanism);
+        return Err(PackageProofFailure::RefusedEffect(RoutineEffect::Admin));
     }
     Ok(level)
 }

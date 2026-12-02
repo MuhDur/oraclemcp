@@ -51,6 +51,8 @@ fn dependency(owner: &str, name: &str, kind: &str, id: &str) -> OracleRow {
 #[derive(Default)]
 struct Fixture {
     change: Mutex<Change>,
+    duplicate_subprogram: bool,
+    schema_capture: bool,
     calls: AtomicUsize,
     next_member_read: Mutex<Option<Arc<asupersync::sync::Barrier>>>,
 }
@@ -144,14 +146,22 @@ impl OracleConnection for Wire {
                     ),
                 ])]
             }
-            CatalogQueryId::ClosureRoutineAuthid => vec![row(&[
-                ("AUTHID", Some("DEFINER")),
-                (
-                    "SUBPROGRAM_ID",
-                    Some(if bind(2) == "INC" { "1" } else { "0" }),
-                ),
-                ("OVERLOAD", None),
-            ])],
+            CatalogQueryId::Objects if self.0.schema_capture && bind(1) == "APP" => {
+                vec![row(&[("OBJECT_NAME", Some("APP"))])]
+            }
+            CatalogQueryId::ClosureRoutineAuthid => {
+                vec![
+                    row(&[
+                        ("AUTHID", Some("DEFINER")),
+                        (
+                            "SUBPROGRAM_ID",
+                            Some(if bind(2) == "INC" { "1" } else { "0" }),
+                        ),
+                        ("OVERLOAD", None),
+                    ]);
+                    if self.0.duplicate_subprogram { 2 } else { 1 }
+                ]
+            }
             CatalogQueryId::ClosureCompilerSettings => vec![row(&[
                 ("PLSQL_OPTIMIZE_LEVEL", Some("2")),
                 ("PLSQL_CODE_TYPE", Some("INTERPRETED")),
@@ -593,6 +603,156 @@ fn recheck_invalid_member_quarantines() {
         },
     ));
 }
+
+async fn diagnose_one(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    definition: &SignedPackageDefinition,
+    ceiling: OperatingLevel,
+    masked: bool,
+    strict: bool,
+    timeout: Option<Duration>,
+) -> Option<CustomToolReason> {
+    OracleDispatcher::diagnose_packages(
+        cx,
+        conn,
+        std::slice::from_ref(definition),
+        ceiling,
+        masked,
+        strict,
+        timeout,
+    )
+    .await
+    .unwrap()
+    .pop()
+    .map(|finding| finding.reason)
+}
+
+#[test]
+fn doctor_uses_served_activation_proof_without_calling_the_member() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let signed = signed_definition();
+        let key = HmacSha256Key::new(b"package-call-test-key-01234567890".to_vec()).unwrap();
+        let sign = |def: &mut oraclemcp_core::CustomToolDef| {
+            def.signature = Some(oraclemcp_core::sign(def, &key));
+            oraclemcp_core::prepare_package_definition(def, &key).unwrap()
+        };
+        let mut missing = signed.definition().clone();
+        missing.routine.as_mut().unwrap().subprogram_id = 100;
+        let missing = sign(&mut missing);
+        for (def, change, ambiguous, capture, masked, expected) in [
+            (
+                &signed,
+                Change::Invalid,
+                false,
+                false,
+                false,
+                CustomToolReason::InvalidMember,
+            ),
+            (
+                &signed,
+                Change::Denied,
+                false,
+                false,
+                false,
+                CustomToolReason::ClosureUnproven,
+            ),
+            (
+                &signed,
+                Change::None,
+                true,
+                false,
+                false,
+                CustomToolReason::AmbiguousOverload,
+            ),
+            (
+                &missing,
+                Change::None,
+                false,
+                false,
+                false,
+                CustomToolReason::UnresolvedOverload,
+            ),
+            (
+                &signed,
+                Change::None,
+                false,
+                true,
+                false,
+                CustomToolReason::NameCapture,
+            ),
+            (
+                &signed,
+                Change::None,
+                false,
+                false,
+                true,
+                CustomToolReason::MaskedOutput,
+            ),
+        ] {
+            let fixture = Arc::new(Fixture {
+                change: Mutex::new(change),
+                duplicate_subprogram: ambiguous,
+                schema_capture: capture,
+                ..Default::default()
+            });
+            let actual = diagnose_one(
+                &cx,
+                &Wire(fixture.clone()),
+                def,
+                OperatingLevel::Admin,
+                masked,
+                false,
+                None,
+            )
+            .await;
+            assert_eq!(actual, Some(expected));
+            assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+        }
+        let a = Activated::with_declared_level(&cx, Some(OperatingLevel::Ddl)).await;
+        let wire = Wire(a.fixture.clone());
+        let pin = diagnose_one(
+            &cx,
+            &wire,
+            &signed,
+            OperatingLevel::Admin,
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pin,
+            CustomToolReason::ClosureHashMismatch {
+                observed_sha256: a.hash.clone()
+            }
+        );
+        let mut high = signed.definition().clone();
+        high.closure_sha256 = Some(a.hash);
+        high.declared_level = Some("DDL".into());
+        let high = sign(&mut high);
+        assert_eq!(
+            diagnose_one(
+                &cx,
+                &wire,
+                &high,
+                OperatingLevel::ReadWrite,
+                false,
+                false,
+                None
+            )
+            .await,
+            Some(CustomToolReason::AboveMaxLevel)
+        );
+        assert_eq!(
+            diagnose_one(&cx, &wire, &high, OperatingLevel::Ddl, false, false, None).await,
+            None
+        );
+        assert_eq!(a.fixture.calls.load(Ordering::SeqCst), 0);
+    });
+}
 #[test]
 fn recheck_stale_source_hash_quarantines() {
     run(check_drift(
@@ -896,6 +1056,14 @@ fn quarantined_tool_hidden_and_refused() {
             json!({"name":"app_increment","arguments":{"x":41}}),
         )
     };
+    let current_gate = || {
+        request(
+            "tools/call",
+            json!({"name":"oracle_capabilities","arguments":{"detail_level":"compact"}}),
+        )["result"]["structuredContent"]["package_quarantines"]
+            .clone()
+    };
+    assert_eq!(current_gate(), json!({"app_increment":null}));
     assert!(listed());
     assert!(server.drain_server_notifications("stream").is_empty());
     *a.fixture.change.lock().unwrap() = Change::Source;
@@ -909,6 +1077,10 @@ fn quarantined_tool_hidden_and_refused() {
     assert_eq!(
         notifications[0]["method"],
         "notifications/tools/list_changed"
+    );
+    assert_eq!(
+        current_gate(),
+        json!({"app_increment":refused["result"]["structuredContent"]["custom_tool_quarantine"]})
     );
     assert!(!listed());
     *a.fixture.change.lock().unwrap() = Change::None;

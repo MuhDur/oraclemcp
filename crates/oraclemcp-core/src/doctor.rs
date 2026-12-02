@@ -44,6 +44,8 @@ use crate::capabilities::SkippedCustomTool;
 use crate::service_app::ServiceAppDoctorSnapshot;
 
 mod auth;
+mod custom_tools;
+pub use custom_tools::{CustomToolFinding, CustomToolReason};
 #[cfg(test)]
 mod iam_token_tests;
 #[cfg(test)]
@@ -119,6 +121,9 @@ pub struct CheckResult {
     /// already expired.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wallet_cert_expiry: Option<DoctorWalletCertExpiry>,
+    /// Findings for individual operator-defined tools.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_tool_findings: Vec<CustomToolFinding>,
     /// Parsed Oracle error code, when a check failed because Oracle returned ORA-NNNNN.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ora_code: Option<i32>,
@@ -137,6 +142,7 @@ impl CheckResult {
             wallet_error: None,
             wallet_posture: None,
             wallet_cert_expiry: None,
+            custom_tool_findings: Vec::new(),
             ora_code: None,
         }
     }
@@ -491,6 +497,8 @@ pub struct DoctorContext<'a> {
     /// advertised or executable; signature failures are not represented here
     /// because they still fail startup.
     pub skipped_custom_tools: Vec<SkippedCustomTool>,
+    /// Load, activation and quarantine observations for the selected profile.
+    pub custom_tool_findings: Vec<CustomToolFinding>,
 }
 
 /// The full diagnostic report.
@@ -3183,7 +3191,7 @@ fn check_classifier_selftest() -> CheckResult {
 }
 
 fn check_virtual_tools(ctx: &DoctorContext<'_>) -> CheckResult {
-    if ctx.skipped_custom_tools.is_empty() {
+    if ctx.skipped_custom_tools.is_empty() && ctx.custom_tool_findings.is_empty() {
         return CheckResult::new(
             9,
             "Virtual tools",
@@ -3191,21 +3199,31 @@ fn check_virtual_tools(ctx: &DoctorContext<'_>) -> CheckResult {
             "custom tool descriptors and signing policy are available; the binary loads tools.d at startup",
         );
     }
-    let detail = ctx
+    let mut details: Vec<_> = ctx
         .skipped_custom_tools
         .iter()
-        .map(|skipped| format!("{}: {}", skipped.name, skipped.reason))
-        .collect::<Vec<_>>()
-        .join("; ");
-    CheckResult::new(
-        9,
-        "Virtual tools",
-        CheckStatus::Warn,
-        format!(
-            "{} custom tool definition(s) were skipped and are not available: {detail}",
-            ctx.skipped_custom_tools.len()
-        ),
-    )
+        .map(|skipped| format!("{}: {} (not available)", skipped.name, skipped.reason))
+        .collect();
+    details.extend(
+        ctx.custom_tool_findings
+            .iter()
+            .map(CustomToolFinding::detail),
+    );
+    let status = if ctx.skipped_custom_tools.is_empty()
+        && ctx
+            .custom_tool_findings
+            .iter()
+            .all(|f| matches!(f.reason, CustomToolReason::LastRecordedQuarantine { .. }))
+    {
+        CheckStatus::Pass
+    } else {
+        CheckStatus::Warn
+    };
+    let mut check = CheckResult::new(9, "Virtual tools", status, details.join("\n"));
+    check
+        .custom_tool_findings
+        .clone_from(&ctx.custom_tool_findings);
+    check
 }
 
 /// Check 10 — DBA-suite privilege/feature preflight (bead C9, **report-only**).

@@ -183,6 +183,11 @@ pub struct CapabilitiesReport {
     /// configuration-quality definition was skipped.
     #[serde(default)]
     pub skipped_custom_tools: Vec<SkippedCustomTool>,
+    /// Current profile-scoped package tombstones. An absent field means the
+    /// serving dispatcher did not supply a snapshot. A null value is an observed clear gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_quarantines:
+        Option<std::collections::BTreeMap<String, Option<oraclemcp_error::CustomToolQuarantine>>>,
 }
 
 impl CapabilitiesReport {
@@ -223,6 +228,7 @@ impl CapabilitiesReport {
             privileges: None,
             cloud: None,
             skipped_custom_tools: Vec::new(),
+            package_quarantines: None,
         }
     }
 

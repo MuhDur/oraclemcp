@@ -383,6 +383,9 @@ pub struct McpToolCatalogSnapshot {
     /// by dispatch for this generation. SQL bodies and other operator secrets
     /// never cross the discovery boundary.
     pub tools: Arc<[ToolDescriptor]>,
+    /// One entry per verified package gate, scoped to this lane's active profile.
+    pub package_quarantines:
+        std::collections::BTreeMap<String, Option<oraclemcp_error::CustomToolQuarantine>>,
 }
 
 /// Calling-lane MCP surface state used to narrow discovery responses.
@@ -1453,6 +1456,7 @@ impl OracleMcpServer {
         let mut report = (*self.capabilities).clone();
         if let Some(surface) = surface {
             report.tools = self.visible_tool_descriptors(surface);
+            report.package_quarantines = Some(surface.custom_catalog.package_quarantines.clone());
             report.operating_level = OperatingLevelReport {
                 current: surface.current_level,
                 max: surface.effective_ceiling,

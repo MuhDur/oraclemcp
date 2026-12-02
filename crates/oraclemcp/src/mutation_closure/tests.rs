@@ -124,6 +124,119 @@ fn custom_output_engine_closure(source: &str) -> plsql_engine::InvocationClosure
 }
 
 #[test]
+fn documented_package_members_have_their_advertised_effects() {
+    use oraclemcp_guard::OperatingLevel;
+    let docs = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/configuration.md"),
+    )
+    .unwrap();
+    let section = docs
+        .split_once("## Signed package tools in tools.d")
+        .unwrap()
+        .1
+        .split("\n## ")
+        .next()
+        .unwrap();
+    let block = |language| {
+        section
+            .split_once(language)
+            .unwrap()
+            .1
+            .split_once("\n```")
+            .unwrap()
+            .0
+    };
+    let units: Vec<_> = block("```sql\n")
+        .split("\n/")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(units.len(), 2);
+    let defs = oraclemcp_core::parse_tools_file(block("```toml\n")).unwrap();
+    assert_eq!(defs.len(), 6);
+    let expected = [
+        RoutineEffect::ReadDb,
+        RoutineEffect::Dml,
+        RoutineEffect::Ddl,
+        RoutineEffect::TxnControl,
+        RoutineEffect::Autonomous,
+        RoutineEffect::DynamicSql,
+    ];
+    for (def, effect) in defs.iter().zip(expected) {
+        let r = def.routine.as_ref().unwrap();
+        let member = |i: usize, object_type: &str| {
+            let text = units[i].strip_prefix("CREATE OR REPLACE ").unwrap();
+            MutationRoutineSource {
+                use_context: MutationRoutineUse::CustomToolCall,
+                owner: r.owner.clone(),
+                name: r.package.clone(),
+                object_type: object_type.into(),
+                member: (i == 1).then(|| r.member.clone()),
+                subprogram_id: (i == 1).then_some(r.subprogram_id),
+                object_id: i as u64 + 1,
+                last_ddl_time: "2026-01-01T00:00:00".into(),
+                compiler_settings: Default::default(),
+                expression_columns: Default::default(),
+                expression_storage_type: None,
+                source: text.into(),
+                source_sha256: digest(text.as_bytes()),
+                source_line_count: text.lines().count(),
+            }
+        };
+        let root = member(1, "PACKAGE BODY");
+        let dependency = Dependency {
+            from_owner: r.owner.clone(),
+            from_name: r.package.clone(),
+            from_type: "PACKAGE BODY".into(),
+            owner: r.owner.clone(),
+            name: "ENTRIES".into(),
+            object_type: "TABLE".into(),
+            object_id: 3,
+            last_ddl_time: root.last_ddl_time.clone(),
+            dependency_type: "HARD".into(),
+            synonym_chain: vec![],
+        };
+        let columns = plsql_engine::SqlColumnEvidence {
+            default_owner: Some(r.owner.clone()),
+            relations: BTreeMap::from([(
+                r.owner.clone(),
+                BTreeMap::from([(
+                    "ENTRIES".into(),
+                    plsql_engine::SqlRelationColumns {
+                        visible: BTreeSet::from(["ID".into()]),
+                        invisible: Default::default(),
+                    },
+                )]),
+            )]),
+        };
+        let sources = Sources {
+            root: root.clone(),
+            members: vec![root, member(0, "PACKAGE")],
+            dependencies: vec![dependency],
+            sql_columns: columns,
+            bodyless_specs: vec![],
+            synthetic: false,
+        };
+        let actual = analyze_for_call(&sources, Some(&def.args)).and_then(|analysis| {
+            let effects = crate::plsql_tools::map_engine_effects(&analysis.closure.effects);
+            assert!(
+                effects.iter().any(|e| e == effect),
+                "{}: {effects:?}",
+                def.name
+            );
+            package_effects_level(&effects)
+        });
+        let result = match effect {
+            RoutineEffect::ReadDb => Ok(OperatingLevel::ReadOnly),
+            RoutineEffect::Dml => Ok(OperatingLevel::ReadWrite),
+            RoutineEffect::Ddl => Ok(OperatingLevel::Ddl),
+            effect => Err(PackageProofFailure::RefusedEffect(effect)),
+        };
+        assert_eq!(actual, result, "{}", def.name);
+    }
+}
+
+#[test]
 fn custom_output_cursor_and_logging_source_effects_are_complete() {
     let mut failures = Vec::new();
     for source in [
@@ -520,6 +633,7 @@ async fn check_bare_sql_effect(
         Box::pin(EngineMutationEffects.prove_package_call(cx, conn, &source, &[]))
             .await
             .map(|p| p.proof)
+            .map_err(|error| error.uncertainty())
     } else {
         Box::pin(EngineMutationEffects.prove_source(cx, conn, &source)).await
     };

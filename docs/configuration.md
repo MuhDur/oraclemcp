@@ -501,6 +501,132 @@ fields by name in `redacted_fields`.
 
 ---
 
+## Signed package tools in tools.d
+
+Put these six definitions in `tools.d/workshop.toml` under
+`~/.config/oraclemcp`, or set `ORACLEMCP_TOOLS_DIR` to the directory that
+contains the file. They describe the synthetic definer-rights package
+`WORKSHOP.DEMO_API`. Each member has a distinct dictionary subprogram ID.
+Look up the IDs, overloads and argument positions for your installed package
+in `ALL_PROCEDURES` and `ALL_ARGUMENTS` before using its definitions.
+
+| Member | Work done by the example member | Activation |
+| --- | --- | --- |
+| `READ_ENTRY` | Reads entry 1 from `WORKSHOP.ENTRIES` into one NUMBER slot. | ReadDb requires READ_ONLY. A masked profile refuses the output channel. |
+| `ADD_ENTRY` | Inserts one bound entry ID. | Dml requires READ_WRITE. The normal preview, confirmation and rollback policy applies. |
+| `MAKE_ARCHIVE` | Creates `WORKSHOP.ARCHIVE` using one fixed literal DDL statement. | Ddl requires DDL and a proven target and trigger closure. |
+| `FINISH_BATCH` | Commits a transaction. | TxnControl is refused even when signed. |
+| `INDEPENDENT_NOTE` | Declares an autonomous transaction. | Autonomous is refused even when signed. |
+| `VARIABLE_QUERY` | Executes a query assembled in a local variable. | DynamicSql is refused when the complete SQL cannot be proven. |
+
+The synthetic schema has an `ENTRIES` table with one NUMBER primary key, `ID`.
+These definitions refer to the following package.
+
+```sql
+CREATE OR REPLACE PACKAGE WORKSHOP.DEMO_API AUTHID DEFINER AS
+  FUNCTION READ_ENTRY RETURN NUMBER;
+  PROCEDURE ADD_ENTRY(P_ID NUMBER);
+  PROCEDURE MAKE_ARCHIVE;
+  PROCEDURE FINISH_BATCH;
+  PROCEDURE INDEPENDENT_NOTE;
+  PROCEDURE VARIABLE_QUERY;
+END DEMO_API;
+/
+CREATE OR REPLACE PACKAGE BODY WORKSHOP.DEMO_API AS
+  FUNCTION READ_ENTRY RETURN NUMBER IS n NUMBER;
+  BEGIN SELECT ID INTO n FROM WORKSHOP.ENTRIES WHERE ID = 1; RETURN n; END;
+  PROCEDURE ADD_ENTRY(P_ID NUMBER) IS
+  BEGIN INSERT INTO WORKSHOP.ENTRIES (ID) VALUES (P_ID); END;
+  PROCEDURE MAKE_ARCHIVE IS
+  BEGIN EXECUTE IMMEDIATE 'CREATE TABLE WORKSHOP.ARCHIVE (ID NUMBER)'; END;
+  PROCEDURE FINISH_BATCH IS BEGIN COMMIT; END;
+  PROCEDURE INDEPENDENT_NOTE IS PRAGMA AUTONOMOUS_TRANSACTION;
+  BEGIN NULL; END;
+  PROCEDURE VARIABLE_QUERY IS
+    stmt VARCHAR2(100) := 'SELECT COUNT(*) FROM WORKSHOP.ENTRIES';
+    n NUMBER;
+  BEGIN EXECUTE IMMEDIATE stmt INTO n; END;
+END DEMO_API;
+/
+```
+
+The initial zero pins below allow signing and loading into the **pending**
+catalogue. Oracle-specific closure fingerprints bind source, dependencies and
+database identity. To obtain a pin, sign the initial definition, run the
+online check on the intended profile and review the reported
+`observed_sha256` against the package and dependencies you intend to trust.
+Replace the pin and sign again. An effect refusal requires changing the
+routine itself. A new pin cannot authorize a refused effect.
+
+```toml
+[[tool]]
+name = "workshop_read"
+description = "Read entry 1 from the workshop register."
+routine = { owner = "WORKSHOP", package = "DEMO_API", member = "READ_ENTRY", subprogram_id = 1 }
+closure_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+declared_level = "READ_ONLY"
+args = [{ direction = "RETURN", oracle_type = "NUMBER", bind_name = "entry_id" }]
+output = { scalar = true }
+
+[[tool]]
+name = "workshop_add"
+description = "Insert one entry ID."
+routine = { owner = "WORKSHOP", package = "DEMO_API", member = "ADD_ENTRY", subprogram_id = 2 }
+closure_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+declared_level = "READ_WRITE"
+params = [{ name = "entry_id", type = "integer", required = true }]
+args = [{ oracle_name = "P_ID", direction = "IN", oracle_type = "NUMBER", bind_name = "entry_id" }]
+
+[[tool]]
+name = "workshop_archive"
+description = "Create the workshop archive table."
+routine = { owner = "WORKSHOP", package = "DEMO_API", member = "MAKE_ARCHIVE", subprogram_id = 3 }
+closure_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+declared_level = "DDL"
+
+[[tool]]
+name = "workshop_finish"
+description = "Demonstrate refusal of an internal commit."
+routine = { owner = "WORKSHOP", package = "DEMO_API", member = "FINISH_BATCH", subprogram_id = 4 }
+closure_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[[tool]]
+name = "workshop_note"
+description = "Demonstrate refusal of an autonomous routine."
+routine = { owner = "WORKSHOP", package = "DEMO_API", member = "INDEPENDENT_NOTE", subprogram_id = 5 }
+closure_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[[tool]]
+name = "workshop_query"
+description = "Demonstrate refusal of variable SQL."
+routine = { owner = "WORKSHOP", package = "DEMO_API", member = "VARIABLE_QUERY", subprogram_id = 6 }
+closure_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+```
+
+With a signing key of at least 32 bytes supplied in
+`ORACLEMCP_CUSTOM_TOOLS_HMAC_KEY` to both the CLI and the server, run
+
+```sh
+oraclemcp sign-tool ~/.config/oraclemcp/tools.d/workshop.toml --write
+oraclemcp doctor --profile workshop
+oraclemcp --json doctor --online --profile workshop
+```
+
+Check 9 reports each definition by name with a reason and a fix. Offline
+checks verify signatures, inline SQL classification and the profile ceiling.
+Online checks also inspect the package on the profile connection without
+calling the routine. For an HTTP service, doctor queries
+`oracle_capabilities` at the recorded listener. If it requires a bearer,
+set `ORACLEMCP_DOCTOR_MCP_URL` to the intended HTTPS or loopback listener's full
+`/mcp` URL and supply a read-scoped credential through
+`ORACLEMCP_DOCTOR_BEARER`. For stdio, inspect capabilities in the existing
+client session.
+A live quarantine identifies the failing component and whether the proof was
+stale or unknown. Without a matching live service response, current quarantine
+is unknown. Doctor also lists the last local audit record with the same tool
+name and signed closure pin. Its sequence number identifies the historical
+event. Use `oraclemcp audit verify` to verify the ledger.
+
 ## The operating-level ladder
 
 Statements are graded on a monotonic ladder:

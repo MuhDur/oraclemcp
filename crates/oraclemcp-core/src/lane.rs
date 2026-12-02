@@ -5746,6 +5746,7 @@ mod tests {
                         edition_change_requests: false,
                         active_profile: None,
                         custom_catalog: McpToolCatalogSnapshot {
+                            package_quarantines: Default::default(),
                             generation: 1,
                             tools: vec![descriptor].into(),
                         },

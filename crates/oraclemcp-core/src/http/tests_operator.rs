@@ -3631,6 +3631,7 @@ impl ToolDispatch for EditionDispatch {
                 edition_change_requests: self.edition_change_requests.load(AtomicOrdering::SeqCst),
                 active_profile: Some(self.profile.to_owned()),
                 custom_catalog: McpToolCatalogSnapshot {
+                    package_quarantines: Default::default(),
                     generation: 0,
                     tools: Arc::from([]),
                 },

@@ -477,25 +477,24 @@ impl ActiveCustomCatalog {
     }
 
     fn snapshot(&self) -> McpToolCatalogSnapshot {
+        let package_quarantines: std::collections::BTreeMap<_, _> = self
+            .package_gates
+            .iter()
+            .map(|(name, gate)| (name.clone(), gate.quarantine().map(|(_, reason)| reason)))
+            .collect();
+        let tools = if package_quarantines.values().any(Option::is_some) {
+            self.descriptors
+                .iter()
+                .filter(|d| !matches!(package_quarantines.get(&d.name), Some(Some(_))))
+                .cloned()
+                .collect()
+        } else {
+            Arc::clone(&self.descriptors)
+        };
         McpToolCatalogSnapshot {
             generation: self.generation,
-            tools: if self
-                .package_gates
-                .values()
-                .any(|gate| gate.quarantine().is_some())
-            {
-                self.descriptors
-                    .iter()
-                    .filter(|d| {
-                        self.package_gates
-                            .get(&d.name)
-                            .is_none_or(|gate| gate.quarantine().is_none())
-                    })
-                    .cloned()
-                    .collect()
-            } else {
-                Arc::clone(&self.descriptors)
-            },
+            tools,
+            package_quarantines,
         }
     }
 }
