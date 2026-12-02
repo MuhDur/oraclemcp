@@ -1,37 +1,25 @@
 {
   "completeness": {
     "catalog_available": false,
-    "db_link_edges": {
-      "unmeasured": true
-    },
+    "db_link_edges": 0,
     "diagnostics_total": 1,
-    "dynamic_sql_sites": {
-      "unmeasured": true
-    },
+    "dynamic_sql_sites": 0,
     "extracted_semantics_ratio": 1.0,
     "files_parsed_cleanly": 4,
     "files_recovered": 0,
     "files_total": 4,
-    "missing_package_bodies": {
-      "unmeasured": true
-    },
+    "missing_package_bodies": 0,
     "objects_catalog_only": 0,
     "objects_total": 3,
     "objects_unrecognized": 0,
     "objects_with_extracted_semantics": 3,
     "objects_with_source": 3,
-    "opaque_dynamic_sql_sites": {
-      "unmeasured": true
-    },
+    "opaque_dynamic_sql_sites": 0,
     "plscope_available": false,
     "posture": "Partial",
     "skipped_token_ratio": 0.0,
-    "unresolved_references": {
-      "unmeasured": true
-    },
-    "wrapped_units": {
-      "unmeasured": true
-    }
+    "unresolved_references": 0,
+    "wrapped_units": 0
   },
   "diagnostic_count": 1,
   "file_count": 4,
@@ -42,37 +30,25 @@
     "catalog_status": "not_wired",
     "completeness": {
       "catalog_available": false,
-      "db_link_edges": {
-        "unmeasured": true
-      },
+      "db_link_edges": 0,
       "diagnostics_total": 1,
-      "dynamic_sql_sites": {
-        "unmeasured": true
-      },
+      "dynamic_sql_sites": 0,
       "extracted_semantics_ratio": 1.0,
       "files_parsed_cleanly": 4,
       "files_recovered": 0,
       "files_total": 4,
-      "missing_package_bodies": {
-        "unmeasured": true
-      },
+      "missing_package_bodies": 0,
       "objects_catalog_only": 0,
       "objects_total": 3,
       "objects_unrecognized": 0,
       "objects_with_extracted_semantics": 3,
       "objects_with_source": 3,
-      "opaque_dynamic_sql_sites": {
-        "unmeasured": true
-      },
+      "opaque_dynamic_sql_sites": 0,
       "plscope_available": false,
       "posture": "Partial",
       "skipped_token_ratio": 0.0,
-      "unresolved_references": {
-        "unmeasured": true
-      },
-      "wrapped_units": {
-        "unmeasured": true
-      }
+      "unresolved_references": 0,
+      "wrapped_units": 0
     },
     "diagnostic_count": 1,
     "fact_count": 5,

@@ -1461,7 +1461,9 @@ fn span_summary(span: Span) -> Value {
 
 fn ide_project_summary(run: &plsql_engine::AnalysisRun) -> Value {
     let mut nodes: Vec<_> = run.dep_graph.nodes.values().collect();
-    nodes.sort_by(|a, b| a.logical_id.as_str().cmp(b.logical_id.as_str()));
+    // A package spec and body can share a logical ID. Their graph IDs break
+    // that tie before truncation, independent of the node map's iteration order.
+    nodes.sort_unstable_by_key(|node| (node.logical_id.as_str(), node.id.get()));
     let definitions: Vec<Value> = nodes
         .iter()
         .take(IDE_LIST_LIMIT)
@@ -3448,6 +3450,42 @@ fn sast_rules() -> Vec<Box<dyn Rule>> {
 mod tests {
     use super::*;
     use oraclemcp_guard::{DangerLevel, OperatingLevel};
+
+    #[test]
+    fn definition_sample_orders_duplicate_logical_ids_across_runs() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("a.pks"),
+            "CREATE PACKAGE pkg AS PROCEDURE p; END pkg;",
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join("b.pkb"),
+            "CREATE PACKAGE BODY pkg AS PROCEDURE p IS BEGIN NULL; END p; END pkg;",
+        )
+        .unwrap();
+        let mut previous = None;
+        for _ in 0..16 {
+            let result = run_analyze(AnalyzeArgs {
+                project_root: project.path().to_str().unwrap().to_owned(),
+            })
+            .unwrap();
+            let sample = &result["ide"]["definition_sample"];
+            let package_ids: Vec<_> = sample
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|node| node["logical_id"] == "PKG")
+                .map(|node| node["node_id"].as_u64().unwrap())
+                .collect();
+            assert_eq!(package_ids.len(), 2);
+            assert!(package_ids[0] < package_ids[1], "{package_ids:?}");
+            if let Some(previous) = previous.as_ref() {
+                assert_eq!(previous, sample);
+            }
+            previous = Some(sample.clone());
+        }
+    }
 
     #[test]
     fn advertised_static_enums_are_refused_before_tool_execution() {
