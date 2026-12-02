@@ -23,7 +23,7 @@ DEFAULTS = {"enable_writes": {"level": "READ_WRITE"},
 
 # Canonical DDL advances object freshness before the alias repeats it. These
 # exact impact paths cannot be equal across the two successful executions.
-# Keep every field and compare all source/effect/identity facts unchanged.
+# DML fixture recreation is handled separately, using the actual case setup.
 ALIAS_FRESHNESS_PATHS = {
     ("binding", "decisive", "compile_parse_closure_digest"): "status_sha256",
     ("dependents", "value", "dependency_hash"): "sha256",
@@ -992,6 +992,46 @@ def _freshness_digest(api, value):
     return "<freshness_sha256>"
 
 
+def _status_digest(api, field):
+    api.require(isinstance(field, dict), "invalid alias digest field")
+    if field.get("status") in {"computed", "estimated"}:
+        api.require(set(field) == {"status", "value"}, "invalid valued alias digest")
+        return {**field, "value": _freshness_digest(api, field["value"])}
+    api.require(field.get("status") in {"unavailable", "not_applicable"}
+                and set(field) == {"status", "reason"} and isinstance(field["reason"], str)
+                and field["reason"], "invalid unvalued alias digest")
+    return field.copy()
+
+
+def _dml_binding_freshness(api, facts, recreated, verified):
+    fields = facts["action_fields"]
+    if "rows" in fields:
+        # The exact COUNT is committed with a new per-RPC key.
+        fields["rows"] = _status_digest(api, fields["rows"])
+    if not recreated:
+        return
+    recreated_target = False
+    for obj in facts["objects"].get("value", []):
+        identity = obj["identity"]
+        if identity["status"] not in {"computed", "estimated"}:
+            continue
+        try:
+            parts = json.loads(identity["value"])
+        except (TypeError, ValueError) as error:
+            raise api.DriverError("invalid DML binding object identity") from error
+        api.require(isinstance(parts, list) and len(parts) == 4
+                    and all(isinstance(s, str) and s for s in parts[:3])
+                    and type(parts[3]) is int and parts[3] > 0, "invalid DML binding object identity")
+        if tuple(parts[:3]) in recreated:
+            # Owner, name, kind, object ordering and status must still match.
+            identity["value"] = [*parts[:3], "<recreated_object_id>"]
+            if "dependencies" not in verified:
+                obj["dependency_hash"] = _status_digest(api, obj["dependency_hash"])
+            recreated_target = True
+    if recreated_target and "mutation_effect_closure" in fields:
+        fields["mutation_effect_closure"] = _status_digest(api, fields["mutation_effect_closure"])
+
+
 def _impact_freshness(api, value, path=(), verified=()):
     if path in {("binding",), ("binding", "decisive"), ("dependents",),
                 ("dependents", "value"), ("dependents", "value", "roots", "*")}:
@@ -1002,14 +1042,7 @@ def _impact_freshness(api, value, path=(), verified=()):
     if VERIFIED_FRESHNESS_PATHS.get(path) in verified:
         rule = "status_sha256"
     if rule == "status_sha256":
-        api.require(isinstance(value, dict) and value.get("status") in {
-            "computed", "estimated", "unavailable", "not_applicable"},
-            "invalid alias closure-digest field status")
-        if value["status"] in {"computed", "estimated"}:
-            api.require("value" in value, "missing alias closure digest")
-            return {**value, "value": _freshness_digest(api, value["value"])}
-        api.require("value" not in value, "unavailable alias closure digest has a value")
-        return copy.deepcopy(value)
+        return _status_digest(api, value)
     if rule == "sha256":
         return _freshness_digest(api, value)
     if rule == "ddl_timestamp":
@@ -1039,7 +1072,7 @@ def _impact_freshness(api, value, path=(), verified=()):
     return value
 
 
-def _equivalence_result(api, run, index):
+def _equivalence_result(api, run, index, recreated=()):
     actual = run["case"]
     verified = {}
     for observed in [actual, *actual.get("steps", [])]:
@@ -1062,6 +1095,11 @@ def _equivalence_result(api, run, index):
             raw = original["actual"]["structuredContent"]
             key = hashlib.sha256(api.compact(raw).encode()).hexdigest()
             payload["impact"] = _impact_freshness(api, payload["impact"], verified=verified[key])
+            tool = original.get("tool")
+            canonical = index.get(tool, {}).get("alias_of") or tool
+            if (canonical in {"oracle_preview_sql", "oracle_preview_dml"}
+                    and payload.get("required_level") == "READ_WRITE" and "binding" in payload["impact"]):
+                _dml_binding_freshness(api, payload["impact"]["binding"]["decisive"], recreated, verified[key])
     return normalized
 
 
@@ -1094,9 +1132,9 @@ def freshness_equivalence_selftest(api):
             observed["case"]["steps"][0]["actual"]["content"][0]["text"] = json.dumps(body(observed))
         return observed
 
-    def rejected(left, right, label):
+    def rejected(left, right, label, recreated=()):
         try:
-            verify_equivalent_runs(api, left, right, {})
+            verify_equivalent_runs(api, left, right, {}, recreated)
         except api.DriverError:
             return
         raise api.DriverError(f"alias freshness projection accepted {label}")
@@ -1150,8 +1188,48 @@ def freshness_equivalence_selftest(api):
     rejected(two_left, changed(two_right, lambda value: value["impact"]["dependents"]["value"]["roots"].reverse()),
              "changed root order")
 
+    def dml_run(object_id, byte):
+        digest = {"status": "computed", "value": [byte] * 32}
+        facts = {"objects": {"status": "computed", "value": [{
+            "identity": {"status": "computed", "value": json.dumps(["APP", "T", "TABLE", object_id])},
+            "status": {"status": "computed", "value": "VALID"}, "dependency_hash": digest}]},
+            "action_fields": {"rows": digest, "mutation_effect_closure": digest},
+            "compile_parse_closure_digest": {"status": "not_applicable", "reason": "no_source"}}
+        body = {"required_level": "READ_WRITE", "impact": {"binding": {"decisive": facts}},
+                "rows_affected": 2}
+        return {"case": {"steps": [{"tool": "oracle_preview_dml", "actual": {
+            "isError": False, "structuredContent": body, "content": [{"type": "text", "text": json.dumps(body)}]}}]},
+            "audit_semantics": []}
 
-def verify_equivalent_runs(api, left, right, index):
+    left, right = dml_run(19, 1), dml_run(20, 2)
+    recreated = {("APP", "T", "TABLE")}
+    verify_equivalent_runs(api, left, right, {}, recreated)
+    rejected(left, right, "changed identity or closure without recreated fixture")
+
+    def dml_facts(value):
+        return value["impact"]["binding"]["decisive"]
+
+    def dml_rows(value, field):
+        dml_facts(value)["action_fields"]["rows"] = field
+
+    for label, change in (
+        ("rows computed vs unavailable", lambda v: dml_rows(v, {"status": "unavailable", "reason": "timeout"})),
+        ("rows field missing", lambda v: dml_facts(v)["action_fields"].pop("rows")),
+        ("invalid digest length", lambda v: dml_rows(v, {"status": "computed", "value": [1]})),
+        ("object status", lambda v: dml_facts(v)["objects"]["value"][0]["status"].update(value="INVALID")),
+        ("different table", lambda v: dml_facts(v)["objects"]["value"][0]["identity"].update(
+            value=json.dumps(["APP", "OTHER", "TABLE", 20]))),
+        ("invalid object ID", lambda v: dml_facts(v)["objects"]["value"][0]["identity"].update(
+            value=json.dumps(["APP", "T", "TABLE", True]))),
+        ("rows affected", lambda v: v.update(rows_affected=0)),
+    ):
+        rejected(left, changed(right, change), label, recreated)
+    rejected(changed(left, lambda v: dml_rows(v, {"status": "unavailable", "reason": "timeout"})),
+             changed(right, lambda v: dml_rows(v, {"status": "unavailable", "reason": "catalog_unavailable"})),
+             "different unavailable reasons", recreated)
+
+
+def verify_equivalent_runs(api, left, right, index, recreated=()):
     for run in (left, right):
         _verify_mask_bindings(api, run["case"], run.get("audit", []))
     first = left["case"].get("actual", {}).get("structuredContent", {})
@@ -1160,7 +1238,7 @@ def verify_equivalent_runs(api, left, right, index):
         api.require(type(first.get("custom_catalog_generation")) is int
                     and second.get("custom_catalog_generation") == first["custom_catalog_generation"] + 2,
                     "profile restore and repeated switch did not advance the catalog twice")
-    api.require(_equivalence_result(api, left, index) == _equivalence_result(api, right, index),
+    api.require(_equivalence_result(api, left, index, recreated) == _equivalence_result(api, right, index, recreated),
                 "alias result, steps or independent rereads differ")
     api.require(left["audit_semantics"] == right["audit_semantics"], "alias executed audit paths differ")
 
@@ -1248,7 +1326,7 @@ def _negative_run(api, client, inner, spec, connection, binary, audit_path, env)
     return observed
 
 
-def _reset_created_objects(api, connection, actions):
+def _created_objects(api, actions):
     for action in actions:
         match = re.match(r"CREATE\s+(?:UNIQUE\s+)?(TABLE|INDEX|SEQUENCE)\s+"
                          r"(W4O_W4[0-9]{4}[A-F0-9]{6})\.([A-Z][A-Z0-9_]+)\b",
@@ -1257,6 +1335,11 @@ def _reset_created_objects(api, connection, actions):
             continue
         kind, owner, name = (part.upper() for part in match.groups())
         api.require(name.endswith(owner.removeprefix("W4O_")), "alias reset object is not run-owned")
+        yield owner, name, kind
+
+
+def _reset_created_objects(api, connection, actions):
+    for owner, name, kind in _created_objects(api, actions):
         existing = api.db_rows(connection, f"SELECT OBJECT_TYPE FROM ALL_OBJECTS WHERE OWNER='{owner}' "
                               f"AND OBJECT_NAME='{name}' AND OBJECT_TYPE='{kind}'")
         api.require(existing in ([], [[kind]]), "ambiguous alias reset object")
@@ -1359,7 +1442,10 @@ def run_proof(api, client, case, row, transport, lane, capabilities, connection,
                 api.require(not api.tool_payload(reply).get("isError"), "cannot restore alias proof profile")
         if spec["kind"] in {"tool", "equivalent"}:
             left, right = row["actual"]["runs"]
-            verify_equivalent_runs(api, left, right, index)
+            # The alias side omits setup for stable read fixtures. Only objects
+            # created again on this side can legitimately acquire a new ID.
+            recreated = {tuple(api.scrub(list(obj))) for obj in _created_objects(api, inner["setup"])}
+            verify_equivalent_runs(api, left, right, index, recreated)
         row["actual"]["equivalent"] = True
         # The parent driver verifies the native hash chain once per transport.
         # A successful semantic proof remains FAIL until that verification passes.
