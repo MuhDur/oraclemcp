@@ -29,6 +29,10 @@ TAXONOMY_PATH = ROOT / "docs" / "ci_taxonomy.json"
 MAPPING_KEY = re.compile(r"^(?P<key>[A-Za-z0-9_.\-/]+):(?:[ \t]*(?P<value>.*))?$")
 EXPRESSION = re.compile(r"\$\{\{.*?\}\}")
 MATRIX_EXPRESSION = re.compile(r"\$\{\{\s*matrix\.([A-Za-z0-9_.-]+)\s*\}\}")
+RUNNER_TIMEOUT = re.compile(
+    r"\$\{\{\s*matrix\.os\s*==\s*'[A-Za-z0-9_.-]+'\s*"
+    r"&&\s*([1-9][0-9]*)\s*\|\|\s*([1-9][0-9]*)\s*\}\}"
+)
 EVENT_NAME_CONDITION = re.compile(
     r"^\s*github\.event_name\s*==\s*['\"]([A-Za-z0-9_-]+)['\"]\s*$"
 )
@@ -113,6 +117,15 @@ def plain_scalar(value: str) -> str:
     if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
         return value[1:-1]
     return value
+
+
+def timeout_ceiling(value: str) -> int:
+    """Return the largest literal timeout the job can select."""
+    value = plain_scalar(value)
+    runner_choice = RUNNER_TIMEOUT.fullmatch(value)
+    if runner_choice:
+        return max(map(int, runner_choice.groups()))
+    return int(value)
 
 
 def workflow_lines(path: Path) -> Iterable[tuple[int, int, str]]:
@@ -273,10 +286,11 @@ def parse_workflow(path: Path) -> Workflow:
                 current_job.advisory = plain_scalar(value).lower() == "true"
             elif key == "timeout-minutes":
                 try:
-                    current_job.timeout_minutes = int(plain_scalar(value))
+                    current_job.timeout_minutes = timeout_ceiling(value)
                 except ValueError as error:
                     raise WorkflowError(
-                        f"{path}: timeout-minutes for job {current_job.identifier!r} must be an integer"
+                        f"{path}: timeout-minutes for job {current_job.identifier!r} "
+                        "must be an integer or a matrix.os choice between positive integer literals"
                     ) from error
             elif key == "permissions":
                 current_job.has_permissions = True
@@ -669,6 +683,18 @@ def load_run_fixture(path: Path) -> tuple[str, list[dict[str, Any]], list[dict[s
 
 
 def check_fixtures() -> None:
+    for first, fallback in [(75, 30), (30, 75)]:
+        expression = "${{ matrix.os == 'windows-latest' && %d || %d }}" % (first, fallback)
+        if timeout_ceiling(expression) != 75:
+            raise WorkflowError("runner timeout did not bound both alternatives")
+    for invalid in ["inputs.minutes", "0", "-1"]:
+        expression = "${{ matrix.os == 'windows-latest' && 30 || %s }}" % invalid
+        try:
+            timeout_ceiling(expression)
+        except ValueError:
+            continue
+        raise WorkflowError(f"unbounded or invalid runner timeout was accepted: {invalid}")
+
     workflow = parse_workflow(FIXTURE_DIR / "valid-workflow.yml")
     taxonomy = taxonomy_document([workflow])
     if set(taxonomy["groups"]["required"]) != {"required gate"}:
