@@ -271,10 +271,24 @@ impl OracleConnection for NativeFieldObserver<'_> {
         sql: &str,
         binds: &[OracleBind],
     ) -> Result<Vec<OracleRow>, DbError> {
-        if sql == CatalogQueryId::DependentsTransitive.spec().sql {
+        self.conn.query_rows(cx, sql, binds).await
+    }
+    async fn query_rows_with_provenance(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        binds: &[OracleBind],
+        origin: oraclemcp_db::ReadQueryProvenance,
+        options: Option<&oraclemcp_db::SerializeOptions>,
+    ) -> Result<Vec<OracleRow>, DbError> {
+        if origin
+            == oraclemcp_db::ReadQueryProvenance::Catalog(CatalogQueryId::DependentsTransitive)
+        {
             self.dependency_reads.fetch_add(1, Ordering::Relaxed);
         }
-        self.conn.query_rows(cx, sql, binds).await
+        self.conn
+            .query_rows_with_provenance(cx, sql, binds, origin, options)
+            .await
     }
     async fn execute(&self, _: &Cx, _: &str, _: &[OracleBind]) -> Result<u64, DbError> {
         self.executions.fetch_add(1, Ordering::Relaxed);
@@ -341,7 +355,6 @@ fn ddl_padded_to_timeout_refused() {
             };
             let context = FactProbeContext {
                 is_preview: true,
-                require_impact: true,
                 dependency_budget: Duration::from_millis(1),
                 current_schema: Some(&owner),
                 ..context(&cx, &observer, &binding, &scoped, &quarantine)
@@ -361,14 +374,25 @@ fn ddl_padded_to_timeout_refused() {
                 Err(error) => error,
                 Ok(_) => return Err("over-budget DDL probe returned an approval binding".into()),
             };
-            assert_eq!(error.error_class, ErrorClass::ImpactDecisiveUnavailable);
-            assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
-            let detail = error.impact_decisive.as_ref().expect("typed field detail");
-            assert_eq!(detail.field, "dependents");
-            assert_eq!(detail.reason, "timeout");
-            assert!(observer.dependency_reads.load(Ordering::Relaxed) > 0);
-            assert_eq!(observer.executions.load(Ordering::Relaxed), 0);
-            assert!(quarantine.lock().unwrap().is_some());
+            if error.error_class != ErrorClass::ImpactDecisiveUnavailable
+                || error.statement_outcome != Some(StatementOutcome::NotStarted)
+                || !error.impact_decisive.as_ref().is_some_and(|detail| {
+                    detail.field == "dependents" && detail.reason == "timeout"
+                })
+            {
+                return Err(format!(
+                    "expected a typed dependency timeout before execution, got {error:?}"
+                ));
+            }
+            if observer.dependency_reads.load(Ordering::Relaxed) == 0
+                || observer.executions.load(Ordering::Relaxed) != 0
+                || quarantine.lock().unwrap().is_none()
+            {
+                return Err(
+                    "expected a timed-out catalog read, a quarantined wire and zero executions"
+                        .to_owned(),
+                );
+            }
             Ok(())
         }
         .await;
@@ -426,7 +450,6 @@ fn decisive_dependency_timeout_is_typed_and_does_not_mint() {
         let quarantine = SyncMutex::new(None);
         let context = FactProbeContext {
             is_preview: true,
-            require_impact: true,
             dependency_budget: Duration::from_millis(1),
             ..context(&cx, &conn, &identity, &scoped, &quarantine)
         };
@@ -446,7 +469,11 @@ fn decisive_dependency_timeout_is_typed_and_does_not_mint() {
         };
         assert_eq!(error.error_class, ErrorClass::ImpactDecisiveUnavailable);
         assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
-        assert_eq!(error.impact_decisive.unwrap().field, "dependents");
+        let detail = error.impact_decisive.unwrap();
+        assert_eq!(
+            (detail.field.as_str(), detail.reason.as_str()),
+            ("dependents", "timeout")
+        );
         assert_eq!(conn.queries.load(Ordering::Relaxed), 4);
         assert!(quarantine.lock().unwrap().is_some());
     });

@@ -66,6 +66,56 @@ fn create_routine_preview_confirms_only_one_complete_unit() {
 }
 
 #[test]
+fn default_ddl_preview_refuses_a_timed_out_dependency_read() {
+    use oraclemcp_error::OracleRetryAction::{ReconnectThenRetry, RetrySameConnection};
+    let catalog_sql = CatalogQueryId::DependentsTransitive.spec().sql;
+    for retry_action in [RetrySameConnection, ReconnectThenRetry] {
+        let state = Arc::new(ExecState::default());
+        state.impact_catalog_reads.lock().unwrap().insert(
+            catalog_sql,
+            Err(DbError::CallTimeout {
+                operation: "dependency read".to_owned(),
+                retry_action,
+            }),
+        );
+        let dispatcher = OracleDispatcher::new_with_profile_level(
+            Box::new(ExecRecordingMock::new(Arc::clone(&state))),
+            Some("ddl-timeout".into()),
+            ddl_level(),
+        );
+        let error = dispatcher
+            .dispatch(
+                "oracle_preview_sql",
+                json!({
+                    "sql": "ALTER TABLE APP.T ADD N NUMBER", "commit": true
+                }),
+            )
+            .expect_err("a timed-out dependency read cannot mint a DDL confirmation");
+        assert_eq!(error.error_class, ErrorClass::ImpactDecisiveUnavailable);
+        assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+        let detail = error.impact_decisive.unwrap();
+        assert_eq!(
+            (detail.field.as_str(), detail.reason.as_str()),
+            ("dependents", "timeout")
+        );
+        assert!(
+            state
+                .queried
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|sql| sql == catalog_sql)
+        );
+        assert!(state.executed.lock().unwrap().is_empty());
+        assert_eq!(state.commits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            dispatcher.quarantine.lock().unwrap().is_some(),
+            retry_action == ReconnectThenRetry
+        );
+    }
+}
+
+#[test]
 fn mutation_catalog_refusal_names_only_failed_reads() {
     let fk = CatalogQueryId::MutationForeignKeys;
     let fga = CatalogQueryId::MutationFgaPolicies;

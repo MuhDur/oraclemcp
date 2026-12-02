@@ -949,10 +949,9 @@ impl DecisiveFactProbe {
                     decisive
                         .action_fields
                         .insert(DecisiveField::PredictedInvalidSet, unavailable(reason));
-                    if self.ddl && context.require_impact {
-                        return Err(DecisiveRefusal { field: DecisiveField::Dependents,
-                            reason: oraclemcp_guard::impact_binding::DecisiveRefusalReason::Unavailable { reason }
-                        }.into_envelope());
+                    if self.ddl && (reason == UnavailableReason::Timeout || context.require_impact)
+                    {
+                        return Err(dependency_unavailable(reason));
                     }
                     return Ok(None);
                 }
@@ -979,6 +978,13 @@ impl DecisiveFactProbe {
                             .insert(DecisiveField::PredictedInvalidSet, predicted);
                         display.dependents = observation;
                     }
+                }
+                Err(oraclemcp_db::DependentsError::Database(
+                    error @ DbError::CallTimeout { .. },
+                )) if self.ddl => {
+                    // The driver can report its call deadline before the field timer fires.
+                    impact::quarantine_dependency_observation(context.quarantine, &error);
+                    return Err(dependency_unavailable(UnavailableReason::Timeout));
                 }
                 Err(oraclemcp_db::DependentsError::Database(error))
                     if error.is_uncertain_session_state() =>
@@ -1126,6 +1132,14 @@ impl DecisiveFactProbe {
         };
         Ok(exact_count.then_some(queries))
     }
+}
+
+fn dependency_unavailable(reason: UnavailableReason) -> ErrorEnvelope {
+    DecisiveRefusal {
+        field: DecisiveField::Dependents,
+        reason: oraclemcp_guard::impact_binding::DecisiveRefusalReason::Unavailable { reason },
+    }
+    .into_envelope()
 }
 
 fn dependency_object_facts(closure: &oraclemcp_db::DependentsClosure) -> Vec<ObjectFact> {
