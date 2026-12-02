@@ -203,6 +203,53 @@ fn request_grant_preview_apply_status_drop_self_confirmation() {
 }
 
 #[test]
+fn require_impact_grant_preview_reports_coverage_and_rate_excludes_apply_and_status() {
+    let mut f = Fixture::new();
+    let config = OracleMcpConfig::from_toml_str(
+        "[[profiles]]\nname='dev'\nconnect_string='synthetic/service'\nmax_level='READ_WRITE'\nrequire_impact=true\npreview_rate_per_minute=1",
+    ).unwrap();
+    f.dispatcher = f
+        .dispatcher
+        .with_profile_drain_state(ProfileDrainState::from_config(config));
+    let preview = f.call(request()).unwrap();
+    let coverage = &preview["strict_impact"];
+    for field in ["rows", "effects", "locks", "reversibility"] {
+        assert!(
+            coverage["checked"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(field)),
+            "{field}"
+        );
+    }
+    assert!(
+        coverage["not_covered"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("cost"))
+    );
+    let calls = f.state.queried.lock().unwrap().len();
+    assert_eq!(
+        f.call(request()).unwrap_err().error_class,
+        ErrorClass::RateLimited
+    );
+    assert_eq!(f.state.queried.lock().unwrap().len(), calls);
+    assert_eq!(
+        f.call(json!({"action":"status"})).unwrap()["grants"],
+        json!([])
+    );
+    let applied = f
+        .call(json!({"action":"apply","confirm":preview["confirm"]}))
+        .unwrap();
+    assert_eq!(applied["approved_by"], "agent_self_confirmation");
+    assert_eq!(
+        f.call(json!({"action":"drop","grant":applied["grant"]}))
+            .unwrap()["revoked"],
+        true
+    );
+}
+
+#[test]
 fn request_grant_schema_distinguishes_the_four_actions() {
     let tool = crate::registry::tool_registry()
         .tools

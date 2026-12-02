@@ -51,7 +51,8 @@ def _binding_digest(api, binding):
         "forbidden_statement busy session_busy at_capacity invalid_arguments policy_denied request_cancelled "
         "transient flashback_retention_exceeded flashback_definition_changed flashback_not_flashbackable "
         "flashback_capability_unavailable snapshot_too_old internal "
-        "impact_decisive_unavailable impact_decisive_truncated not_collected probe_value_unparseable").split()
+        "impact_decisive_unavailable impact_decisive_truncated not_collected probe_value_unparseable "
+        "rate_limited impact_advisory_unavailable").split()
     not_applicable = "not_dml no_object no_source no_effect level_below_required untrusted_triggers".split()
     action_fields = ("envelope object_identities object_status mutation_effect_closure rows edition "
         "current_schema profile_generation lane_generation dependents predicted_invalid_set ddl_effect_closure "

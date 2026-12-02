@@ -20988,3 +20988,386 @@ fn anonymous_statement_drift_requires_repreview_before_execution() {
     assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
     assert_eq!(executed_statements(&state), before);
 }
+
+mod preview_policy {
+    use super::*;
+
+    struct PreviewConnection {
+        calls: Arc<AtomicUsize>,
+        deny_locks: bool,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl OracleConnection for PreviewConnection {
+        fn backend(&self) -> OracleBackend {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            OracleBackend::RustOracle
+        }
+        async fn close(&self, _: &Cx) -> Result<(), DbError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn ping(&self, _: &Cx) -> Result<(), DbError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn describe(&self, cx: &Cx) -> Result<OracleConnectionInfo, DbError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            SourceLookupMock.describe(cx).await
+        }
+        async fn query_rows(
+            &self,
+            cx: &Cx,
+            sql: &str,
+            binds: &[OracleBind],
+        ) -> Result<Vec<OracleRow>, DbError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.deny_locks
+                && [
+                    CatalogQueryId::ImpactDbaDdlLocksForObject,
+                    CatalogQueryId::ImpactVAccessForObject,
+                ]
+                .iter()
+                .any(|id| sql == id.spec().sql)
+            {
+                return Err(DbError::ServerQuery(
+                    "ORA-01031: synthetic lock visibility denied".into(),
+                ));
+            }
+            SourceLookupMock.query_rows(cx, sql, binds).await
+        }
+        async fn execute(&self, _: &Cx, _: &str, _: &[OracleBind]) -> Result<u64, DbError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            panic!("preview candidate executed")
+        }
+        async fn commit(&self, _: &Cx) -> Result<(), DbError> {
+            panic!("preview committed")
+        }
+        async fn rollback(&self, _: &Cx) -> Result<(), DbError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn configured(
+        strict: bool,
+        rate: u32,
+        level: SessionLevelState,
+        deny_locks: bool,
+    ) -> (OracleDispatcher, Arc<AtomicUsize>) {
+        let config = OracleMcpConfig::from_toml_str(&format!(
+            "[[profiles]]\nname='preview'\nconnect_string='synthetic/service'\nmax_level='ADMIN'\nrequire_impact={strict}\npreview_rate_per_minute={rate}\n"
+        )).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dispatcher = OracleDispatcher::new_with_profile_level(
+            Box::new(PreviewConnection {
+                calls: Arc::clone(&calls),
+                deny_locks,
+            }),
+            Some("preview".into()),
+            level,
+        )
+        .with_profile_drain_state(ProfileDrainState::from_config(config));
+        (dispatcher, calls)
+    }
+
+    fn preview_level(
+        dispatcher: &OracleDispatcher,
+        lane: &str,
+        generation: u64,
+    ) -> Result<Value, ErrorEnvelope> {
+        dispatcher.dispatch_with_context(
+            "oracle_set_session_level",
+            json!({"level":"READ_WRITE","ttl_seconds":60}),
+            DispatchContext::default().with_lane_identity(lane, generation),
+        )
+    }
+
+    #[test]
+    fn preview_rate_limit_per_lane_holds_no_io() {
+        let (dispatcher, calls) = configured(
+            false,
+            30,
+            SessionLevelState::new(OperatingLevel::Admin, false),
+            false,
+        );
+        for _ in 0..30 {
+            let response = preview_level(&dispatcher, "one", 1).unwrap();
+            assert!(response["confirmation"]["confirm"].is_string());
+        }
+        let before = calls.load(Ordering::SeqCst);
+        let error = preview_level(&dispatcher, "one", 1).unwrap_err();
+        assert_eq!(error.error_class, ErrorClass::RateLimited);
+        assert!(
+            error
+                .retry_after_ms
+                .is_some_and(|value| value > 0 && value <= 2000)
+        );
+        assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn preview_rate_limit_change_request_open_before_catalog_reads() {
+        let (dispatcher, calls) = configured(
+            false,
+            1,
+            SessionLevelState::new(OperatingLevel::Admin, false),
+            false,
+        );
+        preview_level(&dispatcher, "open", 1).unwrap();
+        let before = calls.load(Ordering::SeqCst);
+        let error = dispatcher
+            .dispatch_with_context(
+                "oracle_change_request",
+                json!({"action":"open","base_edition":"ORA$BASE","child_edition":"TEST_CHILD"}),
+                DispatchContext::default().with_lane_identity("open", 1),
+            )
+            .unwrap_err();
+        assert_eq!(error.error_class, ErrorClass::RateLimited);
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn require_impact_local_step_up_discloses_unwired_fields_before_mint() {
+        let (dispatcher, calls) = configured(
+            true,
+            30,
+            SessionLevelState::new(OperatingLevel::Admin, false),
+            false,
+        );
+        let before = calls.load(Ordering::SeqCst);
+        let response = preview_level(&dispatcher, "strict-local", 1).unwrap();
+        assert!(response["confirmation"]["confirm"].is_string());
+        assert_eq!(response["strict_impact"]["checked"], json!([]));
+        assert_eq!(
+            response["strict_impact"]["not_covered"],
+            json!([
+                "cost",
+                "dependents",
+                "effects",
+                "locks",
+                "reversibility",
+                "rows",
+                "sast"
+            ])
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn preview_rate_limit_other_lane_unaffected_and_replacement_resets() {
+        let (dispatcher, calls) = configured(
+            false,
+            1,
+            SessionLevelState::new(OperatingLevel::Admin, false),
+            false,
+        );
+        preview_level(&dispatcher, "one", 1).unwrap();
+        assert_eq!(
+            preview_level(&dispatcher, "one", 1)
+                .unwrap_err()
+                .error_class,
+            ErrorClass::RateLimited
+        );
+        preview_level(&dispatcher, "two", 1).unwrap();
+        preview_level(&dispatcher, "one", 2).unwrap();
+        let before = calls.load(Ordering::SeqCst);
+        assert_eq!(
+            preview_level(&dispatcher, "one", 1)
+                .unwrap_err()
+                .error_class,
+            ErrorClass::LeaseRequired
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+    }
+
+    #[cfg(feature = "plsql-intelligence")]
+    #[test]
+    fn require_impact_profile_on_refuses_wired_locks_off_preserves_observation() {
+        for strict in [false, true] {
+            let (dispatcher, _) = configured(strict, 30, ddl_level(), true);
+            let result = dispatcher.dispatch(
+                "oracle_preview_sql",
+                json!({"sql":"ALTER TABLE APP.T ADD N NUMBER"}),
+            );
+            if strict {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.error_class,
+                    ErrorClass::ImpactAdvisoryUnavailable,
+                    "{error:?}"
+                );
+                assert_eq!(error.impact_advisory.as_ref().unwrap().field, "locks");
+                assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+            } else {
+                let preview = result.unwrap();
+                assert!(preview["execute_confirmation"]["confirm"].is_string());
+                assert_eq!(preview["impact"]["locks"]["status"], "unavailable");
+                assert!(preview.get("strict_impact").is_none());
+            }
+        }
+    }
+
+    #[cfg(feature = "plsql-intelligence")]
+    #[test]
+    fn require_impact_profile_cost_read_only_txn_on_refuses_off_mints() {
+        let sql = "UPDATE APP.T SET C=1 WHERE ID=1";
+        for strict in [false, true] {
+            let state = Arc::new(ExecState::default());
+            let config = OracleMcpConfig::from_toml_str(&format!(
+                "[[profiles]]\nname='dev'\nconnect_string='synthetic/service'\nmax_level='READ_WRITE'\nrequire_impact={strict}\n"
+            )).unwrap();
+            let mut dispatcher = workspace_dispatcher(&state)
+                .with_profile_drain_state(ProfileDrainState::from_config(config));
+            let bound = dispatcher.state.get_mut().unwrap();
+            let runtime = RuntimeBuilder::current_thread().build().unwrap();
+            runtime.block_on(async {
+                let cx = Cx::current().unwrap();
+                bound
+                    .read_only_backstop
+                    .ensure_armed(
+                        &cx,
+                        bound.conn.as_ref(),
+                        &SessionLevelState::new(OperatingLevel::ReadOnly, false),
+                    )
+                    .await
+                    .unwrap();
+            });
+            let before = executed_statements(&state);
+            let result =
+                dispatcher.dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}));
+            if strict {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.error_class,
+                    ErrorClass::ImpactAdvisoryUnavailable,
+                    "{error:?}"
+                );
+                let detail = error.impact_advisory.unwrap();
+                assert_eq!(detail.field, "cost");
+                assert_eq!(detail.reason, "read_only_txn");
+                assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+            } else {
+                let preview = result.unwrap();
+                assert!(preview["execute_confirmation"]["confirm"].is_string());
+                assert_eq!(
+                    preview["impact"]["cost"],
+                    json!({"status":"unavailable", "reason":"read_only_txn"})
+                );
+            }
+            assert_eq!(
+                executed_statements(&state),
+                before,
+                "cost preview must neither disarm the read-only transaction nor execute the candidate"
+            );
+        }
+    }
+
+    #[cfg(feature = "plsql-intelligence")]
+    #[test]
+    fn require_impact_never_relaxes_decisive() {
+        let sql = "UPDATE APP.T SET C=1 WHERE ID=1";
+        for strict in [false, true] {
+            let state = Arc::new(ExecState::default());
+            *state.impact_read_error.lock().unwrap() = Some(DbError::Query(
+                "ORA-01031: synthetic decisive count unavailable".into(),
+            ));
+            let config = OracleMcpConfig::from_toml_str(&format!(
+                "[[profiles]]\nname='dev'\nconnect_string='synthetic/service'\nmax_level='READ_WRITE'\nrequire_impact={strict}\n"
+            )).unwrap();
+            let dispatcher = workspace_dispatcher(&state)
+                .with_profile_drain_state(ProfileDrainState::from_config(config));
+            let error = dispatcher
+                .dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}))
+                .unwrap_err();
+            assert_eq!(
+                error.error_class,
+                ErrorClass::ImpactDecisiveUnavailable,
+                "{error:?}"
+            );
+            assert_eq!(error.impact_decisive.unwrap().field, "rows");
+            assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+            assert!(
+                !executed_statements(&state)
+                    .iter()
+                    .any(|statement| statement.contains(sql))
+            );
+            assert_eq!(state.commits.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[cfg(feature = "plsql-intelligence")]
+    #[test]
+    fn require_impact_profile_on_mints_when_wired_producers_are_complete() {
+        let (dispatcher, _) = configured(true, 30, ddl_level(), false);
+        let preview = dispatcher
+            .dispatch(
+                "oracle_preview_sql",
+                json!({"sql":"ALTER TABLE APP.T ADD N NUMBER"}),
+            )
+            .unwrap();
+        assert!(preview["execute_confirmation"]["confirm"].is_string());
+        assert!(
+            preview["strict_impact"]["checked"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("locks"))
+        );
+        assert!(preview["strict_impact"]["not_covered"].is_array());
+        for field in ["effects", "sast"] {
+            assert!(
+                preview["strict_impact"]["checked"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(field))
+            );
+            assert!(
+                !preview["strict_impact"]["not_covered"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(field))
+            );
+        }
+    }
+
+    #[cfg(feature = "plsql-intelligence")]
+    #[test]
+    fn require_impact_checks_prepared_call_effects_before_mint() {
+        let (dispatcher, _) = configured(true, 30, ddl_level(), false);
+        let preview = dispatcher
+            .dispatch(
+                "oracle_preview_sql",
+                json!({"sql":"BEGIN SYS.DBMS_OUTPUT.PUT_LINE('preview'); END;", "commit":true}),
+            )
+            .unwrap();
+        assert!(preview["execute_confirmation"]["confirm"].is_string());
+        assert_eq!(preview["impact"]["effects"]["status"], "computed");
+        assert!(
+            preview["strict_impact"]["checked"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("effects"))
+        );
+        assert!(
+            !preview["strict_impact"]["not_covered"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("effects"))
+        );
+    }
+
+    #[test]
+    fn require_impact_cannot_be_disabled_by_call_arguments() {
+        let (dispatcher, calls) = configured(true, 30, ddl_level(), false);
+        let before = calls.load(Ordering::SeqCst);
+        let error = dispatcher
+            .dispatch(
+                "oracle_preview_sql",
+                json!({"sql":"ALTER TABLE APP.T ADD N NUMBER", "require_impact":false}),
+            )
+            .unwrap_err();
+        assert_eq!(error.error_class, ErrorClass::InvalidArguments);
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+    }
+}

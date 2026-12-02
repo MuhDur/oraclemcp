@@ -1,6 +1,61 @@
 //! Immutable approval material and bounded decisive-fact revalidation.
 
 use super::*;
+
+/// One preview token costs one minute of fixed-point credit. Refill uses the
+/// monotonic clock and integer arithmetic, so tests inject time without sleep.
+pub(super) struct PreviewBucket {
+    rate: u32,
+    credit: u128,
+    updated_at: Instant,
+}
+
+impl PreviewBucket {
+    const TOKEN: u128 = 60_000_000_000;
+
+    pub(super) fn new(rate: u32, now: Instant) -> Self {
+        Self {
+            rate,
+            credit: u128::from(rate) * Self::TOKEN,
+            updated_at: now,
+        }
+    }
+
+    pub(super) fn take_at(&mut self, rate: u32, now: Instant) -> Result<(), ErrorEnvelope> {
+        // Invalid programmatic config must fail closed too; serde validation
+        // is not an excuse to divide by zero or create an unlimited bucket.
+        if rate == 0 {
+            return Err(ErrorEnvelope::new(
+                ErrorClass::InvalidArguments,
+                "preview_rate_per_minute must be at least 1",
+            )
+            .with_statement_outcome(StatementOutcome::NotStarted));
+        }
+        if let Some(elapsed) = now.checked_duration_since(self.updated_at) {
+            self.credit = self
+                .credit
+                .saturating_add(elapsed.as_nanos().saturating_mul(u128::from(self.rate)));
+            self.updated_at = now;
+        }
+        self.rate = rate;
+        self.credit = self.credit.min(u128::from(rate) * Self::TOKEN);
+        if self.credit >= Self::TOKEN {
+            self.credit -= Self::TOKEN;
+            return Ok(());
+        }
+        let retry_ns = (Self::TOKEN - self.credit).div_ceil(u128::from(rate));
+        let retry_ms = u64::try_from(retry_ns.div_ceil(1_000_000))
+            .unwrap_or(u64::MAX)
+            .max(1);
+        Err(ErrorEnvelope::new(
+            ErrorClass::RateLimited,
+            "preview rate exceeded for this lane; retry after the supplied delay",
+        )
+        .with_retry_after_ms(retry_ms)
+        .with_statement_outcome(StatementOutcome::NotStarted)
+        .with_next_step("wait retry_after_ms, then request a fresh preview on this lane"))
+    }
+}
 use oraclemcp_guard::impact_binding::{
     DecisiveField, DecisiveFieldMatrixV1, DecisiveMatrixContext, DecisiveRefusal, check_decisive,
 };
@@ -13,6 +68,7 @@ use oraclemcp_guard::{GrantMaterial, ImpactBindingV1};
 /// The material and proof are checked together; an older material cannot be
 /// paired with an otherwise complete, different binding.
 pub(super) struct DecisiveApproval<'a> {
+    pub(super) strict_impact: Option<StrictImpactCoverage>,
     material: &'a GrantMaterial,
     binding: &'a ImpactBindingV1,
     required: &'static [DecisiveField],
@@ -43,11 +99,78 @@ impl<'a> DecisiveApproval<'a> {
             return Err(repreview_required());
         }
         Ok(Self {
+            strict_impact: None,
             material,
             binding,
             required,
         })
     }
+
+    pub(super) fn with_advisory(
+        mut self,
+        require: bool,
+        impact: &ImpactV1,
+    ) -> Result<Self, ErrorEnvelope> {
+        self.strict_impact = check_advisory_impact(require, impact)?;
+        Ok(self)
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub(super) struct StrictImpactCoverage {
+    pub checked: Vec<String>,
+    pub not_covered: Vec<String>,
+}
+
+/// New producer fields automatically join strict mode when they emit an
+/// actual status. Missing wiring is disclosed rather than claimed as checked.
+pub(super) fn check_advisory_impact(
+    require: bool,
+    impact: &ImpactV1,
+) -> Result<Option<StrictImpactCoverage>, ErrorEnvelope> {
+    if !require {
+        return Ok(None);
+    }
+    let value = serde_json::to_value(impact).map_err(|_| {
+        ErrorEnvelope::new(ErrorClass::Internal, "impact status serialization failed")
+    })?;
+    let mut coverage = StrictImpactCoverage {
+        checked: Vec::new(),
+        not_covered: Vec::new(),
+    };
+    for (field, value) in value.as_object().expect("impact is an object") {
+        if value.get("status").is_none() {
+            continue;
+        }
+        let status: FieldStatus<Value> = serde_json::from_value(value.clone()).map_err(|_| {
+            ErrorEnvelope::new(ErrorClass::Internal, "impact producer status is invalid")
+        })?;
+        match status {
+            FieldStatus::Unavailable {
+                reason: UnavailableReason::NotCollected | UnavailableReason::NotWired,
+            } => coverage.not_covered.push(field.clone()),
+            FieldStatus::Unavailable { reason } => {
+                let reason = serde_json::to_value(reason)
+                    .expect("closed unavailable reason")
+                    .as_str()
+                    .expect("reason string")
+                    .to_owned();
+                return Err(ErrorEnvelope::new(
+                    ErrorClass::ImpactAdvisoryUnavailable,
+                    "required advisory impact is unavailable; confirmation refused",
+                )
+                .with_impact_advisory(field, &reason)
+                .with_statement_outcome(StatementOutcome::NotStarted)
+                .with_next_step(
+                    "resolve the named impact producer's cause, then request a fresh preview",
+                ));
+            }
+            FieldStatus::Computed { .. }
+            | FieldStatus::Estimated { .. }
+            | FieldStatus::NotApplicable { .. } => coverage.checked.push(field.clone()),
+        }
+    }
+    Ok(Some(coverage))
 }
 
 pub(super) fn execute_grant_token_fields(
@@ -487,6 +610,14 @@ pub(super) fn impact_generations(
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct AdvisoryProbeContext<'a> {
+    pub policy: &'a impact::PreviewPolicy,
+    pub backstop: &'a ReadOnlyBackstop,
+    pub cache: &'a OracleCatalogResolverCache,
+    pub level: OperatingLevel,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct FactProbeContext<'a> {
     pub(super) cx: &'a Cx,
     pub(super) conn: &'a dyn OracleConnection,
@@ -500,6 +631,7 @@ pub(super) struct FactProbeContext<'a> {
     pub(super) is_preview: bool,
     pub(super) dependency_budget: Duration,
     pub(super) require_impact: bool,
+    pub(super) advisory: Option<AdvisoryProbeContext<'a>>,
     pub(super) named_target: Option<&'a DependentObject>,
     pub(super) quarantine: &'a SyncMutex<Option<ConnectionQuarantine>>,
 }
@@ -522,6 +654,7 @@ pub(super) struct BoundImpact {
     display: Option<ImpactV1>,
     package_spec: Option<(DependentObject, FieldStatus<[u8; 32]>)>,
     governed_drop: Option<(oraclemcp_guard::ddl_closure::DdlObject, String)>,
+    strict_impact: Option<StrictImpactCoverage>,
 }
 
 pub(super) struct ApprovalMode {
@@ -1459,6 +1592,27 @@ fn unreadable_mutation_catalogs(closure: &MutationEffectClosureV1) -> Vec<String
 }
 
 impl BoundImpact {
+    /// Reuse the already prepared call analysis before advisory admission.
+    /// Named stored-source actions replace this with their full before/after
+    /// report below; DML and statement-scoped actions keep this report.
+    pub(super) fn with_routine_calls(
+        mut self,
+        proof: &served_classifier::PreparedClassifier,
+        sql: &str,
+    ) -> Self {
+        let display = self.display.get_or_insert_with(ImpactV1::default);
+        display.sast = FieldStatus::NotApplicable {
+            reason: oraclemcp_guard::NotApplicableReason::NoSource,
+        };
+        display.effects = match proof.call_effects(sql) {
+            None => FieldStatus::NotApplicable {
+                reason: oraclemcp_guard::NotApplicableReason::NoSource,
+            },
+            Some(calls) => routine_call_effects_status(&calls),
+        };
+        self
+    }
+
     pub(super) async fn prepare_action(
         mut self,
         context: FactProbeContext<'_>,
@@ -1733,7 +1887,11 @@ impl BoundImpact {
             .map_err(|_| repreview_required())?;
         self.matrix = Some((action, matrix_context));
         self.display = Some(display);
-        self.approval().map_err(|mut error| {
+        // Decisive admission precedes advisory policy, and both precede any
+        // token-store issue. Enrich only once in strict mode; default R36
+        // keeps its existing outer observation path.
+        let (action, matrix_context) = self.matrix.as_ref().expect("action prepared");
+        DecisiveApproval::check(&self.material, &self.binding, action, *matrix_context).map_err(|mut error| {
             if error.impact_decisive.as_ref().is_some_and(|detail|
                 detail.field == "mutation_effect_closure" && detail.reason == "catalog_unavailable")
                 && let Some(closure) = dml.and_then(|proof| proof.mutation.as_ref())
@@ -1752,6 +1910,43 @@ impl BoundImpact {
             }
             error
         })?;
+        if context.require_impact
+            && let Some(inputs) = context.advisory
+        {
+            // The existing dependency producer already populated these
+            // commitments. Preserve them so enrichment does not collect the
+            // same dependency closure a second time.
+            self.display.as_mut().expect("prepared statuses").binding = self.binding.clone();
+            let mut response = json!({
+                "execute_confirmation": null,
+                "gate_decision": "allow",
+                "impact": self.display,
+            });
+            impact::enrich_preview_impact(
+                &mut response,
+                context.cx,
+                context.conn,
+                inputs.backstop,
+                context.quarantine,
+                inputs.cache,
+                sql,
+                Some(required_level),
+                impact::is_dml_statement(sql),
+                mode.commit,
+                mode.hold,
+                mode.non_transactional,
+                inputs.level,
+                inputs.policy.plan_table.as_deref(),
+                inputs.policy.max_query_cost,
+                inputs.policy.read_only_standby,
+            )
+            .await
+            .map_err(DbError::into_envelope)?;
+            self.display = Some(serde_json::from_value(response["impact"].take()).map_err(
+                |_| ErrorEnvelope::new(ErrorClass::Internal, "impact status decoding failed"),
+            )?);
+        }
+        self.strict_impact = self.approval()?.strict_impact;
         Ok(self)
     }
 
@@ -1763,7 +1958,15 @@ impl BoundImpact {
             }
             .into_envelope()
         })?;
-        DecisiveApproval::check(&self.material, &self.binding, action, *context)
+        DecisiveApproval::check(&self.material, &self.binding, action, *context)?.with_advisory(
+            context.require_impact,
+            self.display.as_ref().ok_or_else(|| {
+                ErrorEnvelope::new(
+                    ErrorClass::Internal,
+                    "prepared impact producer statuses are missing",
+                )
+            })?,
+        )
     }
 
     pub(super) fn unobserved(sql: &str, envelope: &str, generations: ImpactGenerations) -> Self {
@@ -1788,6 +1991,7 @@ impl BoundImpact {
             display: None,
             package_spec: None,
             governed_drop: None,
+            strict_impact: None,
         }
     }
 
@@ -1922,6 +2126,7 @@ impl BoundImpact {
             display: Some(display),
             package_spec: None,
             governed_drop: None,
+            strict_impact: None,
         })
     }
 
@@ -2056,10 +2261,16 @@ impl BoundImpact {
             merge(&mut impact.dependents, &display.dependents);
             merge(&mut impact.effects, &display.effects);
             merge(&mut impact.sast, &display.sast);
+            merge(&mut impact.cost, &display.cost);
+            merge(&mut impact.locks, &display.locks);
             merge(&mut impact.reversibility, &display.reversibility);
         }
         impact.binding = self.binding.clone();
         response["impact"] = serde_json::to_value(impact).expect("impact serialization");
+        if let Some(coverage) = &self.strict_impact {
+            response["strict_impact"] =
+                serde_json::to_value(coverage).expect("coverage serializes");
+        }
     }
 }
 
@@ -2093,7 +2304,13 @@ impl<'a> DbToolCtx<'a> {
             scoped_grants: self.scoped_grants,
             active_profile: self.active_profile,
             is_preview: false,
-            require_impact: false,
+            require_impact: self.profile_classifier.preview_policy().require_impact,
+            advisory: Some(AdvisoryProbeContext {
+                policy: self.profile_classifier.preview_policy(),
+                backstop: self.read_only_backstop,
+                cache: self.catalog_cache,
+                level: self.session.effective_level(),
+            }),
             named_target: None,
             dependency_budget: dependency_read_budget(
                 self.profile_generation,

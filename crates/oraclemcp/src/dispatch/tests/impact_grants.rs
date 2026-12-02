@@ -2,6 +2,162 @@ use super::*;
 use oraclemcp_db::{OracleBackend, OracleCell, OracleConnectionInfo};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[test]
+fn preview_bucket_capacity_refill_and_retry_use_injected_time() {
+    let start = Instant::now();
+    let mut bucket = PreviewBucket::new(30, start);
+    for _ in 0..30 {
+        bucket.take_at(30, start).unwrap();
+    }
+    let error = bucket.take_at(30, start).unwrap_err();
+    assert_eq!(error.error_class, ErrorClass::RateLimited);
+    assert_eq!(error.retry_after_ms, Some(2000));
+    assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+    let error = bucket
+        .take_at(30, start + Duration::from_millis(1999))
+        .unwrap_err();
+    assert_eq!(error.retry_after_ms, Some(1));
+    bucket.take_at(30, start + Duration::from_secs(2)).unwrap();
+    let full = start + Duration::from_secs(62);
+    for _ in 0..30 {
+        bucket.take_at(30, full).unwrap();
+    }
+    assert_eq!(
+        bucket.take_at(30, full).unwrap_err().error_class,
+        ErrorClass::RateLimited
+    );
+}
+
+#[test]
+fn preview_bucket_policy_change_never_refills_or_disables_admission() {
+    let now = Instant::now();
+    let mut bucket = PreviewBucket::new(1, now);
+    bucket.take_at(1, now).unwrap();
+    assert_eq!(
+        bucket.take_at(30, now).unwrap_err().error_class,
+        ErrorClass::RateLimited
+    );
+    assert_eq!(
+        bucket.take_at(0, now).unwrap_err().error_class,
+        ErrorClass::InvalidArguments
+    );
+    bucket.take_at(30, now + Duration::from_secs(2)).unwrap();
+}
+
+#[test]
+fn require_impact_true_advisory_unavailable_refused() {
+    for reason in [
+        UnavailableReason::NoPrivilege,
+        UnavailableReason::Timeout,
+        UnavailableReason::Truncated,
+    ] {
+        let impact = ImpactV1 {
+            cost: FieldStatus::Unavailable { reason },
+            ..Default::default()
+        };
+        let error = check_advisory_impact(true, &impact).unwrap_err();
+        assert_eq!(error.error_class, ErrorClass::ImpactAdvisoryUnavailable);
+        assert_eq!(error.impact_advisory.as_ref().unwrap().field, "cost");
+        assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+    }
+    for field in [
+        "rows",
+        "dependents",
+        "effects",
+        "sast",
+        "cost",
+        "locks",
+        "reversibility",
+    ] {
+        let mut value = serde_json::to_value(ImpactV1::default()).unwrap();
+        value[field] = json!({"status":"unavailable", "reason":"timeout"});
+        let impact: ImpactV1 = serde_json::from_value(value).unwrap();
+        let error = check_advisory_impact(true, &impact).unwrap_err();
+        assert_eq!(error.impact_advisory.unwrap().field, field);
+    }
+}
+
+#[test]
+fn require_impact_false_advisory_unavailable_allowed() {
+    let impact = ImpactV1 {
+        cost: unavailable(UnavailableReason::ReadOnlyTxn),
+        ..Default::default()
+    };
+    assert!(check_advisory_impact(false, &impact).unwrap().is_none());
+}
+
+#[test]
+fn require_impact_true_only_unwired_missing_mints_and_discloses_coverage() {
+    let mut facts = crate::dispatch::tests::unit_approval_binding(
+        "coverage",
+        ImpactGenerations {
+            profile: 1,
+            lane: 1,
+        },
+    );
+    let action = ActionKind::ExecuteDdlAdmin;
+    let impact = ImpactV1 {
+        rows: FieldStatus::NotApplicable {
+            reason: oraclemcp_guard::NotApplicableReason::NotDml,
+        },
+        dependents: computed(json!({"complete":true})),
+        effects: computed(json!({"effects":["Unknown"]})),
+        sast: FieldStatus::Estimated {
+            value: json!({"findings":[]}),
+        },
+        reversibility: computed(json!({"kind":"irreversible"})),
+        ..Default::default()
+    };
+    facts.decisive.statement_digest = computed(ActionEnvelopeV1::statement_digest("coverage"));
+    let material = GrantMaterial::new("coverage", &facts).unwrap();
+    let approval = DecisiveApproval::check(
+        &material,
+        &facts,
+        &action,
+        DecisiveMatrixContext {
+            require_impact: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_advisory(true, &impact)
+    .unwrap();
+    let coverage = approval.strict_impact.as_ref().unwrap();
+    assert_eq!(coverage.not_covered, ["cost", "locks"]);
+    assert!(coverage.checked.iter().any(|field| field == "effects"));
+    let grants = ExecGrantStore::new();
+    let identity = ExecGrantBinding::new("s", "l", "p", 1);
+    let token = issue_confirmation_grant(
+        &grants,
+        &identity,
+        Some("test"),
+        &approval,
+        OperatingLevel::Ddl,
+    );
+    assert!(
+        verify_execute_grant_reference(&token, &identity, Some("test"), OperatingLevel::Ddl)
+            .is_some()
+    );
+    // Wiring either producer later automatically joins strict mode; this
+    // makes a name-based cost/locks exclusion fail.
+    for field in ["cost", "locks"] {
+        let mut wired = impact.clone();
+        if field == "cost" {
+            wired.cost = unavailable(UnavailableReason::ReadOnlyTxn);
+        } else {
+            wired.locks = unavailable(UnavailableReason::Truncated);
+        }
+        assert_eq!(
+            check_advisory_impact(true, &wired)
+                .unwrap_err()
+                .impact_advisory
+                .unwrap()
+                .field,
+            field
+        );
+    }
+}
+
 #[derive(Default)]
 struct FactConnection {
     queries: AtomicUsize,
@@ -372,6 +528,129 @@ struct NativeFieldObserver<'a> {
     executions: AtomicUsize,
 }
 
+/// A second Oracle session observes the blocked fixture query before the
+/// field deadline starts and releases its run-owned pipe after measurement.
+#[cfg(feature = "plsql-intelligence")]
+#[test]
+#[ignore = "requires local FREE23 and a catalog-capable fixture account"]
+fn impact_time_budget_respected_live() {
+    use oraclemcp_db::{OracleConnectOptions, connect_oracle};
+    use oraclemcp_guard::{FieldBudget, FieldCaps, FieldMeasure};
+    let reactor = asupersync::runtime::reactor::create_reactor().unwrap();
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .with_reactor(reactor)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let cx = Cx::current().unwrap();
+        let dsn = std::env::var("ORACLEMCP_TEST_DSN").expect("explicit local FREE23 DSN");
+        assert!(dsn.contains(":1523/") && dsn.to_ascii_uppercase().contains("FREEPDB1"));
+        let options = OracleConnectOptions {
+            connect_string: dsn,
+            username: Some(std::env::var("ORACLEMCP_TEST_USER").unwrap()),
+            password: Some(std::env::var("ORACLEMCP_TEST_PASSWORD").unwrap()),
+            ..Default::default()
+        };
+        let conn = connect_oracle(&cx, options.clone()).await.unwrap();
+        let observer = connect_oracle(&cx, options).await.unwrap();
+        assert_eq!(conn.backend(), OracleBackend::RustOracle);
+        let identity = conn
+            .query_rows(
+                &cx,
+                "SELECT SYS_CONTEXT('USERENV','SID') AS SID FROM SYS.DUAL",
+                &[],
+            )
+            .await
+            .unwrap();
+        let sid = identity[0].parse_i64("SID").unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let binds = [OracleBind::String(format!("OMCP_W169_{sid}_{nonce}"))];
+        let mut blocked = Box::pin(conn.query_rows(
+            &cx,
+            "SELECT SYS.DBMS_PIPE.RECEIVE_MESSAGE(:1,10) AS WAIT_RESULT FROM SYS.DUAL",
+            &binds,
+        ));
+        let mut observation = Box::pin(async {
+            for _ in 0..100 {
+                let rows = observer
+                    .query_rows(
+                        &cx,
+                        "SELECT COUNT(*) AS WAITERS FROM SYS.V_$SESSION \
+                         WHERE SID = :1 AND EVENT = 'pipe get' AND STATE = 'WAITING'",
+                        &[OracleBind::I64(sid)],
+                    )
+                    .await
+                    .unwrap();
+                if rows[0].parse_i64("WAITERS") == Some(1) {
+                    return true;
+                }
+            }
+            false
+        });
+        // Start the field deadline only after Oracle reports the blocked wait.
+        let entered = std::future::poll_fn(|task| {
+            if let std::task::Poll::Ready(result) = blocked.as_mut().poll(task) {
+                panic!("fixture pipe wait ended before observation: {result:?}");
+            }
+            observation.as_mut().poll(task)
+        })
+        .await;
+        assert!(
+            entered,
+            "observer never saw the fixture SID waiting on its pipe"
+        );
+        drop(observation);
+
+        let budget = Duration::from_millis(300);
+        let caps = FieldCaps {
+            max_depth: 0,
+            max_count: 1,
+        };
+        let started = Instant::now();
+        let field = FieldBudget::run(started + budget, caps, async {
+            FieldMeasure {
+                value: blocked.await,
+                depth: 0,
+                count: 1,
+            }
+        })
+        .await;
+        let elapsed = started.elapsed();
+
+        observer
+            .execute(
+                &cx,
+                "BEGIN SYS.DBMS_PIPE.PACK_MESSAGE('release'); \
+                 IF SYS.DBMS_PIPE.SEND_MESSAGE(:1,1) <> 0 THEN \
+                 RAISE_APPLICATION_ERROR(-20001,'test pipe release failed'); END IF; END;",
+                &binds,
+            )
+            .await
+            .expect("release the run-owned pipe after measurement");
+        if let Err(error) = conn.close(&cx).await {
+            tracing::warn!(%error, "blocked fixture session disposal");
+        }
+        drop(conn);
+        observer.close(&cx).await.unwrap();
+        assert!(
+            matches!(
+                field,
+                FieldStatus::Unavailable {
+                    reason: UnavailableReason::Timeout
+                }
+            ),
+            "expected the blocked field to report unavailable(timeout), got {field:?}"
+        );
+        assert!(
+            elapsed >= budget && elapsed < Duration::from_secs(3),
+            "300ms field deadline returned after {elapsed:?}"
+        );
+    });
+}
+
 #[cfg(feature = "plsql-intelligence")]
 #[async_trait::async_trait(?Send)]
 impl OracleConnection for NativeFieldObserver<'_> {
@@ -559,6 +838,7 @@ fn context<'a>(
         dependency_budget: DEFAULT_REQUEST_TIMEOUT,
         require_impact: false,
         named_target: None,
+        advisory: None,
     }
 }
 
@@ -1500,6 +1780,7 @@ async fn live_fixture(cx: Cx, case: u8) -> Result<(), String> {
                 dependency_budget: DEFAULT_REQUEST_TIMEOUT,
                 require_impact: false,
                 named_target: None,
+                advisory: None,
             };
             let binds = if case != 3 {
                 Vec::new()

@@ -98,6 +98,10 @@ pub enum ErrorClass {
     ImpactDecisiveUnavailable,
     /// A required impact fact exceeded its completeness bounds.
     ImpactDecisiveTruncated,
+    /// An opted-in profile requires an advisory producer that is unavailable.
+    ImpactAdvisoryUnavailable,
+    /// This lane exhausted its preview bucket before database work began.
+    RateLimited,
     /// A stateful operation (transaction, savepoint, DBMS_OUTPUT) was attempted
     /// without an active session lease (§5.1).
     LeaseRequired,
@@ -152,7 +156,7 @@ pub enum ErrorClass {
 
 impl ErrorClass {
     /// Every currently defined wire error class, in deterministic wire order.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 29] = [
         Self::AtCapacity,
         Self::Busy,
         Self::ChallengeRequired,
@@ -163,6 +167,7 @@ impl ErrorClass {
         Self::FlashbackNotFlashbackable,
         Self::FlashbackRetentionExceeded,
         Self::ForbiddenStatement,
+        Self::ImpactAdvisoryUnavailable,
         Self::ImpactDecisiveTruncated,
         Self::ImpactDecisiveUnavailable,
         Self::InsufficientPrivilege,
@@ -172,6 +177,7 @@ impl ErrorClass {
         Self::ObjectNotFound,
         Self::OperatingLevelTooLow,
         Self::PolicyDenied,
+        Self::RateLimited,
         Self::RepreviewRequired,
         Self::RequestCancelled,
         Self::RuntimeStateRequired,
@@ -196,6 +202,8 @@ impl ErrorClass {
             Self::RepreviewRequired => "requested action differs from its approved preview",
             Self::ImpactDecisiveUnavailable => "a required impact fact is unavailable",
             Self::ImpactDecisiveTruncated => "a required impact fact is incomplete",
+            Self::ImpactAdvisoryUnavailable => "a required advisory impact producer is unavailable",
+            Self::RateLimited => "this lane's preview rate is exhausted",
             Self::LeaseRequired => "operation needs an active stateful session lease",
             Self::ForbiddenStatement => "fail-closed guard refused the statement",
             Self::OperatingLevelTooLow => "session operating level is too low",
@@ -240,6 +248,10 @@ impl ErrorClass {
             Self::ImpactDecisiveTruncated => {
                 "required impact collection exceeded a completeness bound"
             }
+            Self::ImpactAdvisoryUnavailable => {
+                "an opted-in profile requires available advisory impact"
+            }
+            Self::RateLimited => "the lane exhausted its bounded preview token bucket",
             Self::LeaseRequired => "stateful tool invoked outside a leased session",
             Self::ForbiddenStatement => "unprovable side effect or disallowed SQL construct",
             Self::OperatingLevelTooLow => "read-only or lower-level session cap",
@@ -287,6 +299,12 @@ impl ErrorClass {
             }
             Self::ImpactDecisiveUnavailable | Self::ImpactDecisiveTruncated => {
                 "resolve the named impact field's cause and obtain complete bounded facts before requesting a fresh confirmation"
+            }
+            Self::ImpactAdvisoryUnavailable => {
+                "resolve the named advisory producer's cause, then request a fresh preview"
+            }
+            Self::RateLimited => {
+                "wait retry_after_ms, then request a fresh preview on the same lane"
             }
             Self::LeaseRequired => "start or resume a stateful session before using this operation",
             Self::ForbiddenStatement => {
@@ -352,6 +370,7 @@ impl ErrorClass {
         matches!(
             self,
             ErrorClass::Busy
+                | ErrorClass::RateLimited
                 | ErrorClass::AtCapacity
                 | ErrorClass::SessionBusy
                 | ErrorClass::Transient
@@ -819,6 +838,13 @@ pub struct ImpactDecisiveDetail {
     pub reason: String,
 }
 
+/// A wired advisory producer's closed field identifier and unavailable cause.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImpactAdvisoryDetail {
+    pub field: String,
+    pub reason: String,
+}
+
 /// The specific output budget that stopped materialization or serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -938,6 +964,9 @@ pub struct ErrorEnvelope {
     /// Why a required impact proof prevented minting or applying a grant.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub impact_decisive: Option<ImpactDecisiveDetail>,
+    /// Why an opted-in advisory impact policy refused confirmation.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub impact_advisory: Option<ImpactAdvisoryDetail>,
     /// Proven fate of the statement, when the dispatch path can name it.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub statement_outcome: Option<StatementOutcome>,
@@ -967,6 +996,7 @@ impl ErrorEnvelope {
             structured_reason: None,
             custom_tool_quarantine: None,
             impact_decisive: None,
+            impact_advisory: None,
             statement_outcome: None,
             cancel_outcome: None,
             output_truncation: None,
@@ -994,6 +1024,19 @@ impl ErrorEnvelope {
         reason: impl Into<String>,
     ) -> Self {
         self.impact_decisive = Some(ImpactDecisiveDetail {
+            field: field.into(),
+            reason: reason.into(),
+        });
+        self
+    }
+
+    #[must_use]
+    pub fn with_impact_advisory(
+        mut self,
+        field: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        self.impact_advisory = Some(ImpactAdvisoryDetail {
             field: field.into(),
             reason: reason.into(),
         });
@@ -1711,6 +1754,38 @@ mod tests {
     }
 
     #[test]
+    fn impact_advisory_detail_and_rate_retry_hint_roundtrip() {
+        let advisory = ErrorEnvelope::new(
+            ErrorClass::ImpactAdvisoryUnavailable,
+            "wired producer unavailable",
+        )
+        .with_impact_advisory("cost", "read_only_txn")
+        .with_statement_outcome(StatementOutcome::NotStarted);
+        let value = serde_json::to_value(&advisory).unwrap();
+        assert_eq!(value["error_class"], "IMPACT_ADVISORY_UNAVAILABLE");
+        assert_eq!(
+            value["impact_advisory"],
+            serde_json::json!({"field":"cost","reason":"read_only_txn"})
+        );
+        assert!(value.get("impact_decisive").is_none());
+        assert_eq!(
+            serde_json::from_value::<ErrorEnvelope>(value).unwrap(),
+            advisory
+        );
+        let rate = ErrorEnvelope::new(ErrorClass::RateLimited, "preview rate exceeded")
+            .with_retry_after_ms(2000)
+            .with_statement_outcome(StatementOutcome::NotStarted);
+        let value = serde_json::to_value(&rate).unwrap();
+        assert_eq!(value["error_class"], "RATE_LIMITED");
+        assert_eq!(value["retry_after_ms"], 2000);
+        assert!(value.get("impact_advisory").is_none());
+        assert_eq!(
+            serde_json::from_value::<ErrorEnvelope>(value).unwrap(),
+            rate
+        );
+    }
+
+    #[test]
     fn structured_reason_roundtrips_and_omits_empty_fields() {
         let env = ErrorEnvelope::new(ErrorClass::OperatingLevelTooLow, "needs a higher level")
             .with_structured_reason(
@@ -1857,6 +1932,8 @@ mod tests {
 
     #[test]
     fn retryability_matches_class() {
+        assert!(ErrorClass::RateLimited.is_retryable());
+        assert!(!ErrorClass::ImpactAdvisoryUnavailable.is_retryable());
         assert!(ErrorClass::Busy.is_retryable());
         assert!(ErrorClass::AtCapacity.is_retryable());
         assert!(ErrorClass::Transient.is_retryable());

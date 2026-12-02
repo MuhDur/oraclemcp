@@ -65,6 +65,8 @@ pub enum UnavailableReason {
     ProbeValueUnparseable,
     /// The signed custom tool was quarantined after its execution proof changed or failed.
     CustomToolQuarantined,
+    RateLimited,
+    ImpactAdvisoryUnavailable,
 }
 
 impl UnavailableReason {
@@ -85,6 +87,8 @@ impl UnavailableReason {
             ErrorClass::CustomToolQuarantined => Self::CustomToolQuarantined,
             ErrorClass::ImpactDecisiveUnavailable => Self::ImpactDecisiveUnavailable,
             ErrorClass::ImpactDecisiveTruncated => Self::ImpactDecisiveTruncated,
+            ErrorClass::ImpactAdvisoryUnavailable => Self::ImpactAdvisoryUnavailable,
+            ErrorClass::RateLimited => Self::RateLimited,
             ErrorClass::LeaseRequired => Self::LeaseRequired,
             ErrorClass::ForbiddenStatement => Self::ForbiddenStatement,
             ErrorClass::Busy => Self::Busy,
@@ -147,6 +151,8 @@ impl UnavailableReason {
             Self::NotCollected => 39,
             Self::ProbeValueUnparseable => 40,
             Self::CustomToolQuarantined => 41,
+            Self::RateLimited => 42,
+            Self::ImpactAdvisoryUnavailable => 43,
         }
     }
 }

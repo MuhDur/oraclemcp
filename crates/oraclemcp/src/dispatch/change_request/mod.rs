@@ -491,8 +491,12 @@ async fn open(
         .action_fields
         .insert(DecisiveField::EditionExposure, commitment(&enabled)?);
     trigger.bind_into(binding);
+    let binding = &impact.binding;
     let material = GrantMaterial::new(&action, binding).map_err(unavailable)?;
-    let approval = DecisiveApproval::check_fields(&material, binding, OPEN_FIELDS)?;
+    let approval = DecisiveApproval::check_fields(&material, binding, OPEN_FIELDS)?.with_advisory(
+        ctx.profile_classifier.preview_policy().require_impact,
+        &impact,
+    )?;
     let Some(confirm) = confirm else {
         let token = issue_confirmation_grant(
             ctx.execute_grants,
@@ -501,10 +505,12 @@ async fn open(
             &approval,
             OperatingLevel::Ddl,
         );
-        return Ok(
-            json!({"action":"open","status":"preview","base_edition":parent,"child_edition":child,
-            "database":before.database,"editions":lane,"service_initial_edition":lane.service_initial_edition(),"impact":impact,"confirm":token}),
-        );
+        let mut response = json!({"action":"open","status":"preview","base_edition":parent,"child_edition":child,
+            "database":before.database,"editions":lane,"service_initial_edition":lane.service_initial_edition(),"impact":impact,"confirm":token});
+        if let Some(coverage) = &approval.strict_impact {
+            response["strict_impact"] = json!(coverage);
+        }
+        return Ok(response);
     };
     consume_confirmation_grant(ConfirmationGrantRequest {
         approval: &approval,

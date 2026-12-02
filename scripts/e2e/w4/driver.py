@@ -55,7 +55,7 @@ OPTIONAL_CASE_FIELDS = {"setup_phase", "setup_ready_sql", "profile_variant", "au
                         "finding_row_contains", "runtime_retention_probe", "flashback_grant_owner",
                         "environment_skips", "skip_when_capability_missing", "runtime_awr_probe", "audit_optional_prefix", "test_id",
                         "name_alias_matrix", "mask_certificate_audit", "catalog_rows_positive", "view_proof_audit",
-                        "runtime_timeout_probe", "conditional_ddl"}
+                        "runtime_timeout_probe", "conditional_ddl", "runtime_preview_rate_probe"}
 FLASHBACK_OWNER_PROFILES = {
     "w4_diff_as_of_scn_detects_change": "synthetic_owner_rw",
     "w4_impact_rows_read_only_estimate": "synthetic_owner",
@@ -760,6 +760,14 @@ def validate_case(case, filename):
                 and case.get("profile_variant") == "synthetic_owner_short"
                 and case["expect"] == {"error_class": "TIMEOUT"},
                 "runtime timeout probe needs its exact two-second owner query case")
+    if "runtime_preview_rate_probe" in case:
+        require(case["runtime_preview_rate_probe"] is True
+                and case["case_id"] == "w4_impact_rate_limit_holds"
+                and case["tool"] == "oracle_set_session_level"
+                and case["level"] == "READ_ONLY"
+                and case["call"] == {"arguments": {"level": "READ_WRITE", "ttl_seconds": 60}}
+                and case["expect"] == {"error_class": "RATE_LIMITED"},
+                "preview rate probe needs its default 30-preview burst case")
     if case.get("profile_variant") == "synthetic_owner_rw":
         require(case["level"] == "READ_WRITE",
                 "synthetic owner write profile is restricted to explicit READ_WRITE cases")
@@ -1581,7 +1589,15 @@ class HttpClient:
         if params is not None:
             request_object["params"] = params
         request = compact(request_object).encode()
-        status, _, body = self._request("POST", "/mcp", request, session_id=session_id)
+        status, headers, body = self._request("POST", "/mcp", request, session_id=session_id)
+        if status == 429:
+            response = self.decode_body(body)
+            verify_expect({"error_class": "RATE_LIMITED"}, response)
+            delay = tool_payload(response)["structuredContent"]["retry_after_ms"]
+            require(type(delay) is int and delay > 0 and
+                    headers.get("retry-after") == str((delay + 999) // 1000),
+                    "HTTP retry hint must match the lane's replenishment time")
+            return response
         require(status == 200, f"parallel HTTP {method} returned {status}")
         return self.decode_body(body)
 
@@ -2797,6 +2813,115 @@ call_timeout_seconds = 0
             "minimum_seconds": 1, "verdict": "pass"}
 
 
+def verify_preview_rate_refusal(reply):
+    verify_expect({"error_class": "RATE_LIMITED"}, reply)
+    value = tool_payload(reply)["structuredContent"]
+    retry = value.get("retry_after_ms")
+    require(type(retry) is int and 0 < retry <= 2000,
+            "rate refusal needs a positive default-rate retry hint of at most 2 seconds")
+    require(value.get("statement_outcome") == "not_started"
+            and not value.get("confirmation") and not value.get("execute_confirmation"),
+            "rate refusal must prove not_started and mint no confirmation")
+    return retry
+
+
+def preview_rate_probe(client, binary, env, transport, lane):
+    """Live protocol burst on fresh lanes, after actual native reads.
+
+    The in-process dispatcher spy separately proves zero connection calls on
+    refusal. This leg proves the served quota and independent sibling lane.
+    """
+    profile = lane + "_owner_rw"
+    config = tomllib.loads(Path(env["ORACLEMCP_CONFIG"]).read_text())
+    fixture = next(item for item in config["profiles"] if item["name"] == profile)
+    require("preview_rate_per_minute" not in fixture,
+            "rate fixture must exercise the default, not an explicit override")
+    owned_clients = []
+    owned_http_sessions = []
+    try:
+        def fresh_lane():
+            if transport == "http":
+                session = client.new_session()
+                owned_http_sessions.append(session)
+                def rpc(method, params):
+                    return client.session_rpc(session, method, params)
+                switched = tool_payload(rpc("tools/call", {"name": "oracle_switch_profile",
+                    "arguments": {"profile": profile}}))
+                require(switched.get("isError") is not True, "rate fixture profile switch failed")
+            else:
+                fresh = StdioClient(binary, profile, env)
+                owned_clients.append(fresh)
+                initialize(fresh)
+                rpc = fresh.rpc
+            reply = rpc("tools/call", {"name": "oracle_query", "arguments": {
+                "sql": "SELECT 731 AS PROBE_VALUE FROM SYS.DUAL", "max_rows": 1}})
+            verify_expect({"rows": [{"PROBE_VALUE": "731"}]}, reply)
+            return rpc
+
+        primary = fresh_lane()
+        sibling = fresh_lane()
+        call = {"name": "oracle_set_session_level",
+                "arguments": {"level": "READ_WRITE", "ttl_seconds": 60}}
+        started = time.monotonic()
+        for _ in range(30):
+            reply = tool_payload(primary("tools/call", call))
+            require(reply.get("isError") is not True
+                    and isinstance(reply.get("structuredContent", {}).get("confirmation", {}).get("confirm"), str),
+                    "one of the first 30 previews failed or silently dropped its token")
+        refused = primary("tools/call", call)
+        elapsed = time.monotonic() - started
+        require(elapsed < 2, "30-preview burst crossed the 2-second refill interval")
+        retry = verify_preview_rate_refusal(refused)
+        other = tool_payload(sibling("tools/call", call))
+        require(other.get("isError") is not True
+                and isinstance(other.get("structuredContent", {}).get("confirmation", {}).get("confirm"), str),
+                "exhausting one preview lane affected its sibling")
+        # The primary remains exhausted after the sibling call; no lane
+        # replacement or reconnect may silently refill its bucket.
+        repeated = primary("tools/call", call)
+        require(time.monotonic() - started < 2,
+                "sibling check crossed the default refill interval")
+        verify_preview_rate_refusal(repeated)
+        return refused, {"accepted": 30, "refused_request": 31,
+            "retry_after_ms": retry, "burst_seconds": elapsed,
+            "native_reads": 2, "sibling_allowed": True,
+            "same_server_http_sessions": transport == "http", "reconnected_during_burst": False}
+    finally:
+        for fresh in reversed(owned_clients):
+            fresh.close()
+        for session in reversed(owned_http_sessions):
+            status, _, _ = client._request("DELETE", "/mcp", None, session_id=session)
+            require(status in {200, 202, 204}, "rate fixture HTTP session cleanup failed")
+
+
+def preview_rate_selftest():
+    value = {"error_class": "RATE_LIMITED", "retry_after_ms": 2000,
+             "statement_outcome": "not_started"}
+    def reply(fields):
+        return {"jsonrpc": "2.0", "id": 1, "result": {"isError": True,
+            "structuredContent": fields, "content": [{"type": "text", "text": compact(fields)}]}}
+    require(verify_preview_rate_refusal(reply(value)) == 2000, "valid rate refusal rejected")
+    for changed in ({**value, "error_class": "TRANSIENT"},
+                    {**value, "retry_after_ms": 0}, {**value, "retry_after_ms": None},
+                    {**value, "retry_after_ms": True}, {**value, "retry_after_ms": 2001},
+                    {**value, "statement_outcome": "committed"},
+                    {**value, "confirmation": {"confirm": "unexpected"}}):
+        try:
+            verify_preview_rate_refusal(reply(changed))
+        except DriverError:
+            continue
+        raise DriverError("rate verifier accepted a missing hint, different refusal or minted token")
+    with tempfile.TemporaryDirectory() as work:
+        config_path = Path(work) / "profiles.toml"
+        write_lab_config(config_path, "free23", "localhost:1523/FREEPDB1", 19387,
+                         owner="W4O_W41234ABCDEF", cross="W4X_W41234ABCDEF")
+        profiles = tomllib.loads(config_path.read_text())["profiles"]
+        rate = next(item for item in profiles if item["name"] == "free23_owner_rw")
+        require("preview_rate_per_minute" not in rate and rate["username"] == "W4O_W41234ABCDEF",
+                "rate case needs the run-owned account and its default preview quota")
+    print(compact({"selftest": "preview_rate_default_fixture_and_typed_refusal", "verdict": "pass"}))
+
+
 def verify_timeout_budget(reply, elapsed, query_observed):
     verify_expect({"error_class": "TIMEOUT"}, reply)
     require(query_observed, "independent Oracle observer never saw the exact admitted long read")
@@ -3078,6 +3203,8 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
     input_value["profile_variant"] = case.get("profile_variant", "masked")
     if "alias_proof" in case:
         input_value["alias_proof"] = {k: v for k, v in case["alias_proof"].items() if k != "index"}
+    if case.get("runtime_preview_rate_probe"):
+        input_value["runtime_preview_rate_probe"] = True
     if "raw_arguments" in case["call"]:
         input_value["raw_arguments"] = case["call"]["raw_arguments"]
     if case["call"].get("retry"):
@@ -3160,7 +3287,9 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
         phase = case["call"].get("impact_probe_audit")
         if phase:
             phase_start = aliases.audit_offset(audit_path)
-        if case.get("runtime_timeout_probe") and supported:
+        if case.get("runtime_preview_rate_probe") and supported:
+            reply, row["preview_rate"] = preview_rate_probe(client, binary, env, transport, lane)
+        elif case.get("runtime_timeout_probe") and supported:
             row["timeout_zero_startup"] = zero_timeout_startup_probe(binary, env)
             if timeout_calibrations is None:
                 timeout_calibrations = {}
@@ -6119,6 +6248,7 @@ def selftest():
     impact.selftest()
     custom_tools.differential_selftest(sys.modules[__name__])
     current_row_lock_wait_selftest()
+    preview_rate_selftest()
     ci_verdict_selftest()
     alias_and_refusal_verifiers_selftest()
     timeout_budget_selftest()

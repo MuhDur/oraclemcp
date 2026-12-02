@@ -18,6 +18,41 @@ use serde_json::{Value, json};
 
 const MAX_IMPACT_SQL_BYTES: usize = 64 * 1024;
 
+/// Immutable operator policy from the accepted profile generation. Tool
+/// arguments and OAuth grants cannot replace these values.
+#[derive(Clone, Debug)]
+pub(super) struct PreviewPolicy {
+    pub require_impact: bool,
+    pub rate_per_minute: u32,
+    pub plan_table: Option<String>,
+    pub max_query_cost: Option<u64>,
+    pub read_only_standby: bool,
+}
+
+impl Default for PreviewPolicy {
+    fn default() -> Self {
+        Self {
+            require_impact: false,
+            rate_per_minute: 30,
+            plan_table: None,
+            max_query_cost: None,
+            read_only_standby: false,
+        }
+    }
+}
+
+impl PreviewPolicy {
+    pub(super) fn from_profile(profile: &oraclemcp_config::ConnectionProfile) -> Self {
+        Self {
+            require_impact: profile.require_impact(),
+            rate_per_minute: profile.preview_rate_per_minute(),
+            plan_table: profile.explain_plan_table.clone(),
+            max_query_cost: profile.max_query_cost,
+            read_only_standby: profile.read_only_standby(),
+        }
+    }
+}
+
 /// Counts use the ordinary guarded read executor. The mutation collector
 /// supplies proof inputs, never execution permission.
 pub(super) struct RowsImpactContext<'a> {

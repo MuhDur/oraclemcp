@@ -268,6 +268,16 @@ pub const CONNECTION_PROFILE_FIELD_DISPOSITIONS: &[FieldDisposition] = &[
         help: "Refuse a read when a requested optimizer-cost estimate is unavailable; independent of callback-safety evidence. Default false admits with a cost_unavailable observation and readable audit record.",
     },
     FieldDisposition {
+        field: "require_impact",
+        disposition: Disposition::Commented,
+        help: "Require available wired advisory impact before confirmation; default false preserves observations. Missing producer wiring is listed in strict_impact.not_covered; decisive facts remain mandatory either way.",
+    },
+    FieldDisposition {
+        field: "preview_rate_per_minute",
+        disposition: Disposition::Commented,
+        help: "Per-lane preview capacity and refill per minute; default 30, minimum 1. Rate refusals include retry_after_ms and do no preview database work.",
+    },
+    FieldDisposition {
         field: "diagnostics_pack_licensed",
         disposition: Disposition::Commented,
         help: "Explicit operator attestation that this Oracle target is licensed for the Diagnostics Pack; default false. The server also requires Oracle's activation setting before any AWR access.",
@@ -418,6 +428,8 @@ mod tests {
             require_security_feature_evidence: Some(true),
             require_hard_parse_evidence: Some(true),
             require_query_cost_estimate: Some(false),
+            require_impact: Some(false),
+            preview_rate_per_minute: Some(30),
             diagnostics_pack_licensed: Some(false),
             max_subscriptions: Some(4),
             mcp_exposed: Some(true),
@@ -470,8 +482,8 @@ mod tests {
         // Diagnostics Pack licensing is a separate explicit opt-in.
         assert_eq!(
             CONNECTION_PROFILE_FIELD_DISPOSITIONS.len(),
-            46,
-            "ConnectionProfile has 46 serde fields"
+            48,
+            "ConnectionProfile has 48 serde fields"
         );
     }
 

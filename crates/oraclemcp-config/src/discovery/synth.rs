@@ -260,6 +260,8 @@ pub fn synthesize_profiles(
             require_security_feature_evidence: None,
             require_hard_parse_evidence: None,
             require_query_cost_estimate: None,
+            require_impact: None,
+            preview_rate_per_minute: None,
             diagnostics_pack_licensed: None,
             max_subscriptions: None,
             mcp_exposed: None,

@@ -15,6 +15,7 @@
       "level": {"enum": ["READ_ONLY", "READ_WRITE", "DDL", "ADMIN"]},
       "profile_variant": {"enum": ["masked", "synthetic_raw", "synthetic_owner", "synthetic_owner_short", "synthetic_owner_rw", "synthetic_cross_rw", "synthetic_cross_rw_no_dictionary", "synthetic_cross_rw_strict", "protected", "capped_rw", "trusted_views"]},
       "runtime_timeout_probe": {"const": true},
+      "runtime_preview_rate_probe": {"const": true},
       "conditional_ddl": {
         "type": "object", "additionalProperties": false,
         "required": ["scenario", "owner", "name", "object_type"],

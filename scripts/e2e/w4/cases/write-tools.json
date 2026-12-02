@@ -3126,5 +3126,19 @@
       {"sql": "SELECT COUNT(*) FROM SYS.ALL_STAT_EXTENSIONS WHERE OWNER='${owner}' AND TABLE_NAME='T_STATS_${run_id}'", "rows": [[1]]}
     ],
     "audit_expect": [], "on_unsupported": {"error_class": "INVALID_ARGUMENTS"}
+  },
+  {
+    "case_id": "w4_impact_rate_limit_holds",
+    "tool": "oracle_set_session_level",
+    "level": "READ_ONLY",
+    "transports": ["stdio", "http"],
+    "requires": [],
+    "setup": [],
+    "runtime_preview_rate_probe": true,
+    "call": {"arguments": {"level": "READ_WRITE", "ttl_seconds": 60}},
+    "expect": {"error_class": "RATE_LIMITED"},
+    "db_reread": [{"sql": "SELECT 731 FROM SYS.DUAL", "rows": [[731]]}],
+    "audit_expect": [],
+    "on_unsupported": {"error_class": "INVALID_ARGUMENTS"}
   }
 ]

@@ -924,6 +924,15 @@ pub struct ConnectionProfile {
     /// readable audit record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_query_cost_estimate: Option<bool>,
+    /// Refuse confirmation when a wired advisory producer is unavailable.
+    /// Defaults false; missing wiring is disclosed as not covered, and
+    /// decisive impact facts remain mandatory either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_impact: Option<bool>,
+    /// Per-lane preview token-bucket capacity and refill per minute. Defaults
+    /// to 30; zero is invalid. A child cannot raise its parent's limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_rate_per_minute: Option<u32>,
     /// Operator attestation that this Oracle target is licensed for the
     /// Diagnostics Pack. The Oracle activation parameter is checked separately
     /// and does not establish license ownership.
@@ -1017,6 +1026,8 @@ impl std::fmt::Debug for ConnectionProfile {
             )
             .field("call_timeout_seconds", &self.call_timeout_seconds)
             .field("max_query_cost", &self.max_query_cost)
+            .field("require_impact", &self.require_impact)
+            .field("preview_rate_per_minute", &self.preview_rate_per_minute)
             .field(
                 "cumulative_query_cost_budget",
                 &self.cumulative_query_cost_budget,
@@ -1201,6 +1212,18 @@ impl ConnectionProfile {
         self.require_query_cost_estimate == Some(true)
     }
 
+    /// Whether unavailable advisory impact refuses confirmation.
+    #[must_use]
+    pub fn require_impact(&self) -> bool {
+        self.require_impact == Some(true)
+    }
+
+    /// Effective preview capacity/refill for one server-owned lane.
+    #[must_use]
+    pub fn preview_rate_per_minute(&self) -> u32 {
+        self.preview_rate_per_minute.unwrap_or(30)
+    }
+
     /// Whether the operator explicitly attested Diagnostics Pack licensing
     /// for this target. Oracle's `CONTROL_MANAGEMENT_PACK_ACCESS` activation
     /// setting is still checked before AWR use.
@@ -1257,6 +1280,17 @@ impl ConnectionProfile {
     /// Fill every unset (`None`) field of `self` from `parent` — shallow-merge,
     /// child wins. `name` and `base` are never inherited.
     fn inherit_from(&mut self, parent: &ConnectionProfile) {
+        // These two controls only tighten an inherited profile. Caller args
+        // and OAuth scopes have no setting that can lower this policy.
+        if parent.require_impact() {
+            self.require_impact = Some(true);
+        } else if self.require_impact.is_none() {
+            self.require_impact = parent.require_impact;
+        }
+        self.preview_rate_per_minute = match self.preview_rate_per_minute {
+            Some(child) => Some(child.min(parent.preview_rate_per_minute())),
+            None => parent.preview_rate_per_minute,
+        };
         macro_rules! inherit {
             ($($field:ident),* $(,)?) => {$(
                 if self.$field.is_none() { self.$field = parent.$field.clone(); }
@@ -1322,6 +1356,8 @@ impl ConnectionProfile {
             description: self.description.clone(),
             is_default: false,
             call_timeout_seconds: self.call_timeout_seconds,
+            require_impact: self.require_impact(),
+            preview_rate_per_minute: self.preview_rate_per_minute(),
             max_query_cost: self.max_query_cost,
             cumulative_query_cost_budget: self.cumulative_query_cost_budget.clone(),
             connect_timeout_seconds: self.connect_timeout_seconds,
@@ -1339,6 +1375,11 @@ impl ConnectionProfile {
     }
 
     pub(crate) fn validate_thin_routing(&self) -> Result<(), ConfigError> {
+        if self.preview_rate_per_minute == Some(0) {
+            return Err(ConfigError::PreviewRateBelowMinimum {
+                profile: self.name.clone(),
+            });
+        }
         // #48: `call_timeout_seconds = 0` cannot mean "unbounded" — it silently
         // disabled both the per-call and the whole-request timeout. The
         // documented minimum is 1; refuse it at load so no served or doctor
@@ -1410,6 +1451,10 @@ pub struct ProfileMetadata {
     pub is_default: bool,
     /// Optional per-round-trip Oracle call timeout, in seconds.
     pub call_timeout_seconds: Option<u64>,
+    /// Whether unavailable advisory impact refuses confirmation.
+    pub require_impact: bool,
+    /// Preview capacity/refill per minute for one lane.
+    pub preview_rate_per_minute: u32,
     /// Optional per-query cooperative cost ceiling for `oracle_query`.
     pub max_query_cost: Option<u64>,
     /// Optional cumulative optimizer-cost budget enforced per principal.
@@ -1580,6 +1625,8 @@ mod tests {
             require_security_feature_evidence: None,
             require_hard_parse_evidence: None,
             require_query_cost_estimate: None,
+            require_impact: None,
+            preview_rate_per_minute: None,
             diagnostics_pack_licensed: None,
             max_subscriptions: None,
             mcp_exposed: None,
@@ -1594,6 +1641,53 @@ mod tests {
             sql_policy: None,
             base: None,
         }
+    }
+
+    #[test]
+    fn profile_require_impact_default_false() {
+        let config = crate::OracleMcpConfig::from_toml_str(
+            "[[profiles]]\nname='plain'\nconnect_string='synthetic/service'\n",
+        )
+        .unwrap();
+        let profile = &config.profiles[0];
+        assert!(!profile.require_impact());
+        assert_eq!(profile.preview_rate_per_minute(), 30);
+        assert!(!profile.metadata().require_impact);
+        assert_eq!(profile.metadata().preview_rate_per_minute, 30);
+    }
+
+    #[test]
+    fn profile_preview_rate_zero_refused_at_load() {
+        let error = crate::OracleMcpConfig::from_toml_str(
+            "[[profiles]]\nname='zero'\nconnect_string='synthetic/service'\npreview_rate_per_minute=0\n",
+        ).unwrap_err();
+        assert!(
+            matches!(error, ConfigError::PreviewRateBelowMinimum { profile } if profile == "zero")
+        );
+    }
+
+    #[test]
+    fn profile_impact_inheritance_only_tightens() {
+        let config = crate::OracleMcpConfig::from_toml_str(
+            "[[profiles]]\nname='base'\nconnect_string='synthetic/service'\nrequire_impact=true\npreview_rate_per_minute=3\n\n[[profiles]]\nname='attempted_relaxation'\nbase='base'\nrequire_impact=false\npreview_rate_per_minute=50\n\n[[profiles]]\nname='tighter'\nbase='base'\npreview_rate_per_minute=1\n",
+        ).unwrap();
+        let child = config.profile("attempted_relaxation").unwrap();
+        assert!(child.require_impact());
+        assert_eq!(child.preview_rate_per_minute(), 3);
+        let tighter = config.profile("tighter").unwrap();
+        assert!(tighter.require_impact());
+        assert_eq!(tighter.preview_rate_per_minute(), 1);
+    }
+
+    #[test]
+    fn profile_preview_inheritance_keeps_the_default_parent_ceiling() {
+        let config = crate::OracleMcpConfig::from_toml_str(
+            "[[profiles]]\nname='base'\nconnect_string='synthetic/service'\n\n[[profiles]]\nname='child'\nbase='base'\npreview_rate_per_minute=100\n",
+        ).unwrap();
+        assert_eq!(
+            config.profile("child").unwrap().preview_rate_per_minute(),
+            30
+        );
     }
 
     #[test]

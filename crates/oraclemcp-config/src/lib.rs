@@ -1979,6 +1979,8 @@ fn profile_hot_reload_compatible(before: &ConnectionProfile, after: &ConnectionP
         && before.require_security_feature_evidence == after.require_security_feature_evidence
         && before.require_hard_parse_evidence == after.require_hard_parse_evidence
         && before.require_query_cost_estimate == after.require_query_cost_estimate
+        && before.require_impact() == after.require_impact()
+        && before.preview_rate_per_minute() == after.preview_rate_per_minute()
         && before.mcp_exposed == after.mcp_exposed
         && before.dashboard_ddl_workbench == after.dashboard_ddl_workbench
         && before.session_identity == after.session_identity
@@ -2151,6 +2153,12 @@ pub enum ConfigError {
         "profiles.{profile}.call_timeout_seconds = 0 is below the minimum 1 (0 disables both the per-call and whole-request timeout)"
     )]
     CallTimeoutBelowMinimum {
+        /// Profile name.
+        profile: String,
+    },
+    /// Preview admission cannot be disabled with an unbounded zero limit.
+    #[error("profiles.{profile}.preview_rate_per_minute = 0 is below the minimum 1")]
+    PreviewRateBelowMinimum {
         /// Profile name.
         profile: String,
     },
@@ -4151,6 +4159,12 @@ trusted_policy_functions = ['APP.FN', 'APP.PKG.FN', '"Mixed.Owner"."Policy Funct
                 "require_query_cost_estimate",
                 |_| {},
                 |p| p.require_query_cost_estimate = Some(true),
+            ),
+            ("require_impact", |_| {}, |p| p.require_impact = Some(true)),
+            (
+                "preview_rate_per_minute",
+                |_| {},
+                |p| p.preview_rate_per_minute = Some(1),
             ),
             ("mcp_exposed", |_| {}, |p| p.mcp_exposed = Some(false)),
             (

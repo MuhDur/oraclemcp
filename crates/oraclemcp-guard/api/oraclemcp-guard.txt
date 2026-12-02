@@ -3117,6 +3117,7 @@ pub oraclemcp_guard::impact_binding::UnavailableReason::FlashbackNotFlashbackabl
 pub oraclemcp_guard::impact_binding::UnavailableReason::FlashbackRetentionExceeded
 pub oraclemcp_guard::impact_binding::UnavailableReason::ForbiddenStatement
 pub oraclemcp_guard::impact_binding::UnavailableReason::HardParseCallbacks
+pub oraclemcp_guard::impact_binding::UnavailableReason::ImpactAdvisoryUnavailable
 pub oraclemcp_guard::impact_binding::UnavailableReason::ImpactDecisiveTruncated
 pub oraclemcp_guard::impact_binding::UnavailableReason::ImpactDecisiveUnavailable
 pub oraclemcp_guard::impact_binding::UnavailableReason::Internal
@@ -3130,6 +3131,7 @@ pub oraclemcp_guard::impact_binding::UnavailableReason::ObjectNotFound
 pub oraclemcp_guard::impact_binding::UnavailableReason::PlanTableUnverified
 pub oraclemcp_guard::impact_binding::UnavailableReason::PolicyDenied
 pub oraclemcp_guard::impact_binding::UnavailableReason::ProbeValueUnparseable
+pub oraclemcp_guard::impact_binding::UnavailableReason::RateLimited
 pub oraclemcp_guard::impact_binding::UnavailableReason::ReadOnlyTxn
 pub oraclemcp_guard::impact_binding::UnavailableReason::RepreviewRequired
 pub oraclemcp_guard::impact_binding::UnavailableReason::RequestCancelled
@@ -18767,6 +18769,7 @@ pub oraclemcp_guard::UnavailableReason::FlashbackNotFlashbackable
 pub oraclemcp_guard::UnavailableReason::FlashbackRetentionExceeded
 pub oraclemcp_guard::UnavailableReason::ForbiddenStatement
 pub oraclemcp_guard::UnavailableReason::HardParseCallbacks
+pub oraclemcp_guard::UnavailableReason::ImpactAdvisoryUnavailable
 pub oraclemcp_guard::UnavailableReason::ImpactDecisiveTruncated
 pub oraclemcp_guard::UnavailableReason::ImpactDecisiveUnavailable
 pub oraclemcp_guard::UnavailableReason::Internal
@@ -18780,6 +18783,7 @@ pub oraclemcp_guard::UnavailableReason::ObjectNotFound
 pub oraclemcp_guard::UnavailableReason::PlanTableUnverified
 pub oraclemcp_guard::UnavailableReason::PolicyDenied
 pub oraclemcp_guard::UnavailableReason::ProbeValueUnparseable
+pub oraclemcp_guard::UnavailableReason::RateLimited
 pub oraclemcp_guard::UnavailableReason::ReadOnlyTxn
 pub oraclemcp_guard::UnavailableReason::RepreviewRequired
 pub oraclemcp_guard::UnavailableReason::RequestCancelled

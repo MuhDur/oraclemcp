@@ -86,6 +86,8 @@ fn fully_populated_profile() -> ConnectionProfile {
         require_security_feature_evidence: Some(true),
         require_hard_parse_evidence: Some(true),
         require_query_cost_estimate: Some(false),
+        require_impact: Some(false),
+        preview_rate_per_minute: Some(30),
         diagnostics_pack_licensed: Some(false),
         max_subscriptions: Some(4),
         mcp_exposed: Some(true),

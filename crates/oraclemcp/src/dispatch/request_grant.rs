@@ -763,6 +763,10 @@ pub(super) async fn dispatch(
         &candidate.impact.binding,
         &ActionKind::GrantCreate,
         DecisiveMatrixContext::default(),
+    )?
+    .with_advisory(
+        state.profile_classifier.preview_policy().require_impact,
+        &candidate.impact,
     )?;
     let digest = candidate.grant.scope_digest();
     let digest_text = oraclemcp_guard::scoped_grant::hex(&digest);
@@ -812,8 +816,10 @@ pub(super) async fn dispatch(
                 scope,
             ),
         );
-        Ok(
-            json!({"action":"preview","approval_mode":MODE,"changed":false,"scope_digest":digest_text,"impact":candidate.impact,"confirm":confirm}),
-        )
+        let mut response = json!({"action":"preview","approval_mode":MODE,"changed":false,"scope_digest":digest_text,"impact":candidate.impact,"confirm":confirm});
+        if let Some(coverage) = &approval.strict_impact {
+            response["strict_impact"] = json!(coverage);
+        }
+        Ok(response)
     }
 }

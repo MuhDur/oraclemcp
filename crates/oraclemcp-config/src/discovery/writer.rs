@@ -243,6 +243,8 @@ fn render_profile_block(synth_profile: &SynthesizedProfile) -> String {
             "require_security_feature_evidence" => push_commented_scalar(&mut scalars, fd, "true"),
             "require_hard_parse_evidence" => push_commented_scalar(&mut scalars, fd, "true"),
             "require_query_cost_estimate" => push_commented_scalar(&mut scalars, fd, "true"),
+            "require_impact" => push_commented_scalar(&mut scalars, fd, "true"),
+            "preview_rate_per_minute" => push_commented_scalar(&mut scalars, fd, "30"),
             // Diagnostics Pack access remains disabled until the operator
             // explicitly attests licensing for this target.
             "diagnostics_pack_licensed" => push_commented_scalar(&mut scalars, fd, "false"),

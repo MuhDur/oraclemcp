@@ -19,6 +19,7 @@ pub(super) struct ProfileClassifier {
     #[cfg(feature = "plsql-intelligence")]
     trusted_policy_functions: Arc<[String]>,
     read_policy: RoutineReadPolicy,
+    preview_policy: impact::PreviewPolicy,
     finding: SyncMutex<Option<&'static str>>,
 }
 
@@ -33,12 +34,16 @@ impl Default for ProfileClassifier {
             #[cfg(feature = "plsql-intelligence")]
             trusted_policy_functions: Arc::from([]),
             read_policy: RoutineReadPolicy::default(),
+            preview_policy: impact::PreviewPolicy::default(),
             finding: SyncMutex::new(None),
         }
     }
 }
 
 impl ProfileClassifier {
+    pub(super) fn preview_policy(&self) -> &impact::PreviewPolicy {
+        &self.preview_policy
+    }
     pub(super) fn requires_security_feature_evidence(&self) -> bool {
         self.read_policy.security
     }
@@ -67,6 +72,10 @@ impl ProfileClassifier {
         lease: Option<&ProfileGenerationLease>,
     ) -> Self {
         Self {
+            preview_policy: lease
+                .and_then(|lease| lease.config()?.profile(lease.profile()))
+                .map(impact::PreviewPolicy::from_profile)
+                .unwrap_or_default(),
             #[cfg(feature = "plsql-intelligence")]
             trusted_policy_functions: lease
                 .and_then(|lease| lease.config()?.profile(lease.profile()))

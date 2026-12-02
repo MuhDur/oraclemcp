@@ -500,6 +500,7 @@ impl ActiveCustomCatalog {
 }
 
 struct DispatcherState {
+    preview_buckets: HashMap<String, (u64, impact_grants::PreviewBucket)>,
     profile_classifier: served_classifier::ProfileClassifier,
     conn: Box<dyn OracleConnection>,
     stateless_conn: Option<Box<dyn OracleConnection>>,
@@ -831,6 +832,7 @@ impl OracleDispatcher {
                 require_hard_parse_evidence: false,
                 require_query_cost_estimate: false,
                 trusted_views: Arc::from([]),
+                preview_buckets: HashMap::new(),
             }),
             request_timeout: SyncMutex::new(Some(DEFAULT_REQUEST_TIMEOUT)),
             max_query_cost: SyncMutex::new(None),
@@ -934,6 +936,7 @@ impl OracleDispatcher {
                 require_hard_parse_evidence: false,
                 require_query_cost_estimate: false,
                 trusted_views: Arc::from([]),
+                preview_buckets: HashMap::new(),
             }),
             request_timeout: SyncMutex::new(Some(DEFAULT_REQUEST_TIMEOUT)),
             max_query_cost: SyncMutex::new(None),
@@ -6539,6 +6542,7 @@ struct SessionGrantContext<'a> {
     grants: &'a ExecGrantStore,
     binding: &'a ExecGrantBinding,
     generations: ImpactGenerations,
+    require_impact: bool,
 }
 
 fn session_level_gate_json(session: &SessionLevelState, target: OperatingLevel) -> Value {
@@ -6817,6 +6821,10 @@ fn set_session_level(
     );
     let grant_material = oraclemcp_guard::GrantMaterial::new(&grant_envelope, &grant_impact)
         .expect("current impact binding version");
+    let session_impact = ImpactV1 {
+        binding: grant_impact.clone(),
+        ..ImpactV1::default()
+    };
     let approval = DecisiveApproval::check(
         &grant_material,
         &grant_impact,
@@ -6826,7 +6834,8 @@ fn set_session_level(
             has_ddl_event: false,
             ..Default::default()
         },
-    )?;
+    )?
+    .with_advisory(grant_ctx.require_impact, &session_impact)?;
     let confirm = (action == "preview" && matches!(gate, LevelDecision::RequireStepUp { .. }))
         .then(|| {
             issue_confirmation_grant(
@@ -6874,14 +6883,14 @@ fn set_session_level(
     };
 
     if action == "preview" {
-        return Ok(json!({
+        let mut response = json!({
             "changed": false,
             "preview": true,
             "action": "preview",
             "target_level": target,
             "ttl_seconds": ttl_seconds,
             "session": session_level_view(session),
-            "impact": ImpactV1 { binding: grant_impact, ..ImpactV1::default() },
+            "impact": session_impact,
             "gate": session_level_gate_json(session, target),
             "confirmation": if matches!(gate, LevelDecision::RequireStepUp { .. }) {
                 json!({
@@ -6896,7 +6905,12 @@ fn set_session_level(
                 Value::Null
             },
             "next_actions": next_actions,
-        }));
+        });
+        if let Some(coverage) = &approval.strict_impact {
+            response["strict_impact"] =
+                serde_json::to_value(coverage).expect("coverage serializes");
+        }
+        return Ok(response);
     }
 
     match gate {
@@ -9687,6 +9701,7 @@ async fn preview_dml_inner(
         None,
     )
     .await?;
+    let bound_impact = bound_impact.with_routine_calls(&proof, &requested_sql);
     let bound_impact = Box::pin(bound_impact.prepare_action(
         ctx.fact_probe(),
         &requested_sql,
@@ -10255,6 +10270,7 @@ async fn execute_sql_inner(
         proof.compile_parse_digest(),
     )
     .await?;
+    let bound_impact = bound_impact.with_routine_calls(&proof, &args.sql);
     let mut bound_impact = Box::pin(
         bound_impact.prepare_action(
             ctx.fact_probe(),
@@ -13124,6 +13140,7 @@ async fn preview_sql(
                     proof.compile_parse_digest(),
                 )
                 .await?;
+                let captured = captured.with_routine_calls(proof, sql);
                 let mut captured = Box::pin(captured.prepare_action(
                     fact_context,
                     sql,
@@ -13176,7 +13193,9 @@ async fn preview_sql(
     if let Some(tightening) = policy_attachment {
         preview["policy"] = tightening;
     }
-    attach_routine_call_impact(&mut preview, proof, sql);
+    if bound_impact.is_none() {
+        attach_routine_call_impact(&mut preview, proof, sql);
+    }
     proof.attach_compile_parse_binding(&mut preview);
     if let Some(binding) = bound_impact {
         binding.attach(&mut preview);
@@ -13852,6 +13871,109 @@ impl OracleDispatcher {
         attach_argument_deprecations(response, notes)
     }
 
+    async fn admit_preview(
+        &self,
+        cx: &Cx,
+        context: DispatchContext<'_>,
+        name: &str,
+        args: &Value,
+    ) -> Result<(), ErrorEnvelope> {
+        use oraclemcp_core::tools::ApprovalAction;
+        let tool = canonical_tool_name(name);
+        let static_preview = if tool == "oracle_preview_dml" || tool == "oracle_preview_sql" {
+            Some(true)
+        } else if tool == "oracle_change_request" {
+            Some(matches!(
+                parse_args::<change_request::Request>(name, args.clone())?,
+                change_request::Request::Open { confirm: None, .. }
+            ))
+        } else {
+            match crate::registry::approval_action(tool) {
+                Some(ApprovalAction::GrantCreate) => Some(
+                    parse_args::<RequestGrantArgs>(name, args.clone())?.action
+                        == GrantAction::Preview,
+                ),
+                Some(
+                    ApprovalAction::CompileObject
+                    | ApprovalAction::CreateOrReplace
+                    | ApprovalAction::PatchSource,
+                ) => Some(args.get("execute").and_then(Value::as_bool) != Some(true)),
+                Some(ApprovalAction::SetSessionLevel) => {
+                    let parsed: SetSessionLevelArgs = parse_args(name, args.clone())?;
+                    Some(normalized_session_level_action(name, &parsed) == "preview")
+                }
+                Some(_) => Some(false),
+                // Custom tools cannot use this reserved prefix. Ordinary
+                // built-in reads/applies need no preview lock or quota work.
+                None if tool.starts_with("oracle_") => Some(false),
+                None => None,
+            }
+        };
+        if static_preview == Some(false) {
+            return Ok(());
+        }
+        validate_declared_args(name, args)?;
+        validate_json_array_arguments(name, args)?;
+        validate_enum_arguments(name, args)?;
+        let budget = self.dispatch_request_budget(cx, context)?;
+        let mut state = self.state.lock(cx).await.map_err(|error| {
+            use asupersync::sync::LockError;
+            match error {
+                LockError::Cancelled | LockError::TimedOut(_) => DbError::Cancelled(
+                    "preview admission cancelled while waiting for lane state".into(),
+                )
+                .into_envelope(),
+                LockError::Poisoned | LockError::PolledAfterCompletion => {
+                    ErrorEnvelope::new(ErrorClass::Internal, "connection mutex lock failed")
+                }
+            }
+        })?;
+        if cx.is_cancel_requested() || budget.is_exhausted_at(cx.now()) {
+            return Err(
+                DbError::Cancelled("preview admission budget exhausted".into()).into_envelope(),
+            );
+        }
+        let preview = static_preview.unwrap_or_else(|| {
+            let package = match state.custom_catalog.package_plans.get(tool) {
+                Some(plan) => plan
+                    .as_ref()
+                    .is_ok_and(|plan| plan.required_level > OperatingLevel::ReadOnly),
+                None => state.custom_catalog.catalog.pending().iter().any(|signed| {
+                    signed.definition().name == tool && signed.definition().routine.is_some()
+                }),
+            };
+            package
+                && !["confirm", "confirmation_token"].iter().any(|key| {
+                    args.get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| !value.is_empty())
+                })
+        });
+        if !preview {
+            return Ok(());
+        }
+        let rate = state.profile_classifier.preview_policy().rate_per_minute;
+        let lane = context.lane_id().unwrap_or("process").to_owned();
+        let generation = context.lane_generation().unwrap_or(0);
+        let now = Instant::now();
+        let (seen_generation, bucket) = state
+            .preview_buckets
+            .entry(lane)
+            .or_insert_with(|| (generation, impact_grants::PreviewBucket::new(rate, now)));
+        if generation < *seen_generation {
+            return Err(ErrorEnvelope::new(
+                ErrorClass::LeaseRequired,
+                "preview belongs to a retired lane generation",
+            )
+            .with_statement_outcome(StatementOutcome::NotStarted));
+        }
+        if generation != *seen_generation {
+            *seen_generation = generation;
+            *bucket = impact_grants::PreviewBucket::new(rate, now);
+        }
+        bucket.take_at(rate, now)
+    }
+
     async fn dispatch_with_normalized_args(
         &self,
         cx: &Cx,
@@ -13860,6 +13982,7 @@ impl OracleDispatcher {
         args: Value,
         refusal_recorded: &std::cell::Cell<bool>,
     ) -> Result<Value, ErrorEnvelope> {
+        self.admit_preview(cx, context, name, &args).await?;
         let canonical_name = canonical_tool_name(name);
         let preview_sql = args
             .get("sql")
@@ -13940,7 +14063,10 @@ impl OracleDispatcher {
             }
         };
         let sql = preview_sql.unwrap_or_default();
-        if !can_carry_impact || !impact::is_confirmation_preview(&response) {
+        if !can_carry_impact
+            || !impact::is_confirmation_preview(&response)
+            || response.get("strict_impact").is_some()
+        {
             return attach_preview_impact(response);
         }
         let Some((active_profile, generation)) = before_generation else {
@@ -14641,6 +14767,7 @@ impl OracleDispatcher {
                     grants: &state.execute_grants,
                     binding: &grant_binding,
                     generations: impact_generations(&state, context),
+                    require_impact: state.profile_classifier.preview_policy().require_impact,
                 },
                 name,
                 a,
@@ -14753,7 +14880,13 @@ impl OracleDispatcher {
                     scoped_grants: &state.scoped_grants,
                     active_profile: state.active_profile.as_deref(),
                     is_preview: true,
-                    require_impact: false,
+                    require_impact: state.profile_classifier.preview_policy().require_impact,
+                    advisory: Some(impact_grants::AdvisoryProbeContext {
+                        policy: state.profile_classifier.preview_policy(),
+                        backstop: &state.read_only_backstop,
+                        cache: &state.catalog_cache,
+                        level: scoped_level.effective_level(),
+                    }),
                     named_target: None,
                     dependency_budget: impact_grants::dependency_read_budget(
                         state.profile_generation.as_ref(),

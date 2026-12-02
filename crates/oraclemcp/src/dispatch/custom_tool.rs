@@ -1193,6 +1193,22 @@ impl OracleDispatcher {
             masked,
             execution_identity,
         )?;
+        let package_impact = oraclemcp_guard::ImpactV1 {
+            effects: FieldStatus::Computed {
+                value: json!({
+                    "kind": "routine_calls", "effects": fresh.effects,
+                }),
+            },
+            reversibility: impact::compute_reversibility(
+                Some(fresh.required_level),
+                write,
+                parsed.commit,
+                false,
+                isolated,
+            ),
+            binding: binding.clone(),
+            ..Default::default()
+        };
         let approval = DecisiveApproval::check(
             &material,
             &binding,
@@ -1203,6 +1219,10 @@ impl OracleDispatcher {
                 read_only_package: !write,
                 ..Default::default()
             },
+        )?
+        .with_advisory(
+            write && ctx.profile_classifier.preview_policy().require_impact,
+            &package_impact,
         )?;
         if write && parsed.confirm.is_none() {
             let token = issue_confirmation_grant(
@@ -1216,6 +1236,12 @@ impl OracleDispatcher {
                 "required_level":fresh.required_level.as_str(), "confirmation_token":token,
                 "commit":parsed.commit, "irreversible":ddl, "impact":{"binding":binding}});
             attach_package_observation(&mut preview, &fresh);
+            if let Some(coverage) = &approval.strict_impact {
+                preview["impact"] =
+                    serde_json::to_value(&package_impact).expect("impact serializes");
+                preview["strict_impact"] =
+                    serde_json::to_value(coverage).expect("coverage serializes");
+            }
             return Ok(preview);
         }
         let confirmation = if write {
