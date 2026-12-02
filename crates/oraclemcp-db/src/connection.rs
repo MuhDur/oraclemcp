@@ -11270,6 +11270,13 @@ mod tests {
         }
     }
 
+    fn connect_test_runtime() -> asupersync::runtime::Runtime {
+        RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap()
+    }
+
     fn assert_connect_deadline(descriptor: String, timeout: Duration) {
         let options = OracleConnectOptions {
             connect_string: descriptor,
@@ -11278,10 +11285,7 @@ mod tests {
             connect_timeout: Some(timeout),
             ..Default::default()
         };
-        let runtime = RuntimeBuilder::current_thread()
-            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
-            .build()
-            .unwrap();
+        let runtime = connect_test_runtime();
         let start = std::time::Instant::now();
         let result =
             runtime.block_on(async { connect_oracle(&Cx::current().unwrap(), options).await });
@@ -11300,23 +11304,41 @@ mod tests {
 
     #[test]
     fn stalled_tls_handshake_honors_profile_connect_timeout() {
-        use std::io::Read;
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        assert_connect_deadline(
-            format!(
-                "(DESCRIPTION=(RETRY_COUNT=1)(RETRY_DELAY=2)(ADDRESS=(PROTOCOL=TCPS)(HOST=localhost)(PORT={port}))(CONNECT_DATA=(SERVICE_NAME=TEST)))"
-            ),
-            Duration::from_secs(1),
-        );
-        listener.set_nonblocking(true).unwrap();
-        let (mut socket, _) = listener.accept().expect("server reached the TCP listener");
-        socket
-            .set_read_timeout(Some(Duration::from_secs(1)))
+        use asupersync::io::AsyncReadExt;
+        let runtime = connect_test_runtime();
+        let listener = runtime
+            .block_on(asupersync::net::TcpListener::bind(("127.0.0.1", 0)))
             .unwrap();
-        let mut header = [0; 5];
-        socket.read_exact(&mut header).unwrap();
-        assert_eq!(&header[..2], &[0x16, 0x03], "TLS ClientHello record");
+        let address = listener.local_addr().unwrap();
+        let descriptor = format!(
+            "(DESCRIPTION=(RETRY_COUNT=1)(RETRY_DELAY=2)(ADDRESS=(PROTOCOL=TCPS)(HOST={})(PORT={}))(CONNECT_DATA=(SERVICE_NAME=TEST)))",
+            address.ip(),
+            address.port()
+        );
+        std::thread::scope(|scope| {
+            let client =
+                scope.spawn(move || assert_connect_deadline(descriptor, Duration::from_secs(1)));
+            let peer = runtime.block_on(async {
+                let observe = async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut hello = [0; 6];
+                    socket.read_exact(&mut hello).await.unwrap();
+                    assert_eq!(&hello[..2], &[0x16, 0x03], "TLS handshake record");
+                    assert_eq!(hello[5], 0x01, "TLS ClientHello message");
+                    socket
+                };
+                asupersync::time::timeout(
+                    Cx::current().unwrap().now(),
+                    Duration::from_secs(5),
+                    observe,
+                )
+                .await
+                .expect("loopback peer observed the TLS ClientHello")
+            });
+            // Hold the accepted peer open without replying until the configured deadline fires.
+            client.join().unwrap();
+            drop(peer);
+        });
     }
 
     #[test]
