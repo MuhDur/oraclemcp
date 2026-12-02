@@ -129,7 +129,7 @@ in [`oraclemcp.example.toml`](../oraclemcp.example.toml).
 | `profiles.oci.wallet_password_ref` | secret ref | none | no | yes | 1 | Secret reference for an encrypted-wallet password. |
 | `profiles.oci.ssl_server_dn_match` | bool | driver default | no | no | 1 | Override Oracle server-certificate DN matching. |
 | `profiles.oci.ssl_server_cert_dn` | string | none | no | yes | 1 | Exact expected server-certificate DN. |
-| `profiles.oci.use_sni` | bool | driver default | no | no | 1 | Override TCPS SNI behavior. |
+| `profiles.oci.use_sni` | bool | on for ADB wallet/TCPS endpoints | no | no | 1 | Override TCPS SNI behavior. Other endpoints use the driver default. |
 | `profiles.oci.use_iam_token` | bool | false | no | no | 1 | Authenticate with a pre-fetched OCI IAM database token instead of a password. |
 | `profiles.oci.iam_config_profile` | string | none | no | yes | 1 | ~/.oci/config profile name for an IAM token (parses; reserved). |
 | `profiles.oci.token_env` | string | ORACLEMCP_IAM_TOKEN | no | yes | 1 | Name of an env var holding the pre-fetched IAM token (a reference, not the value). |
@@ -368,7 +368,7 @@ field is unset after inheritance.
 | `wallet_password_ref` | string | none | Secret reference for an encrypted-wallet password. Use `env:`, `file:`, `keyring:`, or future `vault:` for production; `literal:` is dev-only and rejected when `protected = true`. |
 | `ssl_server_dn_match` | bool | none (driver default) | Override server-certificate DN matching. |
 | `ssl_server_cert_dn` | string | none | Exact expected server-certificate DN. |
-| `use_sni` | bool | none (driver default) | Override TCPS SNI behavior. A wallet does not imply SNI; set `true` only when the endpoint's routing name is a rustls-valid DNS name. Oracle routing tokens used by the CPython driver do not fit rustls `ServerName`, so host-as-SNI may skip Oracle's one-negotiation routing fast path without breaking TCPS connectivity. |
+| `use_sni` | bool | on for ADB wallet/TCPS endpoints | With a configured wallet and an Oracle Cloud ADB host and service over TCPS, the server enables SNI. Set `false` to omit the extension. Other profiles keep the driver default unless you explicitly set this option. Certificate-chain and server-name verification apply independently. |
 | `use_iam_token` | bool | `false` | Authenticate with an OCI IAM database token. When set, a pre-fetched token (a JWT) is resolved at connect time from `token_env`/`token_file`/`token_exec` (or the built-in `ORACLEMCP_IAM_TOKEN`) and injected over TCPS — see [Auth modes](#auth-modes). |
 | `iam_config_profile` | string | none | `~/.oci/config` profile name for the IAM token. Parses; inert today (reserved for a future OCI-SDK token source). |
 | `token_env` | string | none | Name of an environment variable holding the pre-fetched IAM token (a *reference*, not the token). When unset, the built-in `ORACLEMCP_IAM_TOKEN` is read. Resolved fresh on every connect; never persisted or logged. |

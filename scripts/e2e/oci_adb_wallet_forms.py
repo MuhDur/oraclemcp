@@ -51,7 +51,8 @@ def wallet_form(form, stock, work, password):
     return (path if standalone else directory), True
 
 
-def probe(binary, work, descriptor, schema, wallet, requires_password, blackhole=False):
+def probe(binary, work, descriptor, schema, wallet, requires_password, blackhole=False,
+          *, use_sni=True, observe=None, extra_env=None):
     profile = "wallet_probe"
     config = work / "profiles.toml"
     timeout = 3 if blackhole else 60
@@ -61,7 +62,8 @@ def probe(binary, work, descriptor, schema, wallet, requires_password, blackhole
         f'connect_string = {json.dumps(descriptor)}\ncredential_ref = "env:RUN_SCHEMA_PASSWORD"\n'
         f'default_level = "READ_ONLY"\nmax_level = "READ_ONLY"\nconnect_timeout_seconds = {timeout}\n'
         + (f'[profiles.oci]\nwallet_location = {json.dumps(str(wallet))}\n'
-           'ssl_server_dn_match = true\nuse_sni = true\n' if wallet else "")
+           'ssl_server_dn_match = true\n' if wallet else "")
+        + (f'use_sni = {str(use_sni).lower()}\n' if wallet and use_sni is not None else "")
         + ('wallet_password_ref = "env:ADB_WALLET_PASSWORD"\n' if requires_password else ""),
         encoding="utf-8",
     )
@@ -76,7 +78,9 @@ def probe(binary, work, descriptor, schema, wallet, requires_password, blackhole
         with config.open("a", encoding="utf-8") as file:
             file.write('\n[[profiles]]\nname = "bootstrap"\nusername = "PROBE"\n'
                        'connect_string = "127.0.0.1:1/TEST"\ncredential_ref = "env:RUN_SCHEMA_PASSWORD"\n')
-    client = StdioClient(binary, "bootstrap" if blackhole else profile, env)
+    if extra_env:
+        env.update(extra_env)
+    client = StdioClient(binary, "bootstrap" if blackhole else profile, env, observe=observe)
     try:
         initialize(client)
         def call(name, arguments):
@@ -106,6 +110,9 @@ def probe(binary, work, descriptor, schema, wallet, requires_password, blackhole
             raise ValueError("governed SELECT returned an unexpected result")
     finally:
         client.close()
+        if observe:
+            for reader in client.readers:
+                reader.join(timeout=5)
 
 
 def main():

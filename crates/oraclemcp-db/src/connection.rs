@@ -185,6 +185,20 @@ pub const DRIVER_VERSION: &str = oraclemcp_driver_cx::VERSION;
 struct ResolvedConnectTarget {
     connect_string: String,
     uses_tcps: bool,
+    wallet_adb_sni: bool,
+}
+
+// Match the Oracle cloud host and service forms accepted by driver-cx's
+// host-as-SNI fallback. A generic TCPS wallet can require SNI to stay off.
+fn adb_dns_prefix(name: &str) -> Option<&str> {
+    [
+        ".oraclecloud.com.au",
+        ".oraclegovcloud.com",
+        ".oraclecloud.eu",
+        ".oraclecloud.com",
+    ]
+    .iter()
+    .find_map(|suffix| name.strip_suffix(suffix))
 }
 
 /// The directory whose `tnsnames.ora` resolves a bare connect alias: the
@@ -249,9 +263,31 @@ fn resolve_selected_connect_target(
                 .to_owned(),
         )
     })?;
+    let wallet_adb_sni = opts.wallet_location.is_some()
+        && descriptor.descriptions.iter().all(|description| {
+            let service = description
+                .connect_data
+                .service_name
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            adb_dns_prefix(&service)
+                .is_some_and(|name| name.contains(".adb.") || name.ends_with(".adb"))
+                && description.addresses().all(|addr| {
+                    let host = addr
+                        .host
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    addr.protocol.is_tls()
+                        && adb_dns_prefix(&host)
+                            .is_some_and(|name| name.split('.').any(|label| label == "adb"))
+                })
+        });
     Ok(ResolvedConnectTarget {
         connect_string,
         uses_tcps: address.protocol.is_tls(),
+        wallet_adb_sni,
     })
 }
 
@@ -3256,7 +3292,10 @@ mod driver {
         if let Some(dn) = &opts.ssl_server_cert_dn {
             connect_options = connect_options.with_ssl_server_cert_dn(dn.clone());
         }
-        if let Some(use_sni) = opts.use_sni {
+        if let Some(use_sni) = opts
+            .use_sni
+            .or(selected_target.wallet_adb_sni.then_some(true))
+        {
             connect_options = connect_options.with_use_sni(use_sni);
         }
         Ok(connect_options)
@@ -10880,8 +10919,8 @@ mod tests {
     }
 
     #[test]
-    fn thin_connect_options_leave_wallet_sni_at_driver_default() {
-        let opts = OracleConnectOptions {
+    fn thin_connect_options_default_sni_only_for_adb_wallet_tcps() {
+        let mut opts = OracleConnectOptions {
             connect_string: "tcps://adb.example.com/service".to_owned(),
             username: Some("app".to_owned()),
             password: Some("secret".to_owned()),
@@ -10892,10 +10931,53 @@ mod tests {
         let connect = driver::to_connect_options(&opts).expect("connect options");
 
         assert_eq!(connect.wallet_location(), Some("/wallets/private"));
-        assert!(!connect.use_sni(), "wallets no longer force SNI on");
+        assert!(
+            !connect.use_sni(),
+            "a generic TCPS wallet keeps the driver default"
+        );
         assert!(connect.ssl_server_dn_match());
         assert_eq!(connect.wallet_password(), None);
         assert_eq!(connect.ssl_server_cert_dn(), None);
+        for (dsn, default) in [
+            (
+                "tcps://adb.test-region.oraclecloud.com/synthetic_high.adb.oraclecloud.com",
+                true,
+            ),
+            (
+                "tcps://pe.adb.test-region.oraclecloud.eu/synthetic_high.adb.test-region.oraclecloud.eu",
+                true,
+            ),
+            ("tcps://adb.test-region.oraclecloud.com/FREEPDB1", false),
+            (
+                "tcps://adb.example.test/synthetic_high.adb.oraclecloud.com",
+                false,
+            ),
+            (
+                "tcps://adb.test-region.oraclecloud.com.example.test/synthetic_high.adb.oraclecloud.com",
+                false,
+            ),
+            (
+                "tcp://adb.test-region.oraclecloud.com/synthetic_high.adb.oraclecloud.com",
+                false,
+            ),
+        ] {
+            opts.connect_string = dsn.to_owned();
+            for setting in [None, Some(false), Some(true)] {
+                opts.use_sni = setting;
+                let connect = driver::to_connect_options(&opts).expect("connect options");
+                assert_eq!(
+                    connect.use_sni(),
+                    setting.unwrap_or(default),
+                    "{dsn} {setting:?}"
+                );
+                assert!(connect.ssl_server_dn_match());
+            }
+        }
+        opts.connect_string =
+            "tcps://adb.test-region.oraclecloud.com/synthetic_high.adb.oraclecloud.com".to_owned();
+        opts.wallet_location = None;
+        opts.use_sni = None;
+        assert!(!driver::to_connect_options(&opts).unwrap().use_sni());
     }
 
     #[test]

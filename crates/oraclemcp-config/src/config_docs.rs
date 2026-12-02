@@ -153,7 +153,7 @@ static DOCS: &[ConfigFieldDoc] = &[
     doc!("profiles.oci.wallet_password_ref", "secret ref", "none", false, true, "1", "Secret reference for an encrypted-wallet password."),
     doc!("profiles.oci.ssl_server_dn_match", "bool", "driver default", false, false, "1", "Override Oracle server-certificate DN matching."),
     doc!("profiles.oci.ssl_server_cert_dn", "string", "none", false, true, "1", "Exact expected server-certificate DN."),
-    doc!("profiles.oci.use_sni", "bool", "driver default", false, false, "1", "Override TCPS SNI behavior."),
+    doc!("profiles.oci.use_sni", "bool", "on for ADB wallet/TCPS endpoints", false, false, "1", "Override TCPS SNI behavior. Other endpoints use the driver default."),
     doc!("profiles.oci.use_iam_token", "bool", "false", false, false, "1", "Authenticate with a pre-fetched OCI IAM database token instead of a password."),
     doc!("profiles.oci.iam_config_profile", "string", "none", false, true, "1", "~/.oci/config profile name for an IAM token (parses; reserved)."),
     doc!("profiles.oci.token_env", "string", "ORACLEMCP_IAM_TOKEN", false, true, "1", "Name of an env var holding the pre-fetched IAM token (a reference, not the value)."),

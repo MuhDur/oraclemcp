@@ -40,7 +40,8 @@ Modes:
   --tier-c             tier-C lane: zero-cost check, discover every free-tier
                        enabled ADB version, then per version (one at a time)
                        provision -> python-oracledb control connect -> oraclemcp
-                       doctor attempt -> run schema open -> --run hook -> close
+                       doctor attempt -> run schema open -> stock TLS, default
+                       SNI and wrong-CA checks -> --run hook -> close
                        -> destroy; zero-cost check again; write the scanned
                        results JSON. Requires ORACLEMCP_REAL_ADB_NON_CUSTOMER_ASSERTION=1.
   --selftest           offline checks of version filter, ownership and
@@ -1067,6 +1068,35 @@ while True:
     schema_open=true
   else
     lane_ok=false
+  fi
+
+  if [ "$schema_open" = true ]; then
+    tls_rows="$run_dir/tls_cases.jsonl"
+    if ! env RUN_SCHEMA_PASSWORD="$run_schema_password" ADB_WALLET_PASSWORD="$wallet_password" \
+      "$oci_python" "$ROOT/scripts/e2e/oci_adb_tls.py" "$bootstrap_binary" \
+      "$run_dir/admin_connect_string" "$wallet_dir" "$run_schema" "$db_version" \
+      >"$tls_rows" 2>"$run_dir/tls_cases.log"; then
+      lane_ok=false
+    fi
+    if jq -se --arg v "$db_version" '
+      (map(.case_id) == ["w9_b6_trust_union_real_adb", "w9_sni_default_real_adb",
+                         "w9_sni_explicit_real_adb", "w9_wrong_ca_real_adb", "w9_sni_opt_out_real_adb"]) and
+      all(.[]; .version == $v and (.verdict == "pass" or .verdict == "fail")
+        and (.chain_kind == "adb_ca" or .chain_kind == "public_ca" or .chain_kind == null)
+        and ((.sni_sent | type) == "boolean" or .sni_sent == null)
+        and ((.tls_established | type) == "boolean") and .gating == true
+        and (if .case_id == "w9_b6_trust_union_real_adb" then
+            ((.system_only_query|type) == "boolean" and (.wallet_only_query|type) == "boolean")
+          else (has("system_only_query") or has("wallet_only_query") | not) end)
+        and (del(.system_only_query,.wallet_only_query)|keys ==
+          ["case_id","chain_kind","gating","sni_sent","tls_established","verdict","version"]))
+      ' "$tls_rows" >/dev/null; then
+      cat "$tls_rows" >>"$steps_file"
+      jq -se 'all(.[]; .verdict == "pass")' "$tls_rows" >/dev/null || lane_ok=false
+    else
+      oci_step w9_tls_observations act "five classified ADB handshake observations" "incomplete" fail
+      lane_ok=false
+    fi
   fi
 
   if [ "$schema_open" = true ] && [ "$wallet_forms" = true ]; then
