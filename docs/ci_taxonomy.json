@@ -818,6 +818,18 @@
       "path_filtered": false
     },
     {
+      "check_name": "execute candidate release image",
+      "tier": "release",
+      "workflow": "Release",
+      "workflow_file": "release.yml",
+      "job_id": "rehearsal-image",
+      "triggers": [
+        "push",
+        "workflow_dispatch"
+      ],
+      "path_filtered": false
+    },
+    {
       "check_name": "execute x86_64-apple-darwin archive",
       "tier": "release",
       "workflow": "Release",
@@ -927,11 +939,12 @@
     },
     {
       "check_name": "tier-C W4 (XE 18, XE 21, FREE 23ai)",
-      "tier": "manual",
+      "tier": "release",
       "workflow": "Release",
       "workflow_file": "release.yml",
       "job_id": "tier-c-w4",
       "triggers": [
+        "push",
         "workflow_dispatch"
       ],
       "path_filtered": false
@@ -1114,6 +1127,7 @@
         "execute aarch64-apple-darwin archive",
         "execute aarch64-unknown-linux-gnu archive",
         "execute aarch64-unknown-linux-musl archive",
+        "execute candidate release image",
         "execute x86_64-apple-darwin archive",
         "execute x86_64-pc-windows-msvc archive",
         "execute x86_64-unknown-linux-gnu archive",
@@ -1147,7 +1161,6 @@
       "Windows audit native workspace",
       "promote attested digest",
       "publish server.json",
-      "tier-C W4 (XE 18, XE 21, FREE 23ai)",
       "validate immutable release",
       "verify immutable release source",
       "verify registry listing"
@@ -1166,6 +1179,7 @@
       "execute aarch64-apple-darwin archive",
       "execute aarch64-unknown-linux-gnu archive",
       "execute aarch64-unknown-linux-musl archive",
+      "execute candidate release image",
       "execute x86_64-apple-darwin archive",
       "execute x86_64-pc-windows-msvc archive",
       "execute x86_64-unknown-linux-gnu archive",
@@ -1178,6 +1192,7 @@
       "publish MCP registry entry",
       "release acceptance suite (B.12)",
       "release gates",
+      "tier-C W4 (XE 18, XE 21, FREE 23ai)",
       "verify MCP registry entry",
       "web bundle (npm ci + vite build)"
     ],

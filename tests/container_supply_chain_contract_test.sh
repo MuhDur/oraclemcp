@@ -22,6 +22,7 @@ import importlib.util
 import pathlib
 import re
 import sys
+from unittest.mock import patch
 
 root = pathlib.Path(sys.argv[1])
 ci = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -220,6 +221,22 @@ def validate_release(workflow: str) -> None:
     require(re.search(r"--expect-engine(?:=|\s+)false\b", workflow) is None,
             "release artifacts must require the engine-enabled surface")
     require("artifact-acceptance" in workflow, "release publish gates do not depend on archive acceptance")
+    image = re.search(r"^  rehearsal-image:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n)",
+                      workflow, re.MULTILINE | re.DOTALL)
+    require(image is not None, "release rehearsal image job is missing")
+    image_job = image.group("body")
+    for step in ('docker build --target runtime --iidfile "$RUNNER_TEMP/runtime.iid" .',
+                 'image="$(cat "$RUNNER_TEMP/runtime.iid")"',
+                 'release_artifact_acceptance.py --image "$image"'):
+        require(step in image_job, f"release rehearsal image job lacks {step}")
+    require("packages: write" not in image_job and "--push" not in image_job
+            and "docker push" not in image_job, "rehearsal image may publish")
+    for publisher in ("release", "publish-crates", "docker", "publish-mcp-registry"):
+        job = re.search(rf"^  {publisher}:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n)",
+                        workflow, re.MULTILINE | re.DOTALL)
+        require(job is not None and "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')"
+                in job.group("body").split("    steps:", 1)[0],
+                f"{publisher} must require a tag push; a manual dispatch can also target a tag")
 
 
 def validate_docker_recovery(workflow: str) -> None:
@@ -483,6 +500,18 @@ for surface in ("--json info", "tools/list"):
             else:
                 raise AssertionError(f"{surface} accepted incorrect engine={engine} tool {tool}")
 
+# The Windows sampler returns bytes; ps returns KiB. Unrelated processes on
+# the shared runner must never contribute to a target's measurement.
+metrics_spec = importlib.util.spec_from_file_location(
+    "release_build_metrics", root / "scripts/release_build_metrics.py")
+metrics = importlib.util.module_from_spec(metrics_spec)
+metrics_spec.loader.exec_module(metrics)
+for platform, multiplier in (("nt", 1), ("posix", 1024)):
+    with patch.object(metrics.os, "name", platform), patch.object(
+        metrics.subprocess, "check_output", return_value="10 1 7\n11 10 5\n12 11 3\n13 1 30000\n"
+    ):
+        require(metrics.process_tree_rss(10) == 15 * multiplier, "release build RSS tree or units changed")
+
 validate_ci(ci)
 validate_release(release)
 validate_docker_recovery(docker_recovery)
@@ -514,6 +543,12 @@ rejects("engine-free artifact check expects the engine", validate_ci,
 rejects("release artifact check opts out of the engine", validate_release,
         release.replace('release_artifact_acceptance.py --binary "$binary"',
                         'release_artifact_acceptance.py --binary "$binary" --expect-engine false', 1))
+rejects("rehearsal image is built but never executed", validate_release,
+        release.replace('release_artifact_acceptance.py --image "$image" --target linux-amd64-rehearsal',
+                        'echo "image built"', 1))
+rejects("manual tag dispatch could publish crates", validate_release,
+        release.replace("    if: ${{ github.event_name == 'push' && startsWith",
+                        "    if: ${{ startsWith", 1))
 rejects("missing native archive acceptance target", validate_release,
         release.replace("            runner: macos-15\n            archive: tar.gz", "            runner: macos-15\n            archive: tar.gz", 1)
         .replace("          - target: aarch64-apple-darwin\n            runner: macos-15\n            archive: tar.gz\n", "", 1))

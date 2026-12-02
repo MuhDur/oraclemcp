@@ -28,6 +28,7 @@ if [ ! -x "$bin" ]; then
   echo "plsql-feature-lane: FAIL — built binary not found at $bin" >&2
   exit 1
 fi
+python3 scripts/release_artifact_acceptance.py --binary "$bin" --target default-build
 
 info="$("$bin" --json info)"
 check_info() {

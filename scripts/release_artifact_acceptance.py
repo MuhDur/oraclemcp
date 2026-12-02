@@ -80,7 +80,6 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="oraclemcp-release-acceptance-") as home:
         env = os.environ.copy()
-        env.update({"HOME": home, "XDG_CONFIG_HOME": f"{home}/.config", "XDG_STATE_HOME": f"{home}/.local/state"})
         config = Path(home) / "profiles.toml"
         config.write_text(
             'schema_version = 2\n'
@@ -92,7 +91,13 @@ def main() -> int:
             'max_level = "READ_ONLY"\n',
             encoding="utf-8",
         )
-        env["ORACLEMCP_CONFIG"] = str(config)
+        if args.image:
+            # Docker needs the caller's context. Only this synthetic file is
+            # mounted into the container, whose configured user reads it.
+            config.chmod(0o644)
+        else:
+            env.update(HOME=home, XDG_CONFIG_HOME=f"{home}/.config",
+                       XDG_STATE_HOME=f"{home}/.local/state", ORACLEMCP_CONFIG=str(config))
         version = run(command_for(args.binary, args.image, "--version", config), env=env)
         if version.returncode != 0:
             raise RuntimeError(f"--version failed ({version.returncode}): {version.stderr.decode(errors='replace')}")

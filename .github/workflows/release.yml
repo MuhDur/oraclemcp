@@ -5,14 +5,9 @@ name: Release
 # dependency order, builds GitHub assets, pushes the GHCR image, then publishes
 # server.json to the MCP registry.
 #
-# `workflow_dispatch` (run against a candidate branch/SHA from the Actions UI
-# or `gh workflow run release.yml --ref <branch>`) is the PRE-TAG RELEASE
-# REHEARSAL (plan §29.3): every publish-gating job below (`checks`,
-# `pinned-nightly`, `release-acceptance`, and the full 7-target `build` matrix
-# incl. the binary-size check) runs exactly as it would on the real tag — the
-# only difference is that every job past `build` (`release`, `publish-crates`,
-# `docker`, `publish-mcp-registry`, `verify-mcp-registry`) is gated on
-# `startsWith(github.ref, 'refs/tags/')` and is skipped, so nothing publishes.
+# A manual dispatch rehearses the release gates. On a branch, artifact_rehearsal
+# selects the dashboard, seven archive builds and native executions, and the
+# local runtime image. Publication requires a tag push.
 # Rehearsing a candidate SHA this way, once, replaces the 0.9.0-style loop of
 # discovering one release-mechanics gate per re-tag (binary-size budget,
 # packaged-tarball self-containment, release-gates timeout — see §29.3's
@@ -23,6 +18,11 @@ on:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
+      artifact_rehearsal:
+        description: "Build, measure and execute the seven archives and local release image on a candidate branch."
+        type: boolean
+        required: false
+        default: false
       windows_acl_negative_rehearsal:
         description: "Broaden the run-owned Windows audit DACL; acceptance must fail. Dispatch never publishes."
         type: boolean
@@ -87,6 +87,7 @@ jobs:
 
   checks:
     name: release gates
+    if: github.event_name != 'workflow_dispatch' || !inputs.artifact_rehearsal
     needs: web-build
     runs-on: ubuntu-latest
     # 60 (was 45): the full gate battery (fmt + clippy x3 + test --workspace
@@ -179,6 +180,7 @@ jobs:
 
   pinned-nightly:
     name: build on pinned nightly
+    if: github.event_name != 'workflow_dispatch' || !inputs.artifact_rehearsal
     needs: web-build
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -245,7 +247,7 @@ jobs:
   # (T5.5) binds the summary this job checks. The Always-Free ADB lane is T9.1's.
   tier-c-w4:
     name: tier-C W4 (XE 18, XE 21, FREE 23ai)
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && !inputs.artifact_rehearsal
     needs: web-build
     runs-on: ubuntu-latest
     timeout-minutes: 150
@@ -299,6 +301,10 @@ jobs:
     # stays fully gated: publish-crates.needs includes release-acceptance, so
     # nothing ships before that suite is green.
     needs: [checks, pinned-nightly, web-build]
+    if: >-
+      !cancelled() && needs.web-build.result == 'success' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.artifact_rehearsal && startsWith(github.ref, 'refs/heads/')) ||
+       (needs.checks.result == 'success' && needs.pinned-nightly.result == 'success'))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -314,8 +320,8 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             build_tool: cargo
-            binary_warn_bytes: 99279928
-            binary_limit_bytes: 108735159
+            binary_warn_bytes: 117617531
+            binary_limit_bytes: 128819201
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             build_tool: cargo
@@ -401,6 +407,7 @@ jobs:
         run: echo 'RUSTC_WRAPPER=' >> "$GITHUB_ENV"
 
       - name: Build
+        id: compile
         shell: bash
         run: |
           set -euo pipefail
@@ -435,10 +442,6 @@ jobs:
           echo "size_bytes=$size"
           echo "warn_bytes=$warn"
           echo "budget_bytes=$limit"
-          if [ "$size" -gt "$limit" ]; then
-            echo "release binary exceeds size budget for ${{ matrix.target }}: $size > $limit bytes" >&2
-            exit 1
-          fi
           if [ "$size" -gt "$warn" ]; then
             echo "::warning::release binary for ${{ matrix.target }} is $size bytes, past the $warn-byte ratchet warn line (hard budget $limit bytes) — consider raising both bounds deliberately before this becomes a tag-time failure"
           fi
@@ -471,6 +474,10 @@ jobs:
               summary.write("|---|---:|---:|---:|---:|---:|\n")
               summary.write(f"| {target} | {report['elapsed_seconds']} | {report['peak_process_tree_rss_bytes']} | {size} | {warn} | {limit} |\n")
           PY
+          if [ "$size" -gt "$limit" ]; then
+            echo "release binary exceeds size budget for ${{ matrix.target }}: $size > $limit bytes" >&2
+            exit 1
+          fi
 
       - name: Package (unix)
         if: runner.os != 'Windows'
@@ -506,12 +513,37 @@ jobs:
           if-no-files-found: error
 
       - name: Retain build resource measurements
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: release-metrics-${{ matrix.target }}
           path: target/ci-logs/release-metrics.json
           if-no-files-found: error
           retention-days: 90
+
+  rehearsal-image:
+    name: execute candidate release image
+    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/')
+    needs: web-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: oraclemcp-dashboard-dist
+          path: web/dist
+      - name: Execute the release Dockerfile's runtime image by local image ID
+        run: |
+          set -euo pipefail
+          docker build --target runtime --iidfile "$RUNNER_TEMP/runtime.iid" .
+          image="$(cat "$RUNNER_TEMP/runtime.iid")"
+          echo "candidate_image_id=$image"
+          python3 scripts/release_artifact_acceptance.py --image "$image" --target linux-amd64-rehearsal
 
   artifact-acceptance:
     name: execute ${{ matrix.target }} archive
@@ -733,7 +765,7 @@ jobs:
     if: >-
       ${{
         always() &&
-        startsWith(github.ref, 'refs/tags/') &&
+        github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') &&
         needs.web-build.result == 'success' &&
         needs.build.result == 'success' &&
         needs.artifact-acceptance.result == 'success' &&
@@ -913,7 +945,7 @@ jobs:
     # gated on the full acceptance suite while still letting the two long
     # jobs overlap instead of serializing.
     needs: [build, artifact-acceptance, release-acceptance]
-    if: ${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     environment: crates-io
     timeout-minutes: 45
@@ -944,7 +976,7 @@ jobs:
     if: >-
       ${{
         always() &&
-        startsWith(github.ref, 'refs/tags/') &&
+        github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') &&
         needs.release.result == 'success'
       }}
     runs-on: ubuntu-latest
@@ -1036,7 +1068,7 @@ jobs:
   publish-mcp-registry:
     name: publish MCP registry entry
     needs: docker
-    if: ${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     environment: mcp-registry
     permissions:

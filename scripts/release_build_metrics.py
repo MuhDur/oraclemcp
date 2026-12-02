@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import os
 import subprocess
@@ -15,25 +14,26 @@ from pathlib import Path
 
 def process_tree_rss(root_pid: int) -> int:
     if os.name == "nt":
-        rows = csv.reader(
-            subprocess.check_output(["tasklist", "/fo", "csv", "/nh"], text=True).splitlines()
-        )
-        relevant = {"cargo.exe", "rustc.exe", "rust-lld.exe", "link.exe", "cl.exe"}
-        return sum(
-            int(row[4].replace(",", "").split()[0]) * 1024
-            for row in rows
-            if len(row) >= 5 and row[0].lower() in relevant
-        )
+        command = [
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference = 'Stop'; "
+            "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,WorkingSetSize | "
+            "ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, $_.WorkingSetSize }",
+        ]
+        unit = 1  # Win32_Process.WorkingSetSize is already in bytes.
+    else:
+        command = ["ps", "-axo", "pid=,ppid=,rss="]
+        unit = 1024
 
-    output = subprocess.check_output(["ps", "-eo", "pid=,ppid=,rss="], text=True)
+    output = subprocess.check_output(command, text=True)
     parent: dict[int, int] = {}
     rss: dict[int, int] = {}
     for line in output.splitlines():
         parts = line.split()
         if len(parts) == 3:
-            pid, ppid, rss_kib = map(int, parts)
+            pid, ppid, working_set = map(int, parts)
             parent[pid] = ppid
-            rss[pid] = rss_kib * 1024
+            rss[pid] = working_set * unit
     tree = {root_pid}
     changed = True
     while changed:
@@ -82,6 +82,9 @@ def main() -> int:
         f"release-build-metrics target={args.target} elapsed_seconds={record['elapsed_seconds']} "
         f"peak_process_tree_rss_bytes={peak_rss} exit_code={status}"
     )
+    if status == 0 and peak_rss == 0:
+        print("release-build-metrics: no process-tree RSS sample for this build", file=sys.stderr)
+        return 1
     return status
 
 
