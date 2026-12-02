@@ -45,6 +45,9 @@ Modes:
                        results JSON. Requires ORACLEMCP_REAL_ADB_NON_CUSTOMER_ASSERTION=1.
   --selftest           offline checks of version filter, ownership and
                        zero-cost decisions against synthetic fixtures
+  --check-iam-driver-lock
+                       compare the standalone IAM helper's resolved driver
+                       and protocol with Cargo.lock (no OCI credentials needed)
 
 Options:
   --db-version V       exact ADB version (default: discovered; plan and
@@ -83,6 +86,7 @@ while [ "$#" -gt 0 ]; do
     --wallet-forms) wallet_forms=true ;;
     --provision-only) mode="provision-only" ;;
     --selftest) mode="selftest" ;;
+    --check-iam-driver-lock) mode="check-iam-driver-lock" ;;
     --fail-after-apply) fail_after_apply=true ;;
     --db-version|--run-id|--run|--results-file|--results-out)
       [ "$#" -gt 0 ] || {
@@ -305,6 +309,44 @@ if [ "$mode" = selftest ]; then
 fi
 
 cd "$ROOT"
+
+bootstrap_manifest="$ROOT/scripts/e2e/oci_adb_iam_bootstrap/Cargo.toml"
+check_iam_driver_lock() {
+  local helper_lock="${bootstrap_manifest%/*}/Cargo.lock"
+  # A fresh checkout has no helper lock. Preserve any existing lock so this
+  # check reports drift instead of letting Cargo silently replace it.
+  if [ ! -f "$helper_lock" ]; then
+    cargo generate-lockfile --manifest-path "$bootstrap_manifest" || return 1
+  fi
+  python3 - "$ROOT/Cargo.lock" "$helper_lock" <<'PY' || return 1
+import sys
+import tomllib
+from pathlib import Path
+
+def driver_packages(path):
+    packages = tomllib.loads(path.read_text(encoding="utf-8"))["package"]
+    result = {}
+    for name in ("oraclemcp-driver-cx", "oraclemcp-driver-cx-protocol"):
+        matches = [p for p in packages if p["name"] == name]
+        if len(matches) != 1 or not matches[0].get("source"):
+            sys.exit(f"{path}: expected one sourced {name} package, found {len(matches)}")
+        result[name] = (matches[0]["version"], matches[0]["source"])
+    return result
+
+root, helper = (driver_packages(Path(path)) for path in sys.argv[1:])
+for name, expected in root.items():
+    if helper[name] != expected:
+        sys.exit(f"IAM helper Cargo.lock diverges for {name}: {helper[name]} (root: {expected})")
+PY
+  # Also reject a matching but stale lock that the helper manifest would change.
+  cargo tree --locked --manifest-path "$bootstrap_manifest" --depth 0 \
+    -p oraclemcp-driver-cx -p oraclemcp-driver-cx-protocol
+}
+
+if [ "$mode" = check-iam-driver-lock ]; then
+  check_iam_driver_lock
+  exit $?
+fi
 
 # Declare the runtime-only Terraform environment here so static analysis sees
 # the same contract that require_value enforces below.
@@ -576,6 +618,7 @@ if [ "$mode" = "apply-and-signoff" ]; then
   if ! [[ "$ORACLEMCP_ADB_IAM_PRINCIPAL_NAME" =~ ^[A-Za-z0-9._@:/=-]{1,128}$ ]]; then
     e2e_finish_fail "ORACLEMCP_ADB_IAM_PRINCIPAL_NAME has unsupported characters"
   fi
+  check_iam_driver_lock || e2e_finish_fail "IAM bootstrap driver lock check failed"
 fi
 if [ "$mode" = tier-c ] || [ "$mode" = provision-only ]; then
   [ "${ORACLEMCP_REAL_ADB_NON_CUSTOMER_ASSERTION:-}" = "1" ] || \
@@ -1216,7 +1259,6 @@ if ! wait_for_adb_tcps; then
   e2e_finish_fail "throwaway ADB TCPS listener did not become ready before direct IAM bootstrap"
 fi
 
-bootstrap_manifest="$ROOT/scripts/e2e/oci_adb_iam_bootstrap/Cargo.toml"
 [ -f "$bootstrap_manifest" ] || e2e_finish_fail "missing direct OCI IAM bootstrap helper"
 
 e2e_log_event "iam_admin_bootstrap" "act" "running" 0 \
@@ -1228,7 +1270,7 @@ if ! ORACLEMCP_ADB_CONNECT_STRING="$(<"$run_dir/admin_connect_string")" \
   ORACLEMCP_ADB_SSL_SERVER_CERT_DN="$ssl_dn" \
   ORACLEMCP_ADB_IAM_PRINCIPAL_NAME="$token_principal" \
   ORACLEMCP_ADB_IAM_DATABASE_USER="$(<"$run_dir/iam_database_user")" \
-  e2e_run_cargo_capped "act" run --quiet --manifest-path "$bootstrap_manifest"; then
+  e2e_run_cargo_capped "act" run --locked --quiet --manifest-path "$bootstrap_manifest"; then
   e2e_finish_fail "creating OCI IAM global-user mapping failed"
 fi
 e2e_log_event "iam_admin_bootstrap" "act" "pass" 0 \

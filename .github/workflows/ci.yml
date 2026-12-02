@@ -699,6 +699,8 @@ jobs:
       - run: bash scripts/oraclemcp_agent_surface_lint.sh
       - run: bash scripts/oraclemcp_driver_seam_lint.sh
       - run: bash scripts/oraclemcp_driver_seam_lint.sh --selftest
+      - name: IAM bootstrap uses the server's locked driver and protocol
+        run: bash scripts/e2e/oci_adb_terraform.sh --check-iam-driver-lock
       - run: bash scripts/oraclemcp_concurrency_lint.sh
       - run: bash scripts/oraclemcp_honesty_grep.sh
       - run: bash scripts/oraclemcp_fixture_lint.sh

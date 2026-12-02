@@ -9,3 +9,9 @@ publish = false
 [dependencies]
 asupersync = { version = "0.3.5", default-features = false }
 oraclemcp-db = { path = "../../../crates/oraclemcp-db" }
+
+# Cargo only applies patches from the current workspace root. Keep this
+# standalone helper on the server's driver until the train switches to crates.io.
+[patch.crates-io]
+oraclemcp-driver-cx = { git = "https://github.com/MuhDur/rust-oracledb", rev = "e308c463a3c27a5f01488472515e65ededc14ab9" }
+oraclemcp-driver-cx-protocol = { git = "https://github.com/MuhDur/rust-oracledb", rev = "e308c463a3c27a5f01488472515e65ededc14ab9" }
