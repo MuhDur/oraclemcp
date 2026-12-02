@@ -102,9 +102,10 @@ pub use awr::{
     select_diagnostics_source, top_sql_query, top_sql_query_filtered,
 };
 pub use catalog_editions::{
-    EditionsCatalogCapabilities, EditionsCatalogColumn, EditionsEnabledProof,
-    EditionsProbeAuditRecord, EditionsProofStatus, MAX_EDITIONED_TYPES, probe_editions_catalog,
-    probe_editions_enabled,
+    EditionBranchEntry, EditionConnectionState, EditionsCatalogCapabilities, EditionsCatalogColumn,
+    EditionsEnabledProof, EditionsProbeAuditRecord, EditionsProofStatus, MAX_EDITIONED_TYPES,
+    probe_editions_catalog, probe_editions_enabled, read_edition_branch,
+    read_edition_connection_state,
 };
 pub use catalog_extract::{
     CatalogExtractReport, CatalogExtractRequest, CatalogExtractWarning, CatalogRowBatch,

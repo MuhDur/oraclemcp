@@ -6189,7 +6189,28 @@ mod tests {
     #[test]
     fn catalog_query_sql_is_const_for_every_variant() {
         let specs = CatalogQueryId::ALL.map(CatalogQueryId::spec);
-        assert_eq!(specs.len(), 212);
+        assert_eq!(specs.len(), 214);
+        let edition = CatalogQueryId::EditionConnectionState.spec();
+        for source in [
+            "SYS.v_$database",
+            "SYS.v_$containers",
+            "SYS.database_properties",
+            "SYS.all_services",
+            "'SESSION_EDITION_NAME'",
+            "'CURRENT_EDITION_NAME'",
+        ] {
+            assert!(
+                edition.sql.contains(source),
+                "missing edition context source {source}"
+            );
+        }
+        let branch = CatalogQueryId::EditionBranchState.spec();
+        assert!(branch.sql.contains("FROM SYS.dba_editions"));
+        assert!(
+            branch
+                .sql
+                .contains("edition_name IN (:1, :2) OR parent_edition_name = :3")
+        );
         let drop_identity = CatalogQueryId::DdlDropTriggerIdentity.spec();
         assert!(
             drop_identity.sql.contains(

@@ -13,7 +13,171 @@ use oraclemcp_error::{
 use serde::{Deserialize, Serialize};
 
 use crate::catalog_query::{CatalogAuditClass, CatalogQueryId, run_catalog_query};
-use crate::{OracleBind, OracleConnection};
+use crate::{DbError, OracleBind, OracleConnection, OracleRow, PdbIdentity};
+
+/// Edition facts from one Oracle session. A service can explicitly select an
+/// edition or inherit the database default. Both are distinct from a client
+/// selecting its own initial edition during logon.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EditionConnectionState {
+    /// DB_UNIQUE_NAME from the database, independent of the service alias.
+    pub db_unique_name: String,
+    /// Database identifier and stable container UID.
+    pub pdb: PdbIdentity,
+    /// Name of the container owning the observed UID.
+    pub container_name: String,
+    /// Current schema on this session.
+    pub current_schema: String,
+    /// Service name reported by USERENV.
+    pub service_name: String,
+    /// DEFAULT_EDITION in the current container's DATABASE_PROPERTIES.
+    pub database_default: String,
+    /// Explicit edition selected by the service, if configured.
+    pub service_override: Option<String>,
+    /// Session edition as reported by USERENV.
+    pub session_edition: String,
+    /// Edition active at the point where the observation ran.
+    pub current_edition: String,
+}
+
+impl EditionConnectionState {
+    /// The initial edition selected by this service in the absence of a client override.
+    pub fn service_initial_edition(&self) -> &str {
+        self.service_override
+            .as_deref()
+            .unwrap_or(&self.database_default)
+    }
+
+    fn from_rows(rows: &[OracleRow]) -> Result<Self, DbError> {
+        let [row] = rows else {
+            return Err(DbError::ServerQuery(
+                "edition context requires one matching database, PDB and service".into(),
+            ));
+        };
+        let number = |column| {
+            let value = catalog_name(row, column)?;
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0 && n.to_string() == value)
+                .map(|_| value)
+                .ok_or_else(|| incomplete_edition_field(column))
+        };
+        Ok(Self {
+            db_unique_name: catalog_name(row, "DB_UNIQUE_NAME")?,
+            pdb: PdbIdentity {
+                dbid: number("DBID")?,
+                con_uid: number("CON_UID")?,
+            },
+            container_name: catalog_name(row, "CONTAINER_NAME")?,
+            current_schema: catalog_name(row, "CURRENT_SCHEMA")?,
+            service_name: catalog_name(row, "SERVICE_NAME")?,
+            database_default: catalog_name(row, "DEFAULT_EDITION")?,
+            service_override: optional_catalog_name(row, "SERVICE_EDITION")?,
+            session_edition: catalog_name(row, "SESSION_EDITION")?,
+            current_edition: catalog_name(row, "CURRENT_EDITION")?,
+        })
+    }
+}
+
+fn incomplete_edition_field(column: &str) -> DbError {
+    DbError::ServerQuery(format!("incomplete edition catalog field {column}"))
+}
+
+fn optional_catalog_name(row: &OracleRow, column: &str) -> Result<Option<String>, DbError> {
+    let cell = row
+        .cell(column)
+        .ok_or_else(|| incomplete_edition_field(column))?;
+    if cell.bytes.is_some()
+        || cell.structured.is_some()
+        || cell.nested_result.is_some()
+        || cell
+            .source_length
+            .is_some_and(|len| cell.text().is_none_or(|value| len > value.chars().count()))
+        || cell
+            .text()
+            .is_some_and(|name| name.is_empty() || name.chars().any(char::is_control))
+    {
+        return Err(incomplete_edition_field(column));
+    }
+    Ok(cell.text().map(str::to_owned))
+}
+
+fn catalog_name(row: &OracleRow, column: &str) -> Result<String, DbError> {
+    optional_catalog_name(row, column)?.ok_or_else(|| incomplete_edition_field(column))
+}
+
+/// Read connection identity and edition settings on the caller's actual session.
+pub async fn read_edition_connection_state(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+) -> Result<EditionConnectionState, DbError> {
+    let rows = run_catalog_query(cx, conn, CatalogQueryId::EditionConnectionState, &[]).await?;
+    EditionConnectionState::from_rows(&rows)
+}
+
+/// One DBA_EDITIONS row. A root edition has no parent.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EditionBranchEntry {
+    /// Exact dictionary spelling of this edition.
+    pub edition_name: String,
+    /// Parent dictionary name, or SQL NULL for the root.
+    pub parent_edition: Option<String>,
+    /// Whether Oracle currently marks the edition usable.
+    pub usable: bool,
+}
+
+/// Read the exact requested editions and any other child already owned by the
+/// requested parent. DBA_EDITIONS is necessary to prove absence across grants.
+pub async fn read_edition_branch(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    parent: &str,
+    child: &str,
+) -> Result<Vec<EditionBranchEntry>, DbError> {
+    let binds = [parent, child, parent].map(|s| OracleBind::String(s.to_owned()));
+    let rows = run_catalog_query(cx, conn, CatalogQueryId::EditionBranchState, &binds).await?;
+    decode_edition_branch(&rows, parent, child)
+}
+
+fn decode_edition_branch(
+    rows: &[OracleRow],
+    parent: &str,
+    child: &str,
+) -> Result<Vec<EditionBranchEntry>, DbError> {
+    let invalid =
+        || DbError::ServerQuery("ambiguous or incomplete edition branch observation".into());
+    if parent == child || rows.len() >= 4 {
+        return Err(invalid());
+    }
+    let mut branch = Vec::with_capacity(rows.len());
+    for row in rows {
+        let edition_name = catalog_name(row, "EDITION_NAME")?;
+        let parent_edition = optional_catalog_name(row, "PARENT_EDITION_NAME")?;
+        let usable = match row.text("USABLE") {
+            Some("YES") => true,
+            Some("NO") => false,
+            _ => return Err(invalid()),
+        };
+        if (edition_name != parent
+            && edition_name != child
+            && parent_edition.as_deref() != Some(parent))
+            || parent_edition.as_deref() == Some(&edition_name)
+            || branch
+                .iter()
+                .any(|e: &EditionBranchEntry| e.edition_name == edition_name)
+        {
+            return Err(invalid());
+        }
+        branch.push(EditionBranchEntry {
+            edition_name,
+            parent_edition,
+            usable,
+        });
+    }
+    branch.sort_by(|a, b| a.edition_name.cmp(&b.edition_name));
+    Ok(branch)
+}
 
 /// Bound for the object types returned when checking an owner's editioned
 /// types. If the cap is reached, absence of a requested type remains unknown.
@@ -459,6 +623,101 @@ fn quote_identifier(identifier: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn edition_row(cells: &[(&str, Option<&str>)]) -> OracleRow {
+        OracleRow {
+            columns: cells
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        (*name).into(),
+                        crate::OracleCell::new("VARCHAR2", value.map(str::to_owned)),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn edition_connection_distinguishes_all_four_editions_and_unknown_service() {
+        let mut row = edition_row(&[
+            ("DB_UNIQUE_NAME", Some("TEST")),
+            ("DBID", Some("314")),
+            ("CON_UID", Some("2718")),
+            ("CONTAINER_NAME", Some("PDB")),
+            ("CURRENT_SCHEMA", Some("APP")),
+            ("SERVICE_NAME", Some("svc")),
+            ("DEFAULT_EDITION", Some("BASE")),
+            ("SERVICE_EDITION", Some("SERVICE_ED")),
+            ("SESSION_EDITION", Some("LOGIN_ED")),
+            ("CURRENT_EDITION", Some("CURRENT_ED")),
+        ]);
+        let decode = |row: &OracleRow| EditionConnectionState::from_rows(std::slice::from_ref(row));
+        let ctx = decode(&row).unwrap();
+        assert_eq!(
+            (
+                ctx.database_default.as_str(),
+                ctx.service_initial_edition(),
+                ctx.session_edition.as_str(),
+                ctx.current_edition.as_str()
+            ),
+            ("BASE", "SERVICE_ED", "LOGIN_ED", "CURRENT_ED")
+        );
+        assert_eq!(
+            (ctx.pdb.dbid.as_str(), ctx.pdb.con_uid.as_str()),
+            ("314", "2718")
+        );
+        assert!(EditionConnectionState::from_rows(&[row.clone(), row.clone()]).is_err());
+        assert!(EditionConnectionState::from_rows(&[]).is_err());
+        row.columns
+            .iter_mut()
+            .find(|(n, _)| n == "SERVICE_EDITION")
+            .unwrap()
+            .1 = crate::OracleCell::new("VARCHAR2", None);
+        assert_eq!(decode(&row).unwrap().service_initial_edition(), "BASE");
+        row.columns.retain(|(n, _)| n != "SERVICE_EDITION");
+        assert!(decode(&row).is_err());
+    }
+
+    #[test]
+    fn edition_branch_reads_exact_relationships_and_refuses_ambiguous_evidence() {
+        let row = |name, parent, usable| {
+            edition_row(&[
+                ("EDITION_NAME", Some(name)),
+                ("PARENT_EDITION_NAME", parent),
+                ("USABLE", Some(usable)),
+            ])
+        };
+        let root = row("BASE", None, "YES");
+        let sibling = row("OTHER", Some("BASE"), "NO");
+        let child = row("CHILD", Some("UNRELATED"), "YES");
+        let branch =
+            decode_edition_branch(&[sibling.clone(), child, root.clone()], "BASE", "CHILD")
+                .unwrap();
+        assert_eq!(
+            branch
+                .iter()
+                .map(|e| (
+                    e.edition_name.as_str(),
+                    e.parent_edition.as_deref(),
+                    e.usable
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("BASE", None, true),
+                ("CHILD", Some("UNRELATED"), true),
+                ("OTHER", Some("BASE"), false)
+            ]
+        );
+        for rows in [
+            vec![root.clone(), root],
+            vec![row("OTHER", Some("UNRELATED"), "YES")],
+            vec![row("BASE", None, "")],
+            vec![sibling; 4],
+        ] {
+            assert!(decode_edition_branch(&rows, "BASE", "CHILD").is_err());
+        }
+    }
 
     fn proof(
         owner_enabled: EditionsProofStatus,

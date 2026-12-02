@@ -687,6 +687,10 @@ pub enum CatalogQueryId {
     EditionChildren,
     /// Assert the current edition on a newly authenticated staging connection.
     StagingCurrentEdition,
+    /// Database, PDB, service and edition observations on the executing session.
+    EditionConnectionState,
+    /// Complete matching parent, child and sibling rows, including inaccessible editions.
+    EditionBranchState,
     /// Oracle server version used to label version-scoped catalog evidence.
     EditionsProbeServerVersion,
     /// Columns exposed for the supported EBR evidence views in this session.
@@ -845,7 +849,7 @@ pub enum ReadQueryProvenance {
 
 impl CatalogQueryId {
     /// Every query ID, used by exhaustive contract tests.
-    pub const ALL: [Self; 212] = [
+    pub const ALL: [Self; 214] = [
         Self::SessionContext,
         Self::SessionRoles,
         Self::PolicyObservationSessionContext,
@@ -956,6 +960,8 @@ impl CatalogQueryId {
         Self::SemanticSearchOnnxModel,
         Self::EditionChildren,
         Self::StagingCurrentEdition,
+        Self::EditionConnectionState,
+        Self::EditionBranchState,
         Self::EditionsProbeServerVersion,
         Self::EditionsCatalogColumns,
         Self::EditionsEnabledOwnerSelf,
@@ -2209,6 +2215,33 @@ impl CatalogQueryId {
                 EMPTY,
                 "prove the authenticated staging connection is in the requested child edition",
                 SessionContext,
+                ReadPurity,
+            ),
+            Self::EditionConnectionState => (
+                "SELECT d.db_unique_name, SYS_CONTEXT('USERENV','DBID') AS dbid, c.con_uid, c.name AS container_name, \
+                    SYS_CONTEXT('USERENV','CURRENT_SCHEMA') AS current_schema, \
+                    SYS_CONTEXT('USERENV','SERVICE_NAME') AS service_name, \
+                    p.property_value AS default_edition, s.edition AS service_edition, \
+                    SYS_CONTEXT('USERENV','SESSION_EDITION_NAME') AS session_edition, \
+                    SYS_CONTEXT('USERENV','CURRENT_EDITION_NAME') AS current_edition \
+                 FROM SYS.v_$database d CROSS JOIN SYS.v_$containers c \
+                 CROSS JOIN SYS.database_properties p CROSS JOIN SYS.all_services s \
+                 WHERE c.con_id = TO_NUMBER(SYS_CONTEXT('USERENV','CON_ID')) \
+                   AND p.property_name = 'DEFAULT_EDITION' \
+                   AND (UPPER(s.name) = UPPER(SYS_CONTEXT('USERENV','SERVICE_NAME')) \
+                     OR UPPER(s.network_name) = UPPER(SYS_CONTEXT('USERENV','SERVICE_NAME'))) \
+                   AND ROWNUM <= 2",
+                EMPTY,
+                "identify the exact PDB and distinguish database, service, session and current editions",
+                InternalProof,
+                ReadPurity,
+            ),
+            Self::EditionBranchState => (
+                "SELECT edition_name, parent_edition_name, usable FROM SYS.dba_editions \
+                 WHERE (edition_name IN (:1, :2) OR parent_edition_name = :3) AND ROWNUM <= 4",
+                BindSchema(&[Text, Text, Text]),
+                "observe the requested branch and every competing child in the current PDB",
+                InternalProof,
                 ReadPurity,
             ),
             Self::EditionChildren => (

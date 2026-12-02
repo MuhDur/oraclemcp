@@ -378,6 +378,67 @@ fn editions_probe_synthetic_owner_cleanup_runs_while_unwinding() {
 }
 
 #[test]
+#[ignore = "requires a privileged XE21 or FREE23 disposable lab connection"]
+fn w12_open_observes_four_editions_and_exact_database_branch_live() {
+    let lane = std::env::var("ORACLEMCP_EDITION_STATE_LANE").expect("select XE21 or FREE23");
+    let (_, dsn, _) = LANES
+        .iter()
+        .find(|(name, _, _)| *name == lane && *name != "XE18")
+        .expect("select XE21 or FREE23");
+    run_with_cx(|cx| async move {
+        let conn = connect(&cx, &lane, dsn).await;
+        let recorded = EditionsProbeRecordingConnection::new(&conn);
+        let state = oraclemcp_db::read_edition_connection_state(&cx, &recorded)
+            .await
+            .unwrap();
+        let independent = conn.query_rows(&cx,
+            "SELECT SYS_CONTEXT('USERENV','SESSION_EDITION_NAME') AS session_edition, SYS_CONTEXT('USERENV','CURRENT_EDITION_NAME') AS current_edition FROM SYS.dual",
+            &[]).await.unwrap();
+        assert_eq!(independent.len(), 1);
+        assert_eq!(
+            independent[0].text("SESSION_EDITION"),
+            Some(state.session_edition.as_str())
+        );
+        assert_eq!(
+            independent[0].text("CURRENT_EDITION"),
+            Some(state.current_edition.as_str())
+        );
+        assert_eq!(
+            read_pdb_identity_scope(&cx, &conn).await,
+            PdbIdentityScope::ServiceStateStore {
+                identity: state.pdb.clone()
+            }
+        );
+        let default = conn.query_rows(&cx,"SELECT property_value FROM SYS.database_properties WHERE property_name = 'DEFAULT_EDITION'",&[]).await.unwrap();
+        assert_eq!(default.len(), 1);
+        assert_eq!(
+            default[0].text("PROPERTY_VALUE"),
+            Some(state.database_default.as_str())
+        );
+        let service = conn.query_rows(&cx,"SELECT edition FROM SYS.dba_services WHERE UPPER(name) = UPPER(:1) OR UPPER(network_name) = UPPER(:2)",
+            &[state.service_name.as_str().into(),state.service_name.as_str().into()]).await.unwrap();
+        assert_eq!(service.len(), 1);
+        assert_eq!(
+            service[0].text("EDITION"),
+            state.service_override.as_deref()
+        );
+        let absent = synthetic_owner(&lane, "BR");
+        let branch =
+            oraclemcp_db::read_edition_branch(&cx, &recorded, &state.database_default, &absent)
+                .await
+                .unwrap();
+        assert!(
+            branch
+                .iter()
+                .any(|entry| entry.edition_name == state.database_default && entry.usable)
+        );
+        assert!(branch.iter().all(|entry| entry.edition_name != absent));
+        assert_probe_sent_only_catalog_reads(&recorded.statements(), &lane);
+        conn.close(&cx).await.unwrap();
+    });
+}
+
+#[test]
 fn pdb_identity_free23_live_e2e_oracle() {
     if std::env::var("ORACLEMCP_PDB_IDENTITY_LIVE").as_deref() != Ok("1") {
         eprintln!("[pdb-identity-live] SKIP; set ORACLEMCP_PDB_IDENTITY_LIVE=1");
