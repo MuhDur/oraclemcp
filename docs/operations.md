@@ -140,12 +140,47 @@ published container image:
   has already resolved.
 - The published image at `ghcr.io/muhdur/oraclemcp` ships only the compiled
   binary in its runtime stage — no Rust toolchain, no build tools.
-- `cargo install oraclemcp` is the one path where the toolchain pin reaches an
-  operator, because that path compiles from source. Use the pinned toolchain for
-  it (`cargo +nightly-2026-05-11 install oraclemcp`). Prefer the released binary
-  or container image to avoid building at all.
+- Building from crates.io requires the pinned toolchain. The released binary
+  and container image are available for operators who want to skip the build.
 
 In short: nightly is a property of *building* oraclemcp, not of *running* it.
+
+### Building from crates.io
+
+Install the pinned toolchain with `rustup toolchain install nightly-2026-05-11`.
+On Linux or macOS, run `bash ./install.sh --source` from the directory containing
+the installer. It runs Cargo with `--locked` and appends the serial
+`curve25519-dalek` backend to the caller's effective compiler flags.
+Use `--source --force` to rebuild an already-installed version with the mitigation.
+This also works when the installer is outside the source checkout. Registry
+installs do not inherit the repository's Cargo configuration. [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+
+For a native Windows source install, run this PowerShell command. It adds the
+same flag to the child Cargo process. Cargo gives `CARGO_ENCODED_RUSTFLAGS`
+precedence over `RUSTFLAGS` and uses ASCII 31 to separate its arguments.
+
+```powershell
+$cargo = New-Object System.Diagnostics.ProcessStartInfo
+$cargo.FileName = 'cargo'
+$cargo.Arguments = '+nightly-2026-05-11 install --locked --force oraclemcp'
+$cargo.UseShellExecute = $false
+$name = 'RUSTFLAGS'
+$separator = ' '
+if ($cargo.EnvironmentVariables.ContainsKey('CARGO_ENCODED_RUSTFLAGS')) {
+    $name = 'CARGO_ENCODED_RUSTFLAGS'
+    $separator = [char]31
+}
+$flags = $cargo.EnvironmentVariables[$name]
+$other = $flags -creplace 'curve25519_dalek_backend="serial"', ''
+if ($other -cmatch '(^|[\s\x1f])--cfg(=|[\s\x1f]+)(r#)?curve25519_dalek_backend(\W|$)') {
+    throw "$name selects a conflicting curve25519-dalek backend. Source installs require serial."
+}
+if ($flags) { $flags += $separator }
+$cargo.EnvironmentVariables[$name] = $flags + '--cfg=curve25519_dalek_backend="serial"'
+$install = [System.Diagnostics.Process]::Start($cargo)
+$install.WaitForExit()
+if ($install.ExitCode -ne 0) { throw "cargo install exited with code $($install.ExitCode)" }
+```
 
 ---
 

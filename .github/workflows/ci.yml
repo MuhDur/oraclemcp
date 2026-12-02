@@ -289,6 +289,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Check source install with caller-supplied compiler flags
+        shell: pwsh
+        run: ./scripts/test_windows_source_install.ps1
       - name: PSScriptAnalyzer and dry-run contract
         shell: pwsh
         run: |

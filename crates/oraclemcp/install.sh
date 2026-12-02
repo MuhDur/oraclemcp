@@ -21,6 +21,7 @@ umask 022
 REPO="MuhDur/oraclemcp"
 VERSION="latest"
 RUST_TOOLCHAIN="nightly-2026-05-11"
+DALEK_SERIAL_FLAG='--cfg=curve25519_dalek_backend="serial"'
 OIDC_ISSUER="https://token.actions.githubusercontent.com"
 COSIGN_BIN="${ORACLEMCP_COSIGN:-cosign}"
 
@@ -782,7 +783,9 @@ print_plan() {
     source_args=("+$RUST_TOOLCHAIN" "install" "oraclemcp" "--locked" "--root" "$PREFIX")
     [ "$VERSION" = "latest" ] || source_args+=("--version" "$VERSION")
     [ "$TARGET_EXPLICIT" -eq 0 ] || source_args+=("--target" "$TARGET")
-    printf '  command: cargo'
+    [ "$FORCE" -eq 0 ] || source_args+=("--force")
+    printf '  compiler: append %s to the effective Cargo rustflags\n' "$DALEK_SERIAL_FLAG"
+    printf '  cargo arguments: cargo'
     printf ' %q' "${source_args[@]}"
     printf '\n'
     printf '  verification: source builds are explicit opt-in; release archive checksum/cosign verification is skipped\n'
@@ -1375,6 +1378,7 @@ uninstall_oraclemcp() {
 
 install_source() {
   local args=("+$RUST_TOOLCHAIN" "install" "oraclemcp" "--locked" "--root" "$PREFIX")
+  local flags_var=RUSTFLAGS flags="${RUSTFLAGS:-}" separator=' '
   need cargo
   if already_current_by_version; then
     return 0
@@ -1385,7 +1389,19 @@ install_source() {
   if [ "$TARGET_EXPLICIT" -eq 1 ]; then
     args+=("--target" "$TARGET")
   fi
-  cargo "${args[@]}"
+  [ "$FORCE" -eq 0 ] || args+=("--force")
+  # Registry installs ignore the package's .cargo/config.toml. Cargo gives
+  # encoded flags precedence, including when that variable is explicitly empty.
+  if [ -n "${CARGO_ENCODED_RUSTFLAGS+x}" ]; then
+    flags_var=CARGO_ENCODED_RUSTFLAGS
+    flags=$CARGO_ENCODED_RUSTFLAGS
+    separator=$'\x1f'
+  fi
+  local other_flags=${flags//curve25519_dalek_backend=\"serial\"/}
+  local backend_selector='(^|[[:space:][:cntrl:]])--cfg(=|[[:space:][:cntrl:]]+)(r#)?curve25519_dalek_backend([^[:alnum:]_]|$)'
+  [[ ! "$other_flags" =~ $backend_selector ]] ||
+    fail "$flags_var selects a conflicting curve25519-dalek backend; source installs require serial"
+  env "$flags_var=${flags:+$flags$separator}$DALEK_SERIAL_FLAG" cargo "${args[@]}"
 }
 
 confirm_service_install() {

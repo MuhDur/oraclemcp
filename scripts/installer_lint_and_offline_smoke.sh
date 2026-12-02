@@ -1115,6 +1115,8 @@ cat >"$FAKE_CARGO_DIR/cargo" <<'FAKE_CARGO'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\0' "$@" >"${ORACLEMCP_FAKE_CARGO_LOG:?}"
+printf '%s\n' "${RUSTFLAGS-<unset>}" >"$ORACLEMCP_FAKE_CARGO_LOG.plain"
+printf '%s\n' "${CARGO_ENCODED_RUSTFLAGS-<unset>}" >"$ORACLEMCP_FAKE_CARGO_LOG.encoded"
 root=""
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--root" ]; then
@@ -1137,16 +1139,25 @@ FAKE_BINARY
 chmod +x "$root/bin/oraclemcp"
 FAKE_CARGO
 chmod +x "$FAKE_CARGO_DIR/cargo"
-env HOME="$HOME_DIR" XDG_CONFIG_HOME="$CONFIG_HOME" TMPDIR="$TMP_DIR" \
-  PATH="$FAKE_CARGO_DIR:/usr/bin:/bin" ORACLEMCP_FAKE_CARGO_LOG="$FAKE_CARGO_LOG" \
-  bash install.sh \
+capture_source_install() (
+  cd /
+  env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+    HOME="$HOME_DIR" XDG_CONFIG_HOME="$CONFIG_HOME" TMPDIR="$TMP_DIR" \
+    PATH="$FAKE_CARGO_DIR:/usr/bin:/bin" ORACLEMCP_FAKE_CARGO_LOG="$FAKE_CARGO_LOG" \
+    "$@" bash "$ROOT/install.sh" \
     --source \
     --version "$SMOKE_VERSION" \
     --target x86_64-unknown-linux-musl \
-    --prefix "$SOURCE_PREFIX" \
+    --prefix "$SOURCE_PREFIX" --force \
     --no-completions \
-    --no-service >/dev/null 2>&1
+    --no-service >"$FAKE_CARGO_DIR/installer.log"
+)
+serial_flag='--cfg=curve25519_dalek_backend="serial"'
+capture_source_install
+[ "$(cat "$FAKE_CARGO_LOG.plain")" = "$serial_flag" ] || fail "external source install omitted serial"
+[ "$(cat "$FAKE_CARGO_LOG.encoded")" = '<unset>' ] || fail "source install unexpectedly set encoded flags"
 mapfile -d '' -t fake_cargo_argv <"$FAKE_CARGO_LOG"
+[[ " ${fake_cargo_argv[*]} " == *' --force '* ]] || fail "source reinstall omitted --force"
 target_count=0
 for ((index = 0; index < ${#fake_cargo_argv[@]}; index++)); do
   if [ "${fake_cargo_argv[$index]}" = "--target" ]; then
@@ -1157,6 +1168,27 @@ for ((index = 0; index < ${#fake_cargo_argv[@]}; index++)); do
 done
 [ "$target_count" -eq 1 ] || fail "source install must forward --target exactly once, observed $target_count"
 log_pass "source install forwards target exactly once"
+
+plain_flags='--cfg caller_cfg -C debuginfo=1'
+encoded_flags=$'--cfg\x1fcaller_cfg\x1f--remap-path-prefix=/some path=/mapped'
+capture_source_install "RUSTFLAGS=$plain_flags"
+[ "$(cat "$FAKE_CARGO_LOG.plain")" = "$plain_flags $serial_flag" ] || fail "source install lost caller flags"
+capture_source_install "RUSTFLAGS=$plain_flags" "CARGO_ENCODED_RUSTFLAGS=$encoded_flags"
+[ "$(cat "$FAKE_CARGO_LOG.plain")" = "$plain_flags" ] || fail "source install changed shadowed flags"
+[ "$(cat "$FAKE_CARGO_LOG.encoded")" = "$encoded_flags"$'\x1f'"$serial_flag" ] || fail "source install lost encoded arguments or serial"
+capture_source_install "RUSTFLAGS=$plain_flags" 'CARGO_ENCODED_RUSTFLAGS='
+[ "$(cat "$FAKE_CARGO_LOG.encoded")" = "$serial_flag" ] || fail "empty encoded flags shadowed serial"
+if capture_source_install 'RUSTFLAGS=--cfg curve25519_dalek_backend="simd"' 2>"$FAKE_CARGO_DIR/conflict.log"; then
+  fail "a conflicting backend reached Cargo"
+fi
+contains "$(cat "$FAKE_CARGO_DIR/conflict.log")" "conflicting curve25519-dalek backend"
+cmp "$ROOT/install.sh" "$ROOT/crates/oraclemcp/install.sh" || fail "packaged source installer drifted"
+log_pass "source install preserves effective caller flags and requires serial"
+
+if command -v pwsh >/dev/null 2>&1; then
+  pwsh -NoLogo -NoProfile -File "$ROOT/scripts/test_windows_source_install.ps1"
+  log_pass "documented PowerShell source command preserves compiler flags"
+fi
 
 OFFLINE_DIR="$SMOKE_ROOT/offline"
 OFFLINE_ARCHIVE="$OFFLINE_DIR/oraclemcp-x86_64-unknown-linux-musl.tar.gz"
