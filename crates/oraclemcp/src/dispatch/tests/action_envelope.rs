@@ -66,6 +66,34 @@ fn create_routine_preview_confirms_only_one_complete_unit() {
 }
 
 #[test]
+fn operator_edition_promotion_refuses_missing_manifest_before_execution() {
+    let config = OracleMcpConfig::from_toml_str(
+        "[[profiles]]\nname='edition-work'\nconnect_string='localhost:1521/fake'\nmax_level='ADMIN'\nedition_change_requests=true",
+    )
+    .unwrap();
+    let state = Arc::new(ExecState::default());
+    let dispatcher = OracleDispatcher::new_with_profile_level(
+        Box::new(ExecRecordingMock::new(Arc::clone(&state))),
+        Some("edition-work".into()),
+        admin_level(),
+    )
+    .with_profile_drain_state(ProfileDrainState::from_config(config));
+    let error = dispatcher
+        .dispatch(
+            oraclemcp_core::server::OPERATOR_EDITION_INTERNAL_DISPATCH,
+            json!({"profile":"edition-work","edition":"SYNTHETIC_CHILD"}),
+        )
+        .expect_err("promotion needs a complete manifest");
+    assert_eq!(error.error_class, ErrorClass::ImpactDecisiveUnavailable);
+    assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+    let detail = error.impact_decisive.unwrap();
+    assert_eq!(detail.field, "edition_manifest");
+    assert_eq!(detail.reason, "missing");
+    assert!(state.executed.lock().unwrap().is_empty());
+    assert_eq!(state.commits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn default_ddl_preview_refuses_a_timed_out_dependency_read() {
     use oraclemcp_error::OracleRetryAction::{ReconnectThenRetry, RetrySameConnection};
     let catalog_sql = CatalogQueryId::DependentsTransitive.spec().sql;

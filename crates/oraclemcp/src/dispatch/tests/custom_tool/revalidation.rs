@@ -245,9 +245,14 @@ struct Activated {
 }
 impl Activated {
     async fn new(cx: &Cx) -> Self {
+        Self::with_declared_level(cx, None).await
+    }
+
+    async fn with_declared_level(cx: &Cx, declared_level: Option<OperatingLevel>) -> Self {
         let fixture = Arc::new(Fixture::default());
         let wire = Wire(fixture.clone());
         let mut def = signed_definition().definition().clone();
+        def.declared_level = declared_level.map(|level| level.as_str().to_owned());
         let mut source = read_pinned_mutation_routine_source(
             cx,
             &wire,
@@ -276,15 +281,22 @@ impl Activated {
             Box::new(FileAuditSink::open(&log).unwrap()),
             audit_key.clone(),
         );
+        let level = declared_level.unwrap_or(OperatingLevel::ReadOnly);
+        let mut session_level = SessionLevelState::new(level, false);
+        session_level.set_current_level(level).unwrap();
+        let config = OracleMcpConfig::from_toml_str(&format!(
+            "[[profiles]]\nname='lab'\nconnect_string='localhost:1521/before'\nmax_level='{}'\n",
+            level.as_str()
+        ))
+        .unwrap();
         let dispatcher = Arc::new(
-            OracleDispatcher::new_with_profile(Box::new(wire), Some("lab".into()))
-                .with_profile_drain_state(ProfileDrainState::from_config(
-                    OracleMcpConfig::from_toml_str(
-                        "[[profiles]]\nname='lab'\nconnect_string='localhost:1521/before'\n",
-                    )
-                    .unwrap(),
-                ))
-                .with_auditor(Arc::new(auditor)),
+            OracleDispatcher::new_with_profile_level(
+                Box::new(wire),
+                Some("lab".into()),
+                session_level,
+            )
+            .with_profile_drain_state(ProfileDrainState::from_config(config))
+            .with_auditor(Arc::new(auditor)),
         );
         dispatcher.state.lock(cx).await.unwrap().custom_catalog =
             ActiveCustomCatalog::new(1, CustomToolCatalog::with_pending(vec![], vec![signed]));
@@ -371,6 +383,33 @@ fn run<F: std::future::Future>(f: F) -> F::Output {
         .build()
         .unwrap()
         .block_on(Box::pin(f))
+}
+
+#[test]
+fn registered_package_preview_binds_decisive_fields_without_not_wired() {
+    use oraclemcp_guard::impact_binding::{DecisiveFieldMatrixV1, check_decisive};
+    run(async {
+        let cx = Cx::current().unwrap();
+        let activated = Activated::with_declared_level(&cx, Some(OperatingLevel::ReadWrite)).await;
+        let preview = activated.call(&cx).await.unwrap();
+        assert_eq!(preview["status"], "confirmation_required");
+        assert!(
+            preview["confirmation_token"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(!preview.to_string().contains(r#""not_wired""#), "{preview}");
+        let binding = serde_json::from_value(preview["impact"]["binding"].clone()).unwrap();
+        check_decisive(
+            &binding,
+            DecisiveFieldMatrixV1::required(
+                &ActionKind::CustomToolCall,
+                DecisiveMatrixContext::default(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(activated.fixture.calls.load(Ordering::SeqCst), 0);
+    });
 }
 
 #[test]
