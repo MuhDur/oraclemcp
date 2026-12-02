@@ -542,14 +542,21 @@ impl Live {
     }
 }
 
-fn live_case(rows: u32, case: impl FnOnce(&Live) + std::panic::UnwindSafe) {
-    live_case_with_dictionary(rows, true, case);
+#[derive(Clone, Copy)]
+enum DictionaryAccess {
+    Any,
+    MutationClosure,
+    None,
+}
+
+fn live_case(rows: u32, case: impl FnOnce(&Live) + std::panic::UnwindSafe + Send) {
+    live_case_with_dictionary(rows, DictionaryAccess::Any, case);
 }
 
 fn live_case_with_dictionary(
     rows: u32,
-    dictionary: bool,
-    case: impl FnOnce(&Live) + std::panic::UnwindSafe,
+    dictionary: DictionaryAccess,
+    case: impl FnOnce(&Live) + std::panic::UnwindSafe + Send,
 ) {
     // Use a fresh account and table for each Oracle case. Never bind a schema
     // supplied by the test environment into the teardown DDL.
@@ -604,11 +611,39 @@ fn live_case_with_dictionary(
                 )
                 .await
                 .unwrap();
-            if dictionary {
-                admin
-                    .execute(&cx, &format!("GRANT SELECT ANY DICTIONARY TO {owner}"), &[])
-                    .await
-                    .unwrap();
+            match dictionary {
+                DictionaryAccess::Any => {
+                    admin
+                        .execute(&cx, &format!("GRANT SELECT ANY DICTIONARY TO {owner}"), &[])
+                        .await
+                        .unwrap();
+                }
+                DictionaryAccess::MutationClosure => {
+                    // Only SYS can grant these SYS-owned views on FREE23. Use the same
+                    // python-oracledb SYSDBA fixture connection as the W4 lab.
+                    let status = std::process::Command::new("python3")
+                        .args([
+                            "-c",
+                            r#"
+import os, re, sys, oracledb
+owner = sys.argv[1]
+assert re.fullmatch(r"OMCP_FX_GU_[0-9A-F]{16}", owner)
+with oracledb.connect(user="sys", password=os.environ["ORACLEMCP_TEST_PASSWORD"],
+                      dsn=os.environ["ORACLEMCP_TEST_DSN"], mode=oracledb.AUTH_MODE_SYSDBA) as db:
+    with db.cursor() as cursor:
+        for view in ("DBA_CONSTRAINTS", "DBA_CONS_COLUMNS", "ALL_AUDIT_POLICIES", "REDACTION_POLICIES", "V_$DATABASE"):
+            cursor.execute(f"GRANT SELECT ON SYS.{view} TO {owner}")
+"#,
+                            &owner,
+                        ])
+                        .status()
+                        .expect("start the W4 SYSDBA grant fixture");
+                    assert!(
+                        status.success(),
+                        "grant the five SYS-owned mutation and SCN views"
+                    );
+                }
+                DictionaryAccess::None => {}
             }
             let conn = live.connect(&cx).await;
             conn.execute(&cx,"CREATE TABLE ORDERS (ID NUMBER NOT NULL, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(50), PRICE NUMBER, BOOKED DATE, STAMP TIMESTAMP(9))",&[]).await.unwrap();
@@ -632,7 +667,17 @@ fn live_case_with_dictionary(
             conn.close(&cx).await.unwrap();
             admin.close(&cx).await.unwrap();
         });
-        case(&live);
+        // Debug builds of the full confirm/apply future exceed libtest's default
+        // stack before the fixture can unwind and drop its run-owned schema.
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn_scoped(scope, || case(&live))
+                .expect("start native dispatcher case");
+            if let Err(panic) = worker.join() {
+                std::panic::resume_unwind(panic);
+            }
+        });
     }));
     run(async {
         let cx = Cx::current().unwrap();
@@ -682,8 +727,49 @@ fn grant_exec_live_million_rows_precount_refused_zero_touched() {
 
 #[test]
 #[ignore = "uses the serialized 1523 Free23 lab"]
+fn ordinary_account_live_execution_identity_without_mutation_visibility() {
+    live_case_with_dictionary(1, DictionaryAccess::None, |live| {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let audit = AuditFile::new();
+            let dispatcher = dispatcher(Box::new(live.connect(&cx).await), &audit);
+            let observer = live.connect(&cx).await;
+            let rows = observer
+                .query_rows(&cx, CatalogQueryId::ExecutionIdentity.spec().sql, &[])
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            let expected =
+                oraclemcp_db::catalog_facts::execution_identity(&rows).expect("physical identity");
+            assert_eq!(
+                read_execution_identity(&cx, &observer).await.unwrap(),
+                expected
+            );
+            let elevate = |args| dispatch_tool(&cx, &dispatcher, "oracle_set_session_level", args);
+            let preview = elevate(json!({"level":"READ_WRITE"})).await.unwrap();
+            elevate(json!({"level":"READ_WRITE","execute":true,"confirm":preview["confirmation"]["confirm"]})).await.unwrap();
+            let error = dispatch_tool(&cx, &dispatcher, "oracle_preview_sql", json!({
+                "sql":format!("UPDATE {}.ORDERS SET STATUS = 'changed-private-canary' WHERE ID = 1", live.owner),
+                "commit":true
+            })).await.unwrap_err();
+            assert_eq!(error.error_class, ErrorClass::ImpactDecisiveUnavailable);
+            assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+            let detail = error.impact_decisive.unwrap();
+            assert_eq!(
+                (detail.field.as_str(), detail.reason.as_str()),
+                ("mutation_effect_closure", "catalog_unavailable")
+            );
+            assert_eq!(live.changed(&cx, &observer).await, 0);
+            live.finish(&cx, &dispatcher).await;
+            observer.close(&cx).await.unwrap();
+        })
+    })
+}
+
+#[test]
+#[ignore = "uses the serialized 1523 Free23 lab"]
 fn confirmed_dml_live_unchanged_execution_identity() {
-    live_case_with_dictionary(1, false, |live| {
+    live_case_with_dictionary(1, DictionaryAccess::MutationClosure, |live| {
         run(async {
             let cx = Cx::current().unwrap();
             let audit = AuditFile::new();
