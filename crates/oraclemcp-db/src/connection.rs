@@ -3445,6 +3445,7 @@ mod driver {
         limits: super::WireLimits,
         opts: &OracleConnectOptions,
         context: &'static str,
+        provenance: Option<crate::ReadQueryProvenance>,
     ) -> Result<(QueryResult, bool), DbError> {
         let bind_rows: Vec<Vec<BindValue>> = if binds.is_empty() {
             Vec::new()
@@ -3456,7 +3457,7 @@ mod driver {
         // not SQL admission: unsupported query shapes still execute uncached.
         // In particular, a cached DDL cursor can acknowledge without applying
         // the definition; commands and PL/SQL must always be freshly parsed.
-        let cached = cacheable_query(sql);
+        let cached = retain_statement_cursor(sql, provenance);
         inner
             .execute_raw(
                 cx,
@@ -3473,6 +3474,13 @@ mod driver {
 
     fn cacheable_query(sql: &str) -> bool {
         oraclemcp_guard::semantic_read_plan_checked(sql).is_ok()
+    }
+
+    fn retain_statement_cursor(sql: &str, provenance: Option<crate::ReadQueryProvenance>) -> bool {
+        // A single diagnostic can visit dozens of dictionary statements. Its
+        // completed probes must not pin their server handles in the caller's
+        // statement cache. The same SQL submitted as a normal query is reusable.
+        !matches!(provenance, Some(crate::ReadQueryProvenance::Catalog(_))) && cacheable_query(sql)
     }
 
     pub(super) fn prefetch_rows_for_statement(sql: &str) -> u32 {
@@ -5938,6 +5946,24 @@ mod driver {
         use serde_json::json;
 
         #[test]
+        fn cursor_closed_on_catalog_read_including_explain() {
+            use crate::{CatalogQueryId, ReadQueryProvenance};
+
+            for id in CatalogQueryId::ALL {
+                assert!(
+                    !retain_statement_cursor(id.spec().sql, Some(ReadQueryProvenance::Catalog(id))),
+                    "{id:?} must retire its cursor",
+                );
+            }
+            let sql = CatalogQueryId::PlanTableCurrentObjects.spec().sql;
+            assert!(retain_statement_cursor(
+                sql,
+                Some(ReadQueryProvenance::CallerRead)
+            ));
+            assert!(retain_statement_cursor(sql, None));
+        }
+
+        #[test]
         fn statement_cache_admits_queries_and_excludes_commands() {
             for sql in [
                 "SELECT 1 FROM dual",
@@ -8098,6 +8124,32 @@ mod driver {
             binds: &[OracleBind],
             serialize_opts: &SerializeOptions,
         ) -> Result<Vec<OracleRow>, DbError> {
+            self.query_rows_with_provenance(
+                cx,
+                sql,
+                binds,
+                crate::ReadQueryProvenance::CallerRead,
+                Some(serialize_opts),
+            )
+            .await
+        }
+
+        async fn query_rows_with_provenance(
+            &self,
+            cx: &Cx,
+            sql: &str,
+            binds: &[OracleBind],
+            provenance: crate::ReadQueryProvenance,
+            serialize_opts: Option<&SerializeOptions>,
+        ) -> Result<Vec<OracleRow>, DbError> {
+            let defaults;
+            let serialize_opts = match serialize_opts {
+                Some(options) => options,
+                None => {
+                    defaults = SerializeOptions::default();
+                    &defaults
+                }
+            };
             super::db_checkpoint(cx, "oracle_db.query_rows.before")?;
             let binds: Vec<BindValue> = binds.iter().map(to_bind).collect::<Result<_, _>>()?;
             let limits = self.wire_limits()?;
@@ -8111,6 +8163,7 @@ mod driver {
                 limits.clone(),
                 &self.opts,
                 "query",
+                Some(provenance),
             )
             .await?;
             let mut rows = collect_all_rows(
@@ -8137,6 +8190,7 @@ mod driver {
                     limits.clone(),
                     &self.opts,
                     "LTZ session time zone",
+                    None,
                 )
                 .await?;
                 let zone_rows = collect_all_rows(
@@ -8184,6 +8238,7 @@ mod driver {
                 limits.clone(),
                 &self.opts,
                 "bounded query",
+                None,
             )
             .await?;
             let page = collect_bounded_query_page(
@@ -8322,6 +8377,7 @@ mod driver {
                 limits.clone(),
                 &self.opts,
                 "query named",
+                None,
             )
             .await?;
             let rows = collect_all_rows(
@@ -8365,6 +8421,7 @@ mod driver {
                 limits.clone(),
                 &self.opts,
                 "bounded named query",
+                None,
             )
             .await?;
             let page = collect_bounded_query_page(
@@ -8390,7 +8447,7 @@ mod driver {
             let limits = self.wire_limits()?;
             let mut inner = self.lock_inner(cx).await?;
             let (result, cached) = execute_with_timeout(
-                cx, &mut inner, sql, 0, &binds, limits, &self.opts, "execute",
+                cx, &mut inner, sql, 0, &binds, limits, &self.opts, "execute", None,
             )
             .await
             .map_err(|err| match err {
@@ -8582,6 +8639,7 @@ mod driver {
                 limits.clone(),
                 &self.opts,
                 "routine",
+                None,
             )
             .await
             .map_err(|err| match err {
