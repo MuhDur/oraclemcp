@@ -2343,6 +2343,7 @@ pub oraclemcp_db::DbError::Connect(alloc::string::String)
 pub oraclemcp_db::DbError::ConnectHandshake
 pub oraclemcp_db::DbError::ConnectHandshake::kind: oraclemcp_db::ConnectFailureKind
 pub oraclemcp_db::DbError::ConnectHandshake::message: alloc::string::String
+pub oraclemcp_db::DbError::ConnectTimeout
 pub oraclemcp_db::DbError::ConnectionLost(alloc::string::String)
 pub oraclemcp_db::DbError::Execute(alloc::string::String)
 pub oraclemcp_db::DbError::FlashbackRefusal

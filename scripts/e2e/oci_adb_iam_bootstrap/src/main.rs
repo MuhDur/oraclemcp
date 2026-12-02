@@ -64,6 +64,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ssl_server_dn_match: Some(true),
         ssl_server_cert_dn: server_dn,
         use_sni: Some(true),
+        connect_timeout: Some(Duration::from_secs(60)),
         call_timeout: Some(Duration::from_secs(30)),
         ..Default::default()
     };

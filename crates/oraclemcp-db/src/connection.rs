@@ -2049,6 +2049,9 @@ async fn connect_with_backend_registry(
         Err(primary_failure)
             if primary == OracleBackend::RustOracle
                 && alternate == Some(OracleBackend::OfficialOracle)
+                // The official backend cannot apply a profile connect timeout.
+                // Retrying driver-cx after that refusal starts a second budget.
+                && options.connect_timeout.is_none()
                 && primary_failure.phase.permits_alternate() =>
         {
             let primary_error = primary_failure.error;
@@ -2884,11 +2887,9 @@ mod driver {
         opts: OracleConnectOptions,
     ) -> Result<RustOracleConnection, ConnectFailure> {
         let connect_options = to_connect_options(&opts).map_err(ConnectFailure::RawAcquisition)?;
-        let mut inner = oraclemcp_driver_cx::Connection::connect(cx, connect_options)
+        let mut inner = open_driver_connection(cx, connect_options, &opts)
             .await
-            .map_err(|err| {
-                ConnectFailure::RawAcquisition(connect_error_to_db_error(&err, &opts))
-            })?;
+            .map_err(ConnectFailure::RawAcquisition)?;
         apply_session_identity(cx, &mut inner, opts.session_identity.as_ref(), &opts)
             .await
             .map_err(ConnectFailure::SessionIdentity)?;
@@ -2960,9 +2961,7 @@ mod driver {
                 )
             })?;
         let options = to_connect_options(&adapter.opts)?.with_server_type_emon(true);
-        let mut connection = oraclemcp_driver_cx::Connection::connect(cx, options)
-            .await
-            .map_err(|err| connect_error_to_db_error(&err, &adapter.opts))?;
+        let mut connection = open_driver_connection(cx, options, &adapter.opts).await?;
         connection
             .notify_register(cx, &client_id)
             .await
@@ -2972,6 +2971,23 @@ mod driver {
             opts: adapter.opts.clone(),
             connection,
         }))
+    }
+
+    async fn open_driver_connection(
+        cx: &Cx,
+        options: oraclemcp_driver_cx::ConnectOptions,
+        profile: &OracleConnectOptions,
+    ) -> Result<oraclemcp_driver_cx::Connection, DbError> {
+        let connect = oraclemcp_driver_cx::Connection::connect(cx, options);
+        // A transport timeout is per address. The profile timeout also bounds
+        // the complete DNS/TCP/TLS acquisition, including failover and retry delays.
+        let result = match profile.connect_timeout.filter(|d| !d.is_zero()) {
+            Some(limit) => asupersync::time::timeout(cx.now(), limit, connect)
+                .await
+                .map_err(|_| DbError::ConnectTimeout)?,
+            None => connect.await,
+        };
+        result.map_err(|err| connect_error_to_db_error(&err, profile))
     }
 
     fn format_transport_connect_timeout(timeout: Duration) -> String {
@@ -2990,11 +3006,11 @@ mod driver {
             return Ok(connect_string.to_owned());
         };
         if connect_string.trim_start().starts_with('(') {
-            return Err(DbError::UnsupportedAuth(
-                "connect_timeout_seconds cannot be injected into a full Oracle Net descriptor; \
-                 set TRANSPORT_CONNECT_TIMEOUT inside the descriptor instead"
-                    .to_owned(),
-            ));
+            return crate::tns::with_description_timeout(
+                connect_string,
+                timeout,
+                &format_transport_connect_timeout(timeout),
+            );
         }
         let lower = connect_string.to_ascii_lowercase();
         if lower.contains("transport_connect_timeout=") || lower.contains("tcp_connect_timeout=") {
@@ -8048,6 +8064,9 @@ mod driver {
         err: &oraclemcp_driver_cx::Error,
         opts: &OracleConnectOptions,
     ) -> DbError {
+        if err.kind() == oraclemcp_driver_cx::ErrorKind::Timeout {
+            return DbError::ConnectTimeout;
+        }
         let message = sanitize_driver_error(err, opts);
         match classify_connect_failure(err) {
             Some(kind) => DbError::ConnectHandshake { kind, message },
@@ -9822,6 +9841,21 @@ mod tests {
 
     #[cfg(feature = "oracledb")]
     #[test]
+    fn profile_connect_timeout_does_not_restart_the_budget_via_an_alternate() {
+        let factory =
+            RecordingBackendFactory::with_errors(vec![DbError::Connect("refusal".into())], vec![]);
+        let mut options = selector_test_options();
+        options.connect_timeout = Some(Duration::from_secs(3));
+        let borrowed = &factory;
+        let result = run_selector_test(|cx| async move {
+            connect_with_backend_registry(&cx, options, borrowed).await
+        });
+        assert!(matches!(result, Err(DbError::Connect(_))));
+        assert_eq!(factory.attempts(), [OracleBackend::RustOracle]);
+    }
+
+    #[cfg(feature = "oracledb")]
+    #[test]
     fn driver_cx_post_session_setup_failures_never_attempt_the_official_alternate() {
         let cases = [
             (BackendConnectPhase::SessionIdentity, "session identity"),
@@ -11021,7 +11055,7 @@ mod tests {
     }
 
     #[test]
-    fn thin_connect_options_reject_descriptor_connect_timeout_injection() {
+    fn transport_timeout_injected_into_full_descriptor() {
         let opts = OracleConnectOptions {
             connect_string: "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=svc)))"
                 .to_owned(),
@@ -11031,9 +11065,129 @@ mod tests {
             ..Default::default()
         };
 
-        let err = driver::to_connect_options(&opts).expect_err("descriptor injection refused");
-        assert!(matches!(err, DbError::UnsupportedAuth(_)));
-        assert!(err.to_string().contains("descriptor"), "{err}");
+        let out = driver::to_connect_options(&opts).expect("configured wallet descriptor timeout");
+        assert_eq!(
+            out.connect_string(),
+            opts.connect_string.replacen(
+                "(DESCRIPTION=",
+                "(DESCRIPTION=(TRANSPORT_CONNECT_TIMEOUT=9)",
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn transport_timeout_injected_into_each_description_in_list() {
+        let first = "(description = (ADDRESS=(HOST=a))(SECURITY=(SSL_SERVER_CERT_DN=\"CN=a (CONNECT_TIMEOUT=90)\")))";
+        let second = "(DESCRIPTION=(ADDRESS=(HOST=b))(CONNECT_TIMEOUT=9000ms))";
+        let third = "(DESCRIPTION=(ADDRESS_LIST=(ADDRESS=(HOST=c))))";
+        let source = format!(" (DESCRIPTION_LIST=(LOAD_BALANCE=OFF){first}{second}{third}) ");
+        let edited =
+            crate::tns::with_description_timeout(&source, Duration::from_secs(9), "9").unwrap();
+        let expected = source
+            .replace(
+                "(description = ",
+                "(description =(TRANSPORT_CONNECT_TIMEOUT=9) ",
+            )
+            .replace(
+                "(DESCRIPTION=(ADDRESS_LIST",
+                "(DESCRIPTION=(TRANSPORT_CONNECT_TIMEOUT=9)(ADDRESS_LIST",
+            );
+        assert_eq!(edited, expected);
+        assert_eq!(
+            crate::tns::with_description_timeout(&edited, Duration::from_secs(9), "9").unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn transport_timeout_conflict_in_descriptor_refused() {
+        for setting in [
+            "CONNECT_TIMEOUT=8",
+            "transport_connect_timeout=1min",
+            "TCP_CONNECT_TIMEOUT=20",
+            "CONNECT_TIMEOUT=9)(TRANSPORT_CONNECT_TIMEOUT=8",
+        ] {
+            let source = format!(
+                "(DESCRIPTION_LIST=(DESCRIPTION=(ADDRESS=(HOST=a)))(DESCRIPTION=({setting})(ADDRESS=(HOST=b))))"
+            );
+            let error = crate::tns::with_description_timeout(&source, Duration::from_secs(9), "9")
+                .unwrap_err();
+            assert!(matches!(error, DbError::UnsupportedAuth(ref m) if m.contains("conflicts")));
+        }
+    }
+
+    #[test]
+    fn malformed_descriptor_refused_typed() {
+        for source in [
+            "(DESCRIPTION=(ADDRESS=(HOST=h))",
+            "(DESCRIPTION=(ADDRESS=(HOST=h)))trailing",
+            "(DESCRIPTION_LIST=(DESCRIPTION=(ADDRESS=(HOST=\"h))))",
+            "(ADDRESS=(HOST=h))",
+            "(DESCRIPTION=(ADDRESS=(HOST=h))(CONNECT_TIMEOUT=))",
+            "(DESCRIPTION=(ADDRESS=(HOST=h))(CONNECT_TIMEOUT=(VALUE=3)))",
+        ] {
+            assert!(matches!(
+                crate::tns::with_description_timeout(source, Duration::from_secs(3), "3"),
+                Err(DbError::Connect(_))
+            ));
+        }
+    }
+
+    fn assert_connect_deadline(descriptor: String, timeout: Duration) {
+        let options = OracleConnectOptions {
+            connect_string: descriptor,
+            username: Some("APP".into()),
+            password: Some("synthetic".into()),
+            connect_timeout: Some(timeout),
+            ..Default::default()
+        };
+        let runtime = RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let result =
+            runtime.block_on(async { connect_oracle(&Cx::current().unwrap(), options).await });
+        let elapsed = start.elapsed();
+        let error = result.err().expect("unresponsive endpoint connected");
+        assert!(matches!(error, DbError::ConnectTimeout), "{error:?}");
+        assert_eq!(
+            error.into_envelope().error_class,
+            oraclemcp_error::ErrorClass::Timeout
+        );
+        assert!(
+            elapsed >= timeout && elapsed <= timeout + Duration::from_millis(750),
+            "configured {timeout:?}, elapsed {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn stalled_tls_handshake_honors_profile_connect_timeout() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_connect_deadline(
+            format!(
+                "(DESCRIPTION=(RETRY_COUNT=1)(RETRY_DELAY=2)(ADDRESS=(PROTOCOL=TCPS)(HOST=localhost)(PORT={port}))(CONNECT_DATA=(SERVICE_NAME=TEST)))"
+            ),
+            Duration::from_secs(1),
+        );
+        listener.set_nonblocking(true).unwrap();
+        let (mut socket, _) = listener.accept().expect("server reached the TCP listener");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut header = [0; 5];
+        socket.read_exact(&mut header).unwrap();
+        assert_eq!(&header[..2], &[0x16, 0x03], "TLS ClientHello record");
+    }
+
+    #[test]
+    fn w9_descriptor_connect_timeout_blackhole_bounded() {
+        // TEST-NET-1 can return an immediate route error. Retry delay keeps this
+        // acquisition pending in that case, exercising the same total deadline.
+        assert_connect_deadline("(DESCRIPTION=(RETRY_COUNT=2)(RETRY_DELAY=4)(ADDRESS=(PROTOCOL=TCP)(HOST=192.0.2.1)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=TEST)))".into(), Duration::from_secs(3));
     }
 
     #[test]

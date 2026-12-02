@@ -49,6 +49,8 @@ Modes:
 Options:
   --db-version V       exact ADB version (default: discovered; plan and
                        apply-and-signoff use the highest free-enabled version)
+  --wallet-forms       with --tier-c, connect and query over stdio with the
+                       stock wallet and each of six isolated wallet forms
   --run CMD            tier-C hook, run per version with ORACLEMCP_OCI_TARGET_ENV
                        naming a runner-private env file (connect string file,
                        wallet dir, credentials files, version, run id, schema)
@@ -66,6 +68,7 @@ USAGE
 db_version=""
 run_id=""
 run_cmd=""
+wallet_forms=false
 fail_after_apply=false
 results_file=""
 results_out=""
@@ -77,6 +80,7 @@ while [ "$#" -gt 0 ]; do
   case "$arg" in
     --apply-and-signoff) mode="apply-and-signoff" ;;
     --tier-c) mode="tier-c" ;;
+    --wallet-forms) wallet_forms=true ;;
     --provision-only) mode="provision-only" ;;
     --selftest) mode="selftest" ;;
     --fail-after-apply) fail_after_apply=true ;;
@@ -113,6 +117,10 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+if [ "$wallet_forms" = true ] && [ "$mode" != tier-c ] && [ "$mode" != provision-only ]; then
+  echo "oci_adb_terraform: --wallet-forms requires --tier-c" >&2
+  exit 2
+fi
 
 # ---------------------------------------------------------------------------
 # Pure decisions over OCI CLI JSON. No network; output carries no identifier
@@ -339,12 +347,15 @@ oci_cli() {
 }
 
 # One identifier-free JSONL record per harness step:
-# {case_id, phase, expected, actual, verdict, duration_ms, gating}.
+# The stock-wallet case also carries its release-manifest test identity.
 oci_step() {
-  jq -cn --arg case_id "$1" --arg phase "$2" --arg expected "$3" --arg actual "$4" \
+  jq -cn --arg case_id "$1" --arg version "$db_version" --arg phase "$2" --arg expected "$3" --arg actual "$4" \
     --arg verdict "$5" --argjson duration_ms "${6:-0}" --argjson gating "${7:-true}" \
-    '{case_id: $case_id, phase: $phase, expected: $expected, actual: $actual,
-      verdict: $verdict, duration_ms: $duration_ms, gating: $gating}' >>"$steps_file"
+    '{case_id: $case_id, version: $version, phase: $phase, expected: $expected, actual: $actual,
+      verdict: $verdict, duration_ms: $duration_ms, gating: $gating}
+     | if .case_id == "w4_connection_info_adb_stock_wallet"
+       then . + {case_id: "rel012_i55_adb_stock_wallet", test_id: .case_id, lane: "adb", transport: "stdio"}
+       else . end' >>"$steps_file"
 }
 
 # Record this run's live values in the runner-private deny file (never
@@ -638,6 +649,7 @@ if [ "$mode" = tier-c ]; then
     child_args=(--provision-only --db-version "$version" --run-id "$run_id-v$index"
       --results-file "$run_dir/results_v$index.json")
     [ -n "$run_cmd" ] && child_args+=(--run "$run_cmd")
+    [ "$wallet_forms" = true ] && child_args+=(--wallet-forms)
     [ "$fail_after_apply" = true ] && child_args+=(--fail-after-apply)
     [ "$E2E_LOG" = "1" ] && child_args+=(--log)
     e2e_log_event "version_run" "act" "running" 0 "version $version: provision, exercise, destroy"
@@ -846,20 +858,6 @@ descriptor = text[start:end]
 if not re.search(r"\(PROTOCOL\s*=\s*TCPS\s*\)", descriptor, re.I):
     raise SystemExit("wallet HIGH connect descriptor is not TCPS")
 
-# A full DESCRIPTION descriptor owns its transport settings.  The server
-# deliberately rejects the profile-level connect_timeout_seconds in this case,
-# so add the bounded connect timeout to the descriptor itself.  Replace an
-# existing scalar rather than producing ambiguous duplicate settings.
-transport_timeout = re.compile(
-    r"\(TRANSPORT_CONNECT_TIMEOUT\s*=\s*[0-9]+\s*\)", re.I
-)
-if transport_timeout.search(descriptor):
-    descriptor = transport_timeout.sub("(TRANSPORT_CONNECT_TIMEOUT=60)", descriptor)
-else:
-    descriptor = descriptor[:-1] + "(TRANSPORT_CONNECT_TIMEOUT=60))"
-if len(transport_timeout.findall(descriptor)) != 1:
-    raise SystemExit("wallet HIGH descriptor has an ambiguous transport connect timeout")
-
 def value(name: str) -> str:
     match = re.search(r"\(" + name + r"\s*=\s*([^)\s]+)\s*\)", descriptor, re.I)
     if match is None:
@@ -878,7 +876,6 @@ json.dump(
         "descriptor": descriptor,
         "host": host,
         "port": int(port),
-        "transport_connect_timeout": 60,
     },
     sys.stdout,
 )
@@ -930,10 +927,7 @@ bootstrap_ssl_dn="$(toml_string "$ssl_dn")"
   printf 'credential_ref = "env:ADB_ADMIN_PASSWORD"\n'
   printf 'max_level = "READ_ONLY"\n'
   printf 'default_level = "READ_ONLY"\n'
-  # The wallet supplies a full Oracle Net descriptor.  The server correctly
-  # refuses to inject connect_timeout_seconds into one; a harness retry bounds
-  # startup instead, while any descriptor-specific transport timeout remains
-  # authored inside tnsnames.ora.
+  printf 'connect_timeout_seconds = 60\n'
   printf 'call_timeout_seconds = 30\n\n'
   printf '[profiles.oci]\n'
   printf 'wallet_location = %s\n' "$bootstrap_wallet"
@@ -946,15 +940,15 @@ bootstrap_ssl_dn="$(toml_string "$ssl_dn")"
 } >"$bootstrap_config"
 chmod 600 "$bootstrap_config"
 
-if [ "$mode" = provision-only ]; then
+if [ "$mode" = provision-only ] && [ "$wallet_forms" != true ]; then
   # The doctor attempt is informational in the tier-C lane: a build failure
   # is recorded by that step, not allowed to mask the control connect.
   e2e_run_cargo_capped "setup" build -p oraclemcp --bin oraclemcp || true
 else
   if ! e2e_run_cargo_capped "setup" build -p oraclemcp --bin oraclemcp; then
-    e2e_finish_fail "building oraclemcp for the IAM TCPS readiness probe failed"
+    e2e_finish_fail "building oraclemcp for the ADB connection probe failed"
   fi
-  [ -x "$bootstrap_binary" ] || e2e_finish_fail "IAM TCPS readiness-probe binary was not produced"
+  [ -x "$bootstrap_binary" ] || e2e_finish_fail "ADB connection-probe binary was not produced"
 fi
 
 adb_id="$(<"$run_dir/adb_id")"
@@ -1030,6 +1024,23 @@ while True:
     schema_open=true
   else
     lane_ok=false
+  fi
+
+  if [ "$schema_open" = true ] && [ "$wallet_forms" = true ]; then
+    for form in sso pem_without_sso p12_3des_without_sso p12_aes encrypted_pem standalone_p12 descriptor stock; do
+      case "$form" in
+        descriptor) case_id=w9_adb_descriptor_connect_timeout_connects ;;
+        stock) case_id=w4_connection_info_adb_stock_wallet ;;
+        *) case_id="w9_wallet_${form}_connect" ;;
+      esac
+      timed_step "$case_id" "governed SELECT returned one and connection_info confirmed the run profile" true \
+        env RUN_SCHEMA_PASSWORD="$run_schema_password" ADB_WALLET_PASSWORD="$wallet_password" \
+        "$oci_python" "$ROOT/scripts/e2e/oci_adb_wallet_forms.py" "$form" "$bootstrap_binary" \
+        "$run_dir/admin_connect_string" "$wallet_dir" "$run_schema" || lane_ok=false
+    done
+    timed_step w9_descriptor_connect_timeout_blackhole_bounded "typed TIMEOUT within 3s plus 1s slack" true \
+      env RUN_SCHEMA_PASSWORD=synthetic "$oci_python" "$ROOT/scripts/e2e/oci_adb_wallet_forms.py" blackhole \
+      "$bootstrap_binary" "$run_dir/admin_connect_string" "$wallet_dir" PROBE || lane_ok=false
   fi
 
   if [ "$schema_open" = true ] && [ -n "$run_cmd" ]; then
@@ -1226,6 +1237,7 @@ e2e_log_event "iam_admin_bootstrap" "act" "pass" 0 \
 if ! run_redacted "act" "real ADB TCPS password and IAM signoff" env \
   CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$run_dir/cargo-target}" \
   ORACLEMCP_REAL_ADB_SIGNOFF=1 \
+  ORACLEMCP_REAL_ADB_CONNECT_TIMEOUT_SECONDS=60 \
   ORACLEMCP_REAL_ADB_NON_CUSTOMER_ASSERTION=1 \
   ORACLEMCP_REAL_ADB_CONNECT_STRING="$(<"$run_dir/admin_connect_string")" \
   ORACLEMCP_REAL_ADB_PASSWORD_USER=ADMIN \

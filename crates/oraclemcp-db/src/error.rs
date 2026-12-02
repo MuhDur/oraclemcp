@@ -500,6 +500,9 @@ pub enum DbError {
     /// Opening the connection failed.
     #[error("oracle connect failed: {0}")]
     Connect(String),
+    /// The configured deadline expired before a physical connection was established.
+    #[error("Oracle connection timed out")]
+    ConnectTimeout,
     /// Opening the connection failed during the TNS/TTC handshake, with a
     /// structured classification from the driver-seam adapter.
     #[error("connect handshake failed [{}]: {}: {message}", kind.label(), kind.describe())]
@@ -690,6 +693,7 @@ impl DbError {
         match self {
             DbError::Cancelled(_)
             | DbError::Connect(_)
+            | DbError::ConnectTimeout
             | DbError::ConnectHandshake { .. }
             | DbError::ConnectionLost(_)
             | DbError::Pool(_)
@@ -740,6 +744,8 @@ impl DbError {
     #[must_use]
     pub fn into_envelope(self) -> ErrorEnvelope {
         match self {
+            DbError::ConnectTimeout => ErrorEnvelope::new(ErrorClass::Timeout, self.to_string())
+                .with_next_step("Check DNS, listener reachability and TLS connectivity before retrying."),
             DbError::Connect(msg) => {
                 let code = parse_ora_code(&msg);
                 let classified = oracle_error_envelope(&msg);

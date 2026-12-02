@@ -234,6 +234,98 @@ pub fn extract_hints(descriptor: &str) -> TnsDescriptorHints {
     }
 }
 
+/// The driver parser validates the tree and normalizes duration units, but its
+/// public model discards source spans and the distinction between an explicit
+/// timeout and the implicit 20s default. Walk the validated node boundaries
+/// to preserve every original byte, including quoted DNs and listener extras.
+pub(crate) fn with_description_timeout(
+    source: &str,
+    timeout: std::time::Duration,
+    formatted: &str,
+) -> Result<String, crate::DbError> {
+    use oraclemcp_driver_cx_protocol::net::connectstring::parse;
+    let malformed = || crate::DbError::Connect("malformed Oracle Net connect descriptor".into());
+    let descriptor = parse(source).ok().flatten().ok_or_else(malformed)?;
+    enum Scope {
+        List,
+        Description(usize),
+        Other,
+    }
+    let mut stack = Vec::new();
+    let mut descriptions = Vec::new();
+    let mut quoted = false;
+    for (pos, ch) in source.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            '(' if !quoted => {
+                let (name, _) = source[pos + 1..].split_once('=').ok_or_else(malformed)?;
+                let value_start = pos + 1 + name.len() + 1;
+                let name = name.trim();
+                let scope = match stack.last() {
+                    None if name.eq_ignore_ascii_case("DESCRIPTION_LIST") => Scope::List,
+                    None | Some(Scope::List) if name.eq_ignore_ascii_case("DESCRIPTION") => {
+                        let index = descriptions.len();
+                        descriptions.push((value_start, false));
+                        Scope::Description(index)
+                    }
+                    None => return Err(malformed()),
+                    Some(Scope::Description(index))
+                        if [
+                            "CONNECT_TIMEOUT",
+                            "TRANSPORT_CONNECT_TIMEOUT",
+                            "TCP_CONNECT_TIMEOUT",
+                        ]
+                        .iter()
+                        .any(|key| name.eq_ignore_ascii_case(key)) =>
+                    {
+                        let (_, explicit) = &mut descriptions[*index];
+                        let scalar = source[value_start..].trim_start();
+                        if scalar.starts_with([')', '(']) || scalar.starts_with("\"\"") {
+                            return Err(malformed());
+                        }
+                        let value = descriptor
+                            .descriptions
+                            .get(*index)
+                            .ok_or_else(malformed)?
+                            .tcp_connect_timeout;
+                        if *explicit || std::time::Duration::try_from_secs_f64(value) != Ok(timeout)
+                        {
+                            return Err(crate::DbError::UnsupportedAuth(
+                                "connect_timeout_seconds conflicts with an existing or duplicated timeout in the Oracle Net descriptor".into()
+                            ));
+                        }
+                        *explicit = true;
+                        Scope::Other
+                    }
+                    _ => Scope::Other,
+                };
+                stack.push(scope);
+            }
+            ')' if !quoted => {
+                stack.pop().ok_or_else(malformed)?;
+            }
+            _ => {}
+        }
+    }
+    if descriptions.is_empty()
+        || descriptions.len() != descriptor.descriptions.len()
+        || !stack.is_empty()
+    {
+        return Err(malformed());
+    }
+    let mut edited = String::new();
+    let mut copied = 0;
+    for (pos, explicit) in descriptions {
+        if !explicit {
+            edited.push_str(&source[copied..pos]);
+            edited.push_str(&format!("(TRANSPORT_CONNECT_TIMEOUT={formatted})"));
+            copied = pos;
+        }
+    }
+    edited.push_str(&source[copied..]);
+    Ok(edited)
+}
+
 /// Extract hints from a parenthesized TNS connect descriptor.
 fn extract_from_descriptor(descriptor: &str) -> TnsDescriptorHints {
     TnsDescriptorHints {

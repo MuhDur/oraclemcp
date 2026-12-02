@@ -32,6 +32,7 @@ Optional env:
   ORACLEMCP_REAL_ADB_WALLET_PASSWORD
   ORACLEMCP_REAL_ADB_SSL_SERVER_CERT_DN
   ORACLEMCP_REAL_ADB_USE_SNI=true|false
+  ORACLEMCP_REAL_ADB_CONNECT_TIMEOUT_SECONDS (optional positive integer)
 USAGE
   e2e_usage_common
 }
@@ -131,9 +132,11 @@ write_profile() {
     printf 'max_level = "READ_ONLY"\n'
     printf 'default_level = "READ_ONLY"\n'
     printf 'call_timeout_seconds = 30\n'
-    # OCI wallets normally supply full Oracle Net descriptors.  Keep
-    # descriptor-specific transport timeouts inside that descriptor: the
-    # server intentionally refuses an injected connect_timeout_seconds here.
+    if [ -n "${ORACLEMCP_REAL_ADB_CONNECT_TIMEOUT_SECONDS:-}" ]; then
+      [[ "$ORACLEMCP_REAL_ADB_CONNECT_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] ||
+        e2e_finish_fail "invalid profile connect timeout"
+      printf 'connect_timeout_seconds = %s\n' "$ORACLEMCP_REAL_ADB_CONNECT_TIMEOUT_SECONDS"
+    fi
     printf '\n'
     printf '[profiles.oci]\n'
     printf 'wallet_location = %s\n' "$wallet"
