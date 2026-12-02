@@ -2642,6 +2642,7 @@ pub oraclemcp_guard::impact_binding::DecisiveField::EditionExposure
 pub oraclemcp_guard::impact_binding::DecisiveField::EditionManifest
 pub oraclemcp_guard::impact_binding::DecisiveField::EditionParentage
 pub oraclemcp_guard::impact_binding::DecisiveField::Envelope
+pub oraclemcp_guard::impact_binding::DecisiveField::ExecutionIdentity
 pub oraclemcp_guard::impact_binding::DecisiveField::LaneGeneration
 pub oraclemcp_guard::impact_binding::DecisiveField::MaskingProfileOutput
 pub oraclemcp_guard::impact_binding::DecisiveField::MutationEffectClosure
@@ -3375,6 +3376,7 @@ pub fn oraclemcp_guard::impact_binding::DecisiveFieldMatrixV1::vzip(self) -> V
 pub struct oraclemcp_guard::impact_binding::DecisiveMatrixContext
 pub oraclemcp_guard::impact_binding::DecisiveMatrixContext::dml_rows_supported: bool
 pub oraclemcp_guard::impact_binding::DecisiveMatrixContext::has_ddl_event: bool
+pub oraclemcp_guard::impact_binding::DecisiveMatrixContext::read_only_package: bool
 pub oraclemcp_guard::impact_binding::DecisiveMatrixContext::require_impact: bool
 pub oraclemcp_guard::impact_binding::DecisiveMatrixContext::statement_scoped: bool
 impl core::clone::Clone for oraclemcp_guard::impact_binding::DecisiveMatrixContext
@@ -9873,6 +9875,7 @@ impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::scoped_grant::admissi
 pub fn oraclemcp_guard::scoped_grant::admission::AdmittedGrantTarget::vzip(self) -> V
 pub struct oraclemcp_guard::scoped_grant::admission::GrantTargetFacts
 pub oraclemcp_guard::scoped_grant::admission::GrantTargetFacts::clustered: bool
+pub oraclemcp_guard::scoped_grant::admission::GrantTargetFacts::execution_identity: [u8; 32]
 pub oraclemcp_guard::scoped_grant::admission::GrantTargetFacts::external: bool
 pub oraclemcp_guard::scoped_grant::admission::GrantTargetFacts::index_organized: bool
 pub oraclemcp_guard::scoped_grant::admission::GrantTargetFacts::partitioned: bool

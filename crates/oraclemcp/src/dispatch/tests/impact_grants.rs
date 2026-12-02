@@ -72,7 +72,12 @@ impl OracleConnection for FactConnection {
             ])]);
         }
         if sql == CatalogQueryId::PdbIdentity.spec().sql {
-            return Ok(vec![row(&[("DBID", "1".into()), ("CON_UID", "2".into())])]);
+            return Ok(vec![row(&[
+                ("DBID", "1".into()),
+                ("CON_UID", "2".into()),
+                ("INSTANCE_NAME", "free".into()),
+                ("INSTANCE_NUMBER", "1".into()),
+            ])]);
         }
         let platform_id = self.platform_drop_id.load(Ordering::Relaxed);
         if platform_id > 0 {

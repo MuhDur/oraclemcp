@@ -251,6 +251,8 @@ pub enum DecisiveField {
     ServiceEditions,
     ScopeDigest,
     PolicyFloor,
+    /// A single connection's DBID, container UID and physical Oracle instance.
+    ExecutionIdentity,
 }
 
 /// Shape and scope come from server classification. Strict dependency impact
@@ -261,6 +263,8 @@ pub struct DecisiveMatrixContext {
     pub has_ddl_event: bool,
     pub statement_scoped: bool,
     pub require_impact: bool,
+    /// Server-proved package reads execute without an approval token.
+    pub read_only_package: bool,
 }
 
 pub struct DecisiveFieldMatrixV1;
@@ -274,6 +278,7 @@ impl DecisiveFieldMatrixV1 {
         use DecisiveField::*;
         const DML: &[DecisiveField] = &[
             Envelope,
+            ExecutionIdentity,
             ObjectIdentities,
             ObjectStatus,
             MutationEffectClosure,
@@ -284,6 +289,7 @@ impl DecisiveFieldMatrixV1 {
         ];
         const DML_WITH_ROWS: &[DecisiveField] = &[
             Envelope,
+            ExecutionIdentity,
             ObjectIdentities,
             ObjectStatus,
             MutationEffectClosure,
@@ -295,6 +301,7 @@ impl DecisiveFieldMatrixV1 {
         ];
         const DDL: &[DecisiveField] = &[
             Envelope,
+            ExecutionIdentity,
             ObjectIdentities,
             ObjectStatus,
             Dependents,
@@ -309,6 +316,7 @@ impl DecisiveFieldMatrixV1 {
         ];
         const DDL_OBSERVATIONAL: &[DecisiveField] = &[
             Envelope,
+            ExecutionIdentity,
             ObjectIdentities,
             ObjectStatus,
             DdlEffectClosure,
@@ -319,7 +327,12 @@ impl DecisiveFieldMatrixV1 {
             ProfileGeneration,
             LaneGeneration,
         ];
-        const STATEMENT: &[DecisiveField] = &[Envelope, ProfileGeneration, LaneGeneration];
+        const STATEMENT: &[DecisiveField] = &[
+            Envelope,
+            ExecutionIdentity,
+            ProfileGeneration,
+            LaneGeneration,
+        ];
         const ELEVATION: &[DecisiveField] = &[
             Envelope,
             ProfileCeiling,
@@ -327,8 +340,17 @@ impl DecisiveFieldMatrixV1 {
             ProfileGeneration,
             LaneGeneration,
         ];
+        const CUSTOM_READ: &[DecisiveField] = &[
+            Envelope,
+            ClosureFactKey,
+            RoutineEffects,
+            MaskingProfileOutput,
+            ProfileGeneration,
+            LaneGeneration,
+        ];
         const CUSTOM: &[DecisiveField] = &[
             Envelope,
+            ExecutionIdentity,
             ClosureFactKey,
             RoutineEffects,
             MaskingProfileOutput,
@@ -337,6 +359,7 @@ impl DecisiveFieldMatrixV1 {
         ];
         const CUSTOM_DDL: &[DecisiveField] = &[
             Envelope,
+            ExecutionIdentity,
             ClosureFactKey,
             RoutineEffects,
             MaskingProfileOutput,
@@ -356,6 +379,7 @@ impl DecisiveFieldMatrixV1 {
             DdlEffectClosure,
             ProfileGeneration,
             LaneGeneration,
+            ExecutionIdentity,
         ];
         const PROMOTION_WITHOUT_DDL_EVENT: &[DecisiveField] = &[
             Envelope,
@@ -368,9 +392,11 @@ impl DecisiveFieldMatrixV1 {
             ServiceEditions,
             ProfileGeneration,
             LaneGeneration,
+            ExecutionIdentity,
         ];
         const GRANT: &[DecisiveField] = &[
             Envelope,
+            ExecutionIdentity,
             ScopeDigest,
             MutationEffectClosure,
             Rows,
@@ -404,6 +430,8 @@ impl DecisiveFieldMatrixV1 {
             ActionKind::CustomToolCall => {
                 if context.has_ddl_event {
                     CUSTOM_DDL
+                } else if context.read_only_package {
+                    CUSTOM_READ
                 } else {
                     CUSTOM
                 }
@@ -555,7 +583,8 @@ pub fn check_decisive(
                     });
                 }
             }
-            DecisiveField::MutationEffectClosure
+            DecisiveField::ExecutionIdentity
+            | DecisiveField::MutationEffectClosure
             | DecisiveField::Rows
             | DecisiveField::Dependents
             | DecisiveField::PredictedInvalidSet
@@ -732,7 +761,10 @@ pub(crate) fn field_fingerprint(
         | DecisiveField::EditionParentage
         | DecisiveField::EditionExposure
         | DecisiveField::ServiceEditions
-        | DecisiveField::PolicyFloor => serde_json::to_value(facts.action_fields.get(&field)?),
+        | DecisiveField::PolicyFloor
+        | DecisiveField::ExecutionIdentity => {
+            serde_json::to_value(facts.action_fields.get(&field)?)
+        }
     }
     .expect("closed decisive fact serialization");
     let mut hash = Sha256::new();

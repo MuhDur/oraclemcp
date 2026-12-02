@@ -57,7 +57,7 @@ def _binding_digest(api, binding):
         "current_schema profile_generation lane_generation dependents predicted_invalid_set ddl_effect_closure "
         "source_effects reversibility profile_ceiling oauth_ceiling closure_fact_key routine_effects "
         "masking_profile_output edition_manifest changed_edition_manifest db_identity default_equals_base "
-        "edition_parentage edition_exposure service_editions scope_digest policy_floor").split()
+        "edition_parentage edition_exposure service_editions scope_digest policy_floor execution_identity").split()
 
     def integer(value, width=8):
         api.require(type(value) is int and 0 <= value < 1 << (8 * width), "invalid impact integer")

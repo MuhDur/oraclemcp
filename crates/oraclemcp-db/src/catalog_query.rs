@@ -2925,7 +2925,9 @@ order by owner, name, referenced_owner, referenced_name"#
                 ReadPurity,
             ),
             Self::PdbIdentity => (
-                "SELECT SYS_CONTEXT('USERENV','DBID') AS dbid, c.con_uid, c.con_id \
+                "SELECT SYS_CONTEXT('USERENV','DBID') AS dbid, c.con_uid, c.con_id, \
+                 SYS_CONTEXT('USERENV','INSTANCE_NAME') AS instance_name, \
+                 SYS_CONTEXT('USERENV','INSTANCE') AS instance_number \
                  FROM sys.v_$containers c \
                  WHERE c.con_id = TO_NUMBER(SYS_CONTEXT('USERENV','CON_ID')) AND ROWNUM <= 2",
                 EMPTY,

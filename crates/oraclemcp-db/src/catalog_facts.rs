@@ -860,6 +860,25 @@ pub async fn read_pdb_identity_scope(cx: &Cx, conn: &dyn OracleConnection) -> Pd
     pdb_identity_scope_from_rows(&rows)
 }
 
+/// Commitment to the database, PDB and physical instance observed together on one connection.
+pub fn execution_identity(rows: &[OracleRow]) -> Option<[u8; 32]> {
+    let [row] = rows else { return None };
+    let dbid = pdb_identity_number(row, "DBID")?;
+    let container = pdb_identity_number(row, "CON_UID")?;
+    let number = pdb_identity_number(row, "INSTANCE_NUMBER")?;
+    let name = row.text("INSTANCE_NAME")?;
+    if name.trim().is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"omcp/execution-identity/v1\0");
+    for field in [dbid.as_str(), container.as_str(), number.as_str(), name] {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    Some(hash.finalize().into())
+}
+
 fn pdb_identity_scope_from_rows(rows: &[OracleRow]) -> PdbIdentityScope {
     let Some(row) = rows.first().filter(|_| rows.len() == 1) else {
         return PdbIdentityScope::LocalOnly {
@@ -1370,6 +1389,52 @@ mod tests {
                     crate::OracleCell::new("VARCHAR2", Some("3".to_owned())),
                 ),
             ],
+        }
+    }
+
+    #[test]
+    fn execution_identity_requires_one_complete_physical_session() {
+        let mut row = pdb_identity_row(Some("12"), Some("34"));
+        assert!(execution_identity(&[]).is_none());
+        assert!(execution_identity(std::slice::from_ref(&row)).is_none());
+        row.columns.extend([
+            (
+                "INSTANCE_NAME".into(),
+                crate::OracleCell::new("VARCHAR2", Some("free".into())),
+            ),
+            (
+                "INSTANCE_NUMBER".into(),
+                crate::OracleCell::new("NUMBER", Some("1".into())),
+            ),
+        ]);
+        assert!(execution_identity(&[row.clone(), row.clone()]).is_none());
+        let original = execution_identity(std::slice::from_ref(&row)).unwrap();
+        for (field, other) in [
+            ("DBID", "13"),
+            ("CON_UID", "35"),
+            ("INSTANCE_NAME", "peer"),
+            ("INSTANCE_NUMBER", "2"),
+        ] {
+            let mut changed = row.clone();
+            let cell = &mut changed
+                .columns
+                .iter_mut()
+                .find(|(name, _)| name == field)
+                .unwrap()
+                .1;
+            cell.value = Some(other.to_string());
+            assert_ne!(
+                execution_identity(std::slice::from_ref(&changed)).unwrap(),
+                original
+            );
+            changed
+                .columns
+                .iter_mut()
+                .find(|(name, _)| name == field)
+                .unwrap()
+                .1
+                .value = None;
+            assert!(execution_identity(&[changed]).is_none());
         }
     }
 

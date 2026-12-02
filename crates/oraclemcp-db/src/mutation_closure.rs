@@ -300,8 +300,14 @@ pub async fn read_grant_target_facts(
         .parse_i64("EXTERNAL_COUNT")
         .ok_or(MutationUnavailableReason::CatalogIncomplete)?
         != 0;
+    let identity = run_catalog_query(cx, conn, CatalogQueryId::PdbIdentity, &[])
+        .await
+        .map_err(|_| MutationUnavailableReason::CatalogUnreadable)?;
+    let execution_identity = crate::catalog_facts::execution_identity(&identity)
+        .ok_or(MutationUnavailableReason::CatalogIncomplete)?;
     let facts = oraclemcp_guard::scoped_grant::admission::GrantTargetFacts {
         target,
+        execution_identity,
         partitioned,
         index_organized: optional(row, "IOT_TYPE")?.is_some_and(|value| !value.trim().is_empty()),
         clustered: optional(row, "CLUSTER_NAME")?.is_some_and(|value| !value.trim().is_empty()),

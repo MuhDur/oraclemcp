@@ -251,24 +251,25 @@ fn package_confirmation_commits_to_inputs_definition_effects_and_callbacks() {
         profile: 3,
         lane: 9,
     };
-    let (_, original) = package_approval(&plan, &parsed, generations, false).unwrap();
+    let (_, original) =
+        package_approval(&plan, &parsed, generations, false, Some([13; 32])).unwrap();
     let changed = package_call_args(&plan, &json!({"x":42})).unwrap();
     assert_ne!(
         original,
-        package_approval(&plan, &changed, generations, false)
+        package_approval(&plan, &changed, generations, false, Some([13; 32]))
             .unwrap()
             .1
     );
     let changed = package_call_args(&plan, &json!({"x":41,"commit":true})).unwrap();
     assert_ne!(
         original,
-        package_approval(&plan, &changed, generations, false)
+        package_approval(&plan, &changed, generations, false, Some([13; 32]))
             .unwrap()
             .1
     );
     assert_ne!(
         original,
-        package_approval(&plan, &parsed, generations, true)
+        package_approval(&plan, &parsed, generations, true, Some([13; 32]))
             .unwrap()
             .1
     );
@@ -276,7 +277,7 @@ fn package_confirmation_commits_to_inputs_definition_effects_and_callbacks() {
     changed.facts_digest[0] ^= 1;
     assert_ne!(
         original,
-        package_approval(&changed, &parsed, generations, false)
+        package_approval(&changed, &parsed, generations, false, Some([13; 32]))
             .unwrap()
             .1
     );
@@ -285,7 +286,7 @@ fn package_confirmation_commits_to_inputs_definition_effects_and_callbacks() {
         oraclemcp_guard::RoutineEffectsV1::new([oraclemcp_guard::RoutineEffect::ReadDb]);
     assert_ne!(
         original,
-        package_approval(&changed, &parsed, generations, false)
+        package_approval(&changed, &parsed, generations, false, Some([13; 32]))
             .unwrap()
             .1
     );
@@ -293,7 +294,7 @@ fn package_confirmation_commits_to_inputs_definition_effects_and_callbacks() {
     changed.callback_digests.clear();
     assert_ne!(
         original,
-        package_approval(&changed, &parsed, generations, false)
+        package_approval(&changed, &parsed, generations, false, Some([13; 32]))
             .unwrap()
             .1
     );
@@ -306,7 +307,8 @@ fn package_confirmation_commits_to_inputs_definition_effects_and_callbacks() {
                 profile: 4,
                 lane: 9
             },
-            false
+            false,
+            Some([13; 32])
         )
         .unwrap()
         .1
@@ -324,11 +326,12 @@ fn package_ddl_commitment_uses_the_collector_bytes_and_binds_every_event() {
         profile: 3,
         lane: 9,
     };
-    assert!(package_approval(&plan, &args, generations, false).is_err());
+    assert!(package_approval(&plan, &args, generations, false, Some([13; 32])).is_err());
     let fingerprint = "ab".repeat(32);
     plan.ddl_closures
         .push(decode_package_digest(&fingerprint).unwrap());
-    let (binding, one) = package_approval(&plan, &args, generations, false).unwrap();
+    let (binding, one) =
+        package_approval(&plan, &args, generations, false, Some([13; 32])).unwrap();
     assert_eq!(
         binding
             .decisive
@@ -337,7 +340,8 @@ fn package_ddl_commitment_uses_the_collector_bytes_and_binds_every_event() {
         Some(&FieldStatus::Computed { value: [0xab; 32] })
     );
     plan.ddl_closures.push([0xcd; 32]);
-    let (many_binding, many) = package_approval(&plan, &args, generations, false).unwrap();
+    let (many_binding, many) =
+        package_approval(&plan, &args, generations, false, Some([13; 32])).unwrap();
     let Some(FieldStatus::Computed { value }) = many_binding
         .decisive
         .action_fields
@@ -360,7 +364,8 @@ fn package_ddl_commitment_uses_the_collector_bytes_and_binds_every_event() {
             }
             _ => changed.ddl_closures[1][0] ^= 1,
         }
-        let (fresh_binding, fresh) = package_approval(&changed, &args, generations, false).unwrap();
+        let (fresh_binding, fresh) =
+            package_approval(&changed, &args, generations, false, Some([13; 32])).unwrap();
         assert_ne!(many, fresh, "{change}");
         let store = ExecGrantStore::new();
         let binding = ExecGrantBinding {
@@ -822,8 +827,14 @@ fn assert_package_level_guard(preflight: bool) {
             let error = if preflight {
                 // Deliberately bypass preview/dispatch to reach the final
                 // execution guard independently of the earlier level check.
-                let (_, material) =
-                    package_approval(&plan, &parsed, ctx.impact_generations, false).unwrap();
+                let (_, material) = package_approval(
+                    &plan,
+                    &parsed,
+                    ctx.impact_generations,
+                    false,
+                    Some([13; 32]),
+                )
+                .unwrap();
                 run_package_wire(
                     &ctx,
                     state.conn.as_ref(),
@@ -982,8 +993,14 @@ fn custom_tool_wire_receives_exact_plan_wrapper_sql() {
             let subject = process_audit_subject();
             let parsed = package_call_args(&plan, &json!({"x":41})).unwrap();
             let ctx = package_guard_test_context(&dispatcher, &state, &cx, &binding, &subject);
-            let (_, material) =
-                package_approval(&plan, &parsed, ctx.impact_generations, false).unwrap();
+            let (_, material) = package_approval(
+                &plan,
+                &parsed,
+                ctx.impact_generations,
+                false,
+                Some([13; 32]),
+            )
+            .unwrap();
             let output = run_package_wire(
                 &ctx,
                 state.conn.as_ref(),

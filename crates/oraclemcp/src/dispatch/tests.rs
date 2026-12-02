@@ -55,6 +55,7 @@ pub(super) fn unit_approval_binding(
         }],
     };
     for field in [
+        ExecutionIdentity,
         MutationEffectClosure,
         Rows,
         Dependents,
@@ -3466,10 +3467,9 @@ impl OracleConnection for EditionLifecycleMock {
             .push((sql.to_owned(), binds.to_vec()));
         let lower_sql = sql.to_ascii_lowercase();
         if lower_sql.contains("sys_context('userenv','dbid')") && lower_sql.contains("c.con_uid") {
-            return Ok(vec![semantic_row(&[
-                ("DBID", Some("424242")),
-                ("CON_UID", Some("9001")),
-            ])]);
+            return Ok(vec![action_envelope::execution_identity_row(
+                "424242", "9001", "free", "1",
+            )]);
         }
         if lower_sql.contains("from sys.all_editions") {
             // Snapshot the Oracle dictionary answer before the optional test

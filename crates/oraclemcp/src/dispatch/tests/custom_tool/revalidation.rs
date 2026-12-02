@@ -54,6 +54,7 @@ struct Fixture {
     duplicate_subprogram: bool,
     schema_capture: bool,
     calls: AtomicUsize,
+    physical: Mutex<Option<(&'static str, &'static str)>>,
     next_member_read: Mutex<Option<Arc<asupersync::sync::Barrier>>>,
 }
 struct Wire(Arc<Fixture>);
@@ -108,6 +109,15 @@ impl OracleConnection for Wire {
             return Ok(Vec::new());
         };
         Ok(match id {
+            CatalogQueryId::PdbIdentity => {
+                let (pdb, instance) = self.0.physical.lock().unwrap().unwrap_or(("2", "free"));
+                vec![row(&[
+                    ("DBID", Some("1")),
+                    ("CON_UID", Some(pdb)),
+                    ("INSTANCE_NAME", Some(instance)),
+                    ("INSTANCE_NUMBER", Some("1")),
+                ])]
+            }
             CatalogQueryId::SessionContext => vec![row(&[
                 ("SESSION_USER", Some("CALLER")),
                 ("CURRENT_SCHEMA", Some("CALLER")),
@@ -524,6 +534,117 @@ fn registered_package_preview_binds_decisive_fields_without_not_wired() {
             ),
         )
         .unwrap();
+        assert_eq!(activated.fixture.calls.load(Ordering::SeqCst), 0);
+    });
+}
+
+#[test]
+fn confirmed_package_refuses_changed_database_destination() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let activated = Activated::with_declared_level(&cx, Some(OperatingLevel::ReadWrite)).await;
+        let token = activated.call(&cx).await.unwrap()["confirmation_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for physical in [("3", "free"), ("2", "peer")] {
+            *activated.fixture.physical.lock().unwrap() = Some(physical);
+            let result = ToolDispatch::dispatch(
+                activated.dispatcher.as_ref(),
+                &cx,
+                DispatchContext::default(),
+                "app_increment",
+                json!({"x":41,"confirm":token}),
+            )
+            .await;
+            let Outcome::Err(error) = result else {
+                panic!("changed destination admitted: {result:?}")
+            };
+            assert_eq!(
+                error.error_class,
+                ErrorClass::RepreviewRequired,
+                "{error:?}"
+            );
+            assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+            assert_eq!(activated.fixture.calls.load(Ordering::SeqCst), 0);
+        }
+        *activated.fixture.physical.lock().unwrap() = None;
+        let result = ToolDispatch::dispatch(
+            activated.dispatcher.as_ref(),
+            &cx,
+            DispatchContext::default(),
+            "app_increment",
+            json!({"x":41,"confirm":token}),
+        )
+        .await;
+        assert!(matches!(result, Outcome::Ok(_)), "{result:?}");
+        assert_eq!(activated.fixture.calls.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn isolated_ddl_wire_rechecks_its_own_destination_before_the_package_call() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let activated = Activated::with_declared_level(&cx, Some(OperatingLevel::Ddl)).await;
+        let preview = activated.call(&cx).await.unwrap();
+        let state = activated.dispatcher.state.lock(&cx).await.unwrap();
+        let binding = grant_binding_for_context(&state, DispatchContext::default());
+        let subject = process_audit_subject();
+        let ctx =
+            package_guard_test_context(&activated.dispatcher, &state, &cx, &binding, &subject);
+        let mut plan = state.custom_catalog.package_plans["app_increment"]
+            .as_ref()
+            .unwrap()
+            .clone();
+        plan.effects =
+            oraclemcp_guard::RoutineEffectsV1::new([oraclemcp_guard::RoutineEffect::Ddl]);
+        let args = package_call_args(&plan, &json!({"x":41,"commit":true})).unwrap();
+        let impact: oraclemcp_guard::ImpactBindingV1 =
+            serde_json::from_value(preview["impact"]["binding"].clone()).unwrap();
+        let FieldStatus::Computed {
+            value: execution_identity,
+        } = impact.decisive.action_fields[&DecisiveField::ExecutionIdentity]
+        else {
+            panic!("preview has no physical identity")
+        };
+        let confirmation = ConfirmedPackageCall {
+            reference: preview["confirmation_token"].as_str().unwrap().into(),
+            execution_identity,
+        };
+        let material = oraclemcp_guard::GrantMaterial::new(&plan.wrapper.sql, &impact).unwrap();
+        let other = Arc::new(Fixture::default());
+        *other.physical.lock().unwrap() = Some(("2", "peer"));
+        let error = run_package_wire(
+            &ctx,
+            &Wire(other.clone()),
+            &plan,
+            &args,
+            &material,
+            Some(&confirmation),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.error_class, ErrorClass::RepreviewRequired);
+        assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+        let missing = run_package_wire(
+            &ctx,
+            &Wire(other.clone()),
+            &plan,
+            &args,
+            &material,
+            None,
+            false,
+        )
+        .await
+        .expect_err("a write needs its approved physical destination");
+        assert_eq!(missing.error_class, ErrorClass::RepreviewRequired);
+        assert_eq!(
+            missing.statement_outcome,
+            Some(StatementOutcome::NotStarted)
+        );
+        assert_eq!(other.calls.load(Ordering::SeqCst), 0);
         assert_eq!(activated.fixture.calls.load(Ordering::SeqCst), 0);
     });
 }

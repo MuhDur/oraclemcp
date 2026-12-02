@@ -272,7 +272,7 @@ async fn recheck(
     state: &DispatcherState,
     grant: &ScopedGrant,
     sql: &str,
-) -> Result<(), ErrorEnvelope> {
+) -> Result<[u8; 32], ErrorEnvelope> {
     let target = fresh_target(cx, state, grant, sql).await?;
     let (facts, closures) = collect_target(
         cx,
@@ -293,7 +293,7 @@ async fn recheck(
     if !grant.recheck_digests(&SCOPED_GRANT_KEY) {
         return Err(repreview_required());
     }
-    Ok(())
+    Ok(facts.execution_identity)
 }
 
 fn bind_values(
@@ -793,6 +793,10 @@ async fn prepare<'a>(
     let grant = request.grant.as_ref();
     let binding = &request.binding;
     let id = request.id.as_str();
+    let identity = read_execution_identity(cx, state.conn.as_ref()).await?;
+    if !grant.closure().iter().any(|digest| *digest == identity) {
+        return Err(suspend(&state.scoped_grants, id, repreview_required()));
+    }
     let mut read_level = scoped_session_level(&state.level, context);
     let session = read_level.clone();
     read_level.apply_scope_ceiling(OperatingLevel::ReadOnly);
@@ -974,9 +978,9 @@ async fn apply(
         &dispatcher.quarantine,
     )
     .await?;
-    if let Err(e) = recheck(cx, state, &grant, &args.sql).await {
-        return Err(suspend(&state.scoped_grants, &id, e));
-    }
+    let identity = recheck(cx, state, &grant, &args.sql)
+        .await
+        .map_err(|error| suspend(&state.scoped_grants, &id, error))?;
     proof.revalidate(cx, state.conn.as_ref()).await?;
     if dispatcher.sql_policy()? != policy
         || state
@@ -995,6 +999,7 @@ async fn apply(
         value: Some(grant.scope_digest()),
     };
     for (field, digest) in [
+        (DecisiveField::ExecutionIdentity, identity),
         (
             DecisiveField::MutationEffectClosure,
             digest_json(&grant.closure().iter().collect::<Vec<_>>()),

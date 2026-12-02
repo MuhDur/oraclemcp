@@ -36,6 +36,7 @@ fn target() -> MutationTarget {
 
 fn facts() -> GrantTargetFacts {
     GrantTargetFacts {
+        execution_identity: [17; 32],
         target: target(),
         partitioned: false,
         index_organized: false,
@@ -220,7 +221,13 @@ fn grant_admission_ordinary_heap_table_admitted() {
     .expect("ordinary heap table is admitted");
     assert_eq!(admitted.required_level, OperatingLevel::ReadWrite);
     // Target facts plus one closure per verb.
-    assert_eq!(admitted.closure.iter().count(), 3);
+    assert_eq!(admitted.closure.iter().count(), 4);
+    assert!(
+        admitted
+            .closure
+            .iter()
+            .any(|digest| *digest == facts().execution_identity)
+    );
     // The fingerprints are bound into the grant's scope digest.
     let bound = grant(admitted.closure.clone());
     let unbound = grant(oraclemcp_guard::ClosureFingerprints::new());
@@ -625,6 +632,25 @@ fn grant_admission_each_forbidden_effect_refuses() {
         admit_grant_target(&facts(), &[closure], &update(), &status_column()),
         Err(GrantAdmissionRefusal::ClosureUnknown { .. })
     ));
+}
+
+#[test]
+fn grant_scope_signature_and_recheck_bind_the_admission_connection() {
+    let old = facts();
+    let mut other = old.clone();
+    other.execution_identity = [29; 32];
+    let closures = [closure(MutationStatementKind::Update, Vec::new())];
+    let admitted = admit_grant_target(&old, &closures, &update(), &status_column()).unwrap();
+    let moved = admit_grant_target(&other, &closures, &update(), &status_column()).unwrap();
+    assert_ne!(
+        grant(admitted.closure.clone()).scope_digest(),
+        grant(moved.closure).scope_digest()
+    );
+    assert_eq!(
+        recheck_grant_closure(&admitted, &other, &closures, &update(), &status_column()),
+        Err(GrantDrift::FingerprintChanged)
+    );
+    recheck_grant_closure(&admitted, &old, &closures, &update(), &status_column()).unwrap();
 }
 
 #[test]

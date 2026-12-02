@@ -23,6 +23,91 @@ fn confirm(dispatcher: &OracleDispatcher, args: Value) -> String {
 }
 
 #[test]
+fn elevated_dml_and_ddl_confirmations_bind_the_execution_identity() {
+    for (level, sql) in [
+        (
+            "READ_WRITE",
+            "UPDATE employees SET name = name WHERE employee_id = 100",
+        ),
+        ("DDL", "CREATE TABLE APP.LADDER_FACT_T (ID NUMBER)"),
+    ] {
+        let state = Arc::new(ExecState::default());
+        let dispatcher = OracleDispatcher::new_with_profile_level(
+            Box::new(ExecRecordingMock::new(state.clone())),
+            Some("identity".into()),
+            SessionLevelState::new(OperatingLevel::Ddl, false),
+        )
+        .with_auditor(super::audit_wiring::auditor_with_sink().0);
+        let elevation = dispatcher
+            .dispatch("oracle_set_session_level", json!({"level":level}))
+            .unwrap();
+        let elevated = dispatcher
+            .dispatch(
+                "oracle_set_session_level",
+                json!({
+                    "level":level, "execute":true, "confirm": elevation["confirmation"]["confirm"]
+                }),
+            )
+            .unwrap();
+        assert_eq!(elevated["session"]["current_level"], level);
+        assert!(
+            state
+                .queried
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|q| q != CatalogQueryId::PdbIdentity.spec().sql)
+        );
+        let identity = execution_identity_row;
+        let observe = |rows| {
+            state
+                .impact_catalog_reads
+                .lock()
+                .unwrap()
+                .insert(CatalogQueryId::PdbIdentity.spec().sql, Ok(rows));
+        };
+        observe(vec![identity("1", "2", "free", "1")]);
+        let confirm = confirm(&dispatcher, json!({"sql":sql, "commit":true}));
+        let apply = || {
+            dispatcher.dispatch(
+                "oracle_execute",
+                json!({"sql":sql, "commit":true, "confirm":confirm}),
+            )
+        };
+        for changed in [
+            identity("3", "2", "free", "1"),
+            identity("1", "3", "free", "1"),
+            identity("1", "2", "peer", "1"),
+            identity("1", "2", "free", "2"),
+        ] {
+            observe(vec![changed]);
+            let error = apply().expect_err("physical destination changed");
+            assert_eq!(
+                error.error_class,
+                ErrorClass::RepreviewRequired,
+                "{level}: {error:?}"
+            );
+            assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+            assert!(state.executed.lock().unwrap().is_empty());
+            assert_eq!(state.commits.load(Ordering::SeqCst), 0);
+        }
+        observe(Vec::new());
+        let error = apply().expect_err("identity unavailable");
+        assert_eq!(
+            error.error_class,
+            ErrorClass::ImpactDecisiveUnavailable,
+            "{error:?}"
+        );
+        assert_eq!(error.impact_decisive.unwrap().field, "execution_identity");
+        assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+        assert!(state.executed.lock().unwrap().is_empty());
+        observe(vec![identity("1", "2", "free", "1")]);
+        assert_eq!(apply().unwrap()["executed"], true);
+        assert_eq!(state.executed.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn governed_drop_preview_token_refuses_a_recompiled_platform_trigger() {
     let state = Arc::new(ExecState::default());
     let dispatcher = OracleDispatcher::new_with_profile_level(
@@ -2436,10 +2521,27 @@ pub(super) fn mock_complete_dependencies(
     None
 }
 
+pub(super) fn execution_identity_row(
+    dbid: &str,
+    pdb: &str,
+    instance: &str,
+    number: &str,
+) -> OracleRow {
+    semantic_row(&[
+        ("DBID", Some(dbid)),
+        ("CON_UID", Some(pdb)),
+        ("INSTANCE_NAME", Some(instance)),
+        ("INSTANCE_NUMBER", Some(number)),
+    ])
+}
+
 pub(super) fn mock_plain_table_dictionary(
     sql: &str,
     binds: &[OracleBind],
 ) -> Option<Vec<OracleRow>> {
+    if sql == CatalogQueryId::PdbIdentity.spec().sql {
+        return Some(vec![execution_identity_row("1", "2", "free", "1")]);
+    }
     // Explicit complete metadata for synthetic ordinary-table and clean
     // compilation fixtures. Dedicated unit and native canaries test refusal.
     if sql == CatalogQueryId::ClosureIdentity.spec().sql {

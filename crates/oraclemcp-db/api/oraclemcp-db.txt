@@ -832,6 +832,7 @@ pub const oraclemcp_db::catalog_facts::MAX_CLOSURE_TRIGGERS: usize
 pub trait oraclemcp_db::catalog_facts::ClosureFactStore
 pub fn oraclemcp_db::catalog_facts::ClosureFactStore::load(&self, &str, &oraclemcp_db::catalog_facts::ClosureFactKey) -> core::result::Result<core::option::Option<oraclemcp_db::catalog_facts::ClosureFacts>, alloc::string::String>
 pub fn oraclemcp_db::catalog_facts::ClosureFactStore::save(&self, &str, &oraclemcp_db::catalog_facts::ClosureFacts) -> core::result::Result<(), alloc::string::String>
+pub fn oraclemcp_db::catalog_facts::execution_identity(&[oraclemcp_db::OracleRow]) -> core::option::Option<[u8; 32]>
 pub async fn oraclemcp_db::catalog_facts::extract_closure_facts(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &oraclemcp_db::catalog_facts::RoutineClosure, core::option::Option<u64>) -> core::result::Result<oraclemcp_db::catalog_facts::ClosureFacts, oraclemcp_db::catalog_facts::Revalidation>
 pub fn oraclemcp_db::catalog_facts::fact_record_valid(&oraclemcp_db::catalog_facts::ClosureFacts) -> bool
 pub async fn oraclemcp_db::catalog_facts::private_table_synonym_chain(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &str, u64) -> core::result::Result<alloc::vec::Vec<(alloc::string::String, alloc::string::String, i64)>, oraclemcp_db::catalog_facts::Revalidation>

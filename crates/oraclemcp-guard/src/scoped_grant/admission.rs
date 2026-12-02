@@ -34,6 +34,8 @@ use crate::purity::{AdmissionContext, EffectRefusal, RoutineEffect, admit};
 pub struct GrantTargetFacts {
     /// The exact local identity, including `LAST_DDL_TIME`.
     pub target: MutationTarget,
+    /// Commitment to the database, PDB and physical instance that resolved the table.
+    pub execution_identity: [u8; 32],
     /// `ALL_TABLES.PARTITIONED = 'YES'`.
     pub partitioned: bool,
     /// `ALL_TABLES.IOT_TYPE` is set (index-organized table, overflow or mapping).
@@ -334,7 +336,7 @@ pub fn admit_grant_target(
     if closures.len() != verbs.iter().count() {
         return Err(mismatch());
     }
-    let mut fingerprints = vec![facts_fingerprint(target)];
+    let mut fingerprints = vec![facts_fingerprint(target), target.execution_identity];
     for verb in verbs.iter() {
         let kind = statement_kind(verb);
         let matching: Vec<_> = closures

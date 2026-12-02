@@ -61,6 +61,8 @@ fn sample_rows_catalog(sql: &str, binds: &[OracleBind]) -> Option<Vec<OracleRow>
         return Some(vec![catalog_row(&[
             ("DBID", Some("424242")),
             ("CON_UID", Some("3")),
+            ("INSTANCE_NAME", Some("free")),
+            ("INSTANCE_NUMBER", Some("1")),
         ])]);
     }
     if sql == oraclemcp_db::CatalogQueryId::ClosureMemberObject.spec().sql {

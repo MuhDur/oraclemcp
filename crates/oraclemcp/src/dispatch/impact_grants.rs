@@ -801,11 +801,17 @@ impl DecisiveFactProbe {
                 .text("edition_name")
                 .map_or_else(unknown, |value| computed(value.to_owned()));
         }
-        if let Some(rows) = self
+        let identity_rows = self
             .read(context, CatalogQueryId::PdbIdentity, &[], &mut queries)
-            .await?
-            && let [row] = rows.as_slice()
-        {
+            .await?;
+        let physical = identity_rows
+            .as_deref()
+            .and_then(oraclemcp_db::catalog_facts::execution_identity);
+        decisive.action_fields.insert(
+            DecisiveField::ExecutionIdentity,
+            physical.map_or_else(unknown, computed),
+        );
+        if let Some([row]) = identity_rows.as_deref() {
             decisive.db_identity = match (
                 row.text("dbid").and_then(|v| v.trim().parse().ok()),
                 row.text("con_uid").and_then(|v| v.trim().parse().ok()),
@@ -1206,6 +1212,36 @@ fn impact_probe_lost_session(context: FactProbeContext<'_>, error: &DbError) -> 
     .into_envelope()
 }
 
+pub(super) fn execution_identity_unavailable() -> ErrorEnvelope {
+    oraclemcp_guard::impact_binding::DecisiveRefusal {
+        field: DecisiveField::ExecutionIdentity,
+        reason: oraclemcp_guard::impact_binding::DecisiveRefusalReason::Unavailable {
+            reason: UnavailableReason::CatalogUnavailable,
+        },
+    }
+    .into_envelope()
+    .with_statement_outcome(StatementOutcome::NotStarted)
+}
+
+pub(super) async fn read_execution_identity(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+) -> Result<[u8; 32], ErrorEnvelope> {
+    let rows = run_catalog_query(cx, conn, CatalogQueryId::PdbIdentity, &[])
+        .await
+        .map_err(|error| {
+            if error.is_uncertain_session_state() {
+                error
+                    .into_envelope()
+                    .with_statement_outcome(StatementOutcome::NotStarted)
+            } else {
+                execution_identity_unavailable()
+            }
+        })?;
+    oraclemcp_db::catalog_facts::execution_identity(&rows)
+        .ok_or_else(execution_identity_unavailable)
+}
+
 pub(super) fn repreview_required() -> ErrorEnvelope {
     ErrorEnvelope::new(
         ErrorClass::RepreviewRequired,
@@ -1257,6 +1293,7 @@ impl BoundImpact {
             has_ddl_event: false,
             statement_scoped: self.probe.no_schema_object,
             require_impact: context.require_impact,
+            read_only_package: false,
         };
         if dml_action && !self.probe.no_schema_object {
             let mutation = match dml {
@@ -1633,6 +1670,10 @@ impl BoundImpact {
                     binding.decisive.current_schema = FieldStatus::Unavailable { reason };
                     binding.decisive.edition = FieldStatus::Unavailable { reason };
                     binding.decisive.db_identity = FieldStatus::Unavailable { reason };
+                    binding.decisive.action_fields.insert(
+                        DecisiveField::ExecutionIdentity,
+                        FieldStatus::Unavailable { reason },
+                    );
                     binding.decisive.compiler_facts = FieldStatus::Unavailable { reason };
                     binding.decisive.objects = FieldStatus::Unavailable { reason };
                     None
@@ -1711,6 +1752,21 @@ impl BoundImpact {
         current.decisive.compiler_facts = unknown();
         current.decisive.objects = unknown();
         Box::pin(self.probe.collect(context, &mut current.decisive, None)).await?;
+        if matches!(
+            self.binding
+                .decisive
+                .action_fields
+                .get(&DecisiveField::ExecutionIdentity),
+            Some(FieldStatus::Computed { .. })
+        ) && !matches!(
+            current
+                .decisive
+                .action_fields
+                .get(&DecisiveField::ExecutionIdentity),
+            Some(FieldStatus::Computed { .. })
+        ) {
+            return Err(execution_identity_unavailable());
+        }
         if let Some((object, container)) = &self.governed_drop {
             if context.require_impact {
                 return Err(repreview_required());

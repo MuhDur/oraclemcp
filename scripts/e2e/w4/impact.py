@@ -49,7 +49,7 @@ def canonical(bundle):
             digest(facts[field]["value"])
             facts[field]["value"] = "<run_digest>"
     for name in ("rows", "dependents", "source_effects", "mutation_effect_closure",
-                 "ddl_effect_closure", "predicted_invalid_set"):
+                 "ddl_effect_closure", "predicted_invalid_set", "execution_identity"):
         field = facts["action_fields"].get(name, {})
         if field.get("status") == "computed":
             digest(field["value"])

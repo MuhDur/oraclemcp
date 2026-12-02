@@ -550,7 +550,8 @@ fn output_masked_profile_refused_at_execution_for_each_channel() {
                     &subject,
                 );
                 let (_, material) =
-                    package_approval(&plan, &args, ctx.impact_generations, true).unwrap();
+                    package_approval(&plan, &args, ctx.impact_generations, true, Some([13; 32]))
+                        .unwrap();
                 // Bypass activation and the ordinary dispatcher entirely. The
                 // final wire guard must refuse before audit evidence or any I/O.
                 let error = run_package_wire(

@@ -213,6 +213,7 @@ fn matrix_context(bits: u8) -> DecisiveMatrixContext {
         has_ddl_event: bits & 2 != 0,
         statement_scoped: bits & 4 != 0,
         require_impact: bits & 8 != 0,
+        read_only_package: false,
     }
 }
 
@@ -231,6 +232,7 @@ fn complete_matrix_binding() -> ImpactBindingV1 {
     let mut binding = sample();
     binding.decisive.scope_digest = computed(Some([1; 32]));
     for field in [
+        ExecutionIdentity,
         MutationEffectClosure,
         Rows,
         Dependents,
@@ -335,6 +337,33 @@ fn degrade_field(binding: &mut ImpactBindingV1, field: DecisiveField, status: No
 }
 
 #[test]
+fn only_an_unconfirmed_package_read_omits_execution_identity() {
+    for (read_only_package, has_ddl_event, required) in [
+        (true, false, false),
+        (true, true, true),
+        (false, false, true),
+        (false, true, true),
+    ] {
+        let fields = DecisiveFieldMatrixV1::required(
+            &ActionKind::CustomToolCall,
+            DecisiveMatrixContext {
+                read_only_package,
+                has_ddl_event,
+                ..Default::default()
+            },
+        );
+        assert_eq!(fields.contains(&DecisiveField::ExecutionIdentity), required);
+        for field in [
+            DecisiveField::ClosureFactKey,
+            DecisiveField::RoutineEffects,
+            DecisiveField::MaskingProfileOutput,
+        ] {
+            assert!(fields.contains(&field));
+        }
+    }
+}
+
+#[test]
 fn decisive_matrix_every_action_kind_has_row() {
     use DecisiveField::*;
     let context = DecisiveMatrixContext {
@@ -413,6 +442,7 @@ fn decisive_matrix_exact_required_fields_for_every_context() {
     // or the production row constants: that cannot detect an omitted field.
     let dml: &[DecisiveField] = &[
         Envelope,
+        ExecutionIdentity,
         ObjectIdentities,
         ObjectStatus,
         MutationEffectClosure,
@@ -423,6 +453,7 @@ fn decisive_matrix_exact_required_fields_for_every_context() {
     ];
     let dml_rows: &[DecisiveField] = &[
         Envelope,
+        ExecutionIdentity,
         ObjectIdentities,
         ObjectStatus,
         MutationEffectClosure,
@@ -434,6 +465,7 @@ fn decisive_matrix_exact_required_fields_for_every_context() {
     ];
     let ddl: &[DecisiveField] = &[
         Envelope,
+        ExecutionIdentity,
         ObjectIdentities,
         ObjectStatus,
         DdlEffectClosure,
@@ -446,6 +478,7 @@ fn decisive_matrix_exact_required_fields_for_every_context() {
     ];
     let ddl_strict: &[DecisiveField] = &[
         Envelope,
+        ExecutionIdentity,
         ObjectIdentities,
         ObjectStatus,
         Dependents,
@@ -458,7 +491,12 @@ fn decisive_matrix_exact_required_fields_for_every_context() {
         ProfileGeneration,
         LaneGeneration,
     ];
-    let statement: &[DecisiveField] = &[Envelope, ProfileGeneration, LaneGeneration];
+    let statement: &[DecisiveField] = &[
+        Envelope,
+        ExecutionIdentity,
+        ProfileGeneration,
+        LaneGeneration,
+    ];
     let elevation: &[DecisiveField] = &[
         Envelope,
         ProfileCeiling,
@@ -468,6 +506,7 @@ fn decisive_matrix_exact_required_fields_for_every_context() {
     ];
     let package: &[DecisiveField] = &[
         Envelope,
+        ExecutionIdentity,
         ClosureFactKey,
         RoutineEffects,
         MaskingProfileOutput,
@@ -476,6 +515,7 @@ fn decisive_matrix_exact_required_fields_for_every_context() {
     ];
     let package_ddl: &[DecisiveField] = &[
         Envelope,
+        ExecutionIdentity,
         ClosureFactKey,
         RoutineEffects,
         MaskingProfileOutput,
@@ -494,6 +534,7 @@ fn decisive_matrix_exact_required_fields_for_every_context() {
         ServiceEditions,
         ProfileGeneration,
         LaneGeneration,
+        ExecutionIdentity,
     ];
     let promotion_ddl: &[DecisiveField] = &[
         Envelope,
@@ -507,9 +548,11 @@ fn decisive_matrix_exact_required_fields_for_every_context() {
         DdlEffectClosure,
         ProfileGeneration,
         LaneGeneration,
+        ExecutionIdentity,
     ];
     let grant: &[DecisiveField] = &[
         Envelope,
+        ExecutionIdentity,
         ScopeDigest,
         MutationEffectClosure,
         Rows,

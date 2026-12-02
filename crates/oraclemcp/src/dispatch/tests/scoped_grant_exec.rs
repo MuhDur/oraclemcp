@@ -110,11 +110,20 @@ fn dispatcher(conn: Box<dyn OracleConnection>, audit: &AuditFile) -> OracleDispa
 }
 
 async fn call(cx: &Cx, dispatcher: &OracleDispatcher, args: Value) -> Result<Value, ErrorEnvelope> {
+    dispatch_tool(cx, dispatcher, "oracle_execute", args).await
+}
+
+async fn dispatch_tool(
+    cx: &Cx,
+    dispatcher: &OracleDispatcher,
+    tool: &str,
+    args: Value,
+) -> Result<Value, ErrorEnvelope> {
     dispatcher
         .dispatch_with_cx_inner(
             cx,
             DispatchContext::default(),
-            "oracle_execute",
+            tool,
             args,
             &std::cell::Cell::new(false),
         )
@@ -147,6 +156,7 @@ fn fake_target() -> GrantTargetIdentity {
 
 #[derive(Default)]
 struct Calls {
+    identity: SyncMutex<Option<OracleRow>>,
     events: SyncMutex<Vec<String>>,
     fail_clear: std::sync::atomic::AtomicBool,
     affected: u64,
@@ -172,9 +182,20 @@ impl OracleConnection for Recording {
     async fn query_rows(
         &self,
         _: &Cx,
-        _: &str,
+        sql: &str,
         _: &[OracleBind],
     ) -> Result<Vec<OracleRow>, DbError> {
+        if sql == CatalogQueryId::PdbIdentity.spec().sql {
+            self.0.events.lock().unwrap().push("identity".into());
+            return Ok(self
+                .0
+                .identity
+                .lock()
+                .unwrap()
+                .clone()
+                .into_iter()
+                .collect());
+        }
         panic!("unexpected query")
     }
     async fn execute(&self, _: &Cx, sql: &str, _: &[OracleBind]) -> Result<u64, DbError> {
@@ -196,6 +217,70 @@ impl OracleConnection for Recording {
         }
         Ok(())
     }
+}
+
+#[test]
+fn grant_use_refuses_database_destination_drift_before_count_or_update() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let physical = |pdb, instance| OracleRow {
+            columns: [
+                ("DBID", "1"),
+                ("CON_UID", pdb),
+                ("INSTANCE_NAME", instance),
+                ("INSTANCE_NUMBER", "1"),
+            ]
+            .into_iter()
+            .map(|(key, value)| {
+                (
+                    key.to_owned(),
+                    oraclemcp_db::OracleCell::new("VARCHAR2", Some(value.to_owned())),
+                )
+            })
+            .collect(),
+        };
+        let original =
+            oraclemcp_db::catalog_facts::execution_identity(&[physical("2", "free")]).unwrap();
+        for changed in [physical("3", "free"), physical("2", "peer")] {
+            let audit = AuditFile::new();
+            let calls = Arc::new(Calls::default());
+            let d = dispatcher(Box::new(Recording(calls.clone())), &audit);
+            *calls.identity.lock().unwrap() = Some(changed);
+            let state = d.state.lock(&cx).await.unwrap();
+            let binding = grant_binding_for_context(&state, DispatchContext::default());
+            let (id, signed) = reference(
+                &state,
+                scoped(
+                    binding.clone(),
+                    fake_target(),
+                    ClosureFingerprints::from_fingerprints([original]),
+                    LastDdlTime::new("2026-01-01T00:00:00").unwrap(),
+                    false,
+                    tenant_predicate(),
+                ),
+            );
+            drop(state);
+            let error = call(&cx, &d, json!({"sql":"UPDATE APP.ORDERS SET STATUS=:1 WHERE TENANT_ID=7", "binds":["new"], "scoped_grant":signed})).await.unwrap_err();
+            assert_eq!(
+                error.error_class,
+                ErrorClass::RepreviewRequired,
+                "{error:?}"
+            );
+            assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+            assert_eq!(calls.events.lock().unwrap().as_slice(), &["identity"]);
+            assert!(matches!(
+                d.state
+                    .lock(&cx)
+                    .await
+                    .unwrap()
+                    .scoped_grants
+                    .get(&id, &binding),
+                Err(oraclemcp_guard::ScopedGrantLookupError::Suspended {
+                    reason: SuspendReason::ClosureDrift
+                })
+            ));
+        }
+    })
 }
 
 #[test]
@@ -565,6 +650,50 @@ fn grant_exec_live_million_rows_precount_refused_zero_touched() {
                 (Some(1_000_000), None, Some(0))
             );
             assert!(!record.breach);
+            live.finish(&cx, &d).await;
+            observer.close(&cx).await.unwrap();
+        })
+    })
+}
+
+#[test]
+#[ignore = "uses the serialized 1523 Free23 lab"]
+fn confirmed_dml_live_unchanged_execution_identity() {
+    live_case(1, |live| {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let audit = AuditFile::new();
+            let d = dispatcher(Box::new(live.connect(&cx).await), &audit);
+            let observer = live.connect(&cx).await;
+            let elevate = |args| dispatch_tool(&cx, &d, "oracle_set_session_level", args);
+            let level = elevate(json!({"level":"READ_WRITE"})).await.unwrap();
+            elevate(json!({"level":"READ_WRITE", "execute":true, "confirm":level["confirmation"]["confirm"]})).await.unwrap();
+            let sql = format!(
+                "UPDATE {}.ORDERS SET STATUS = 'changed-private-canary' WHERE ID = 1",
+                live.owner
+            );
+            let preview = dispatch_tool(
+                &cx,
+                &d,
+                "oracle_preview_sql",
+                json!({"sql":sql, "commit":true}),
+            )
+            .await
+            .unwrap();
+            let confirm = preview
+                .pointer("/execute_confirmation/confirm")
+                .and_then(Value::as_str)
+                .expect("physical identity proven");
+            let applied = call(
+                &cx,
+                &d,
+                json!({"sql":sql, "commit":true, "confirm":confirm}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(applied["committed"], true);
+            assert_eq!(applied["rows_affected"], 1);
+            assert_eq!(live.changed(&cx, &observer).await, 1);
             live.finish(&cx, &d).await;
             observer.close(&cx).await.unwrap();
         })

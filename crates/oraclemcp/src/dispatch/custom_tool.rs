@@ -895,6 +895,7 @@ fn package_approval(
     args: &PackageCallArgs,
     generations: ImpactGenerations,
     masked: bool,
+    execution_identity: Option<[u8; 32]>,
 ) -> Result<
     (
         oraclemcp_guard::ImpactBindingV1,
@@ -929,6 +930,14 @@ fn package_approval(
         hex_bytes(&package_digest(&(&def.name, &def.signature)))
     );
     let mut binding = local_impact(&envelope, generations);
+    if plan.required_level > OperatingLevel::ReadOnly {
+        binding.decisive.action_fields.insert(
+            DecisiveField::ExecutionIdentity,
+            FieldStatus::Computed {
+                value: execution_identity.ok_or_else(execution_identity_unavailable)?,
+            },
+        );
+    }
     binding.decisive.statement_digest = FieldStatus::Computed {
         value: ActionEnvelopeV1::statement_digest(&plan.wrapper.sql),
     };
@@ -1144,8 +1153,18 @@ impl OracleDispatcher {
             &ctx, ctx.conn, plan, gate, generation, masked, strict,
         ))
         .await?;
-        let (binding, mut material) =
-            package_approval(&fresh, &parsed, ctx.impact_generations, masked)?;
+        let execution_identity = if write {
+            Some(read_execution_identity(ctx.cx, ctx.conn).await?)
+        } else {
+            None
+        };
+        let (binding, mut material) = package_approval(
+            &fresh,
+            &parsed,
+            ctx.impact_generations,
+            masked,
+            execution_identity,
+        )?;
         let approval = DecisiveApproval::check(
             &material,
             &binding,
@@ -1153,6 +1172,7 @@ impl OracleDispatcher {
             DecisiveMatrixContext {
                 dml_rows_supported: false,
                 has_ddl_event: ddl,
+                read_only_package: !write,
                 ..Default::default()
             },
         )?;
@@ -1178,7 +1198,11 @@ impl OracleDispatcher {
                 next_step:"preview this package call again, then submit its single-use confirmation token",
             }).map_err(write_not_started)?;
             material = consumed.material;
-            Some(consumed.confirmation)
+            Some(ConfirmedPackageCall {
+                reference: consumed.confirmation,
+                execution_identity: execution_identity
+                    .ok_or_else(execution_identity_unavailable)?,
+            })
         } else {
             None
         };
@@ -1252,7 +1276,7 @@ impl OracleDispatcher {
                     &checked,
                     &parsed,
                     &material,
-                    confirmation.as_deref(),
+                    confirmation.as_ref(),
                     masked,
                 ))
                 .await;
@@ -1313,12 +1337,17 @@ impl OracleDispatcher {
                 &checked,
                 &parsed,
                 &material,
-                confirmation.as_deref(),
+                confirmation.as_ref(),
                 masked,
             ))
             .await
         }
     }
+}
+
+struct ConfirmedPackageCall {
+    reference: String,
+    execution_identity: [u8; 32],
 }
 
 async fn run_package_wire(
@@ -1327,11 +1356,16 @@ async fn run_package_wire(
     plan: &PackageCallPlan,
     args: &PackageCallArgs,
     material: &oraclemcp_guard::GrantMaterial,
-    confirmation: Option<&str>,
+    confirmation: Option<&ConfirmedPackageCall>,
     masked: bool,
 ) -> Result<Value, ErrorEnvelope> {
     output::guard_masked_output(plan.signed.definition(), masked)?;
     output::guard_backend_output(plan.signed.definition(), conn.backend())?;
+    if let Some(approval) = confirmation
+        && read_execution_identity(ctx.cx, conn).await? != approval.execution_identity
+    {
+        return Err(repreview_required());
+    }
     let ddl = plan
         .effects
         .iter()
@@ -1371,7 +1405,9 @@ async fn run_package_wire(
         impact: Some(&impact),
     };
     let intent = match confirmation {
-        Some(key) => append_write_intent(ctx, tool, sql, plan.required_level, key)?,
+        Some(approval) => {
+            append_write_intent(ctx, tool, sql, plan.required_level, &approval.reference)?
+        }
         None => None,
     };
     if let Err(error) = append_audit(entry, tool, sql, danger, None, AuditOutcome::Pending) {
@@ -1387,13 +1423,15 @@ async fn run_package_wire(
         .enforce(ctx.cx)
         .map_err(DbError::into_envelope)
         .and_then(|()| {
-            if matches!(
+            if !matches!(
                 ctx.session.evaluate(Some(plan.required_level)),
                 LevelDecision::Allow
             ) {
-                Ok(())
-            } else {
                 Err(session_level_gate_error(ctx.session, plan.required_level))
+            } else if write && confirmation.is_none() {
+                Err(repreview_required())
+            } else {
+                Ok(())
             }
         });
     if let Err(error) = preflight {
