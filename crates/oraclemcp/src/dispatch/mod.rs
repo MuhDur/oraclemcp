@@ -14477,6 +14477,11 @@ impl OracleDispatcher {
             .with_queued_ms(0));
         }
         request_budget.enforce(cx).map_err(DbError::into_envelope)?;
+        let edition_flip = if tool == oraclemcp_core::server::OPERATOR_EDITION_INTERNAL_DISPATCH {
+            Some(OperatorEditionExecution::observe(cx, &state, context, &args).await?)
+        } else {
+            None
+        };
         let request_subject = audit_subject(context, &self.default_audit_subject);
         if state
             .custom_catalog
@@ -15277,48 +15282,9 @@ impl OracleDispatcher {
             }
             match tool {
             oraclemcp_core::server::OPERATOR_EDITION_INTERNAL_DISPATCH => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct OperatorEditionArgs { edition: String, profile: String }
-                let edition: OperatorEditionArgs = serde_json::from_value(args)
-                    .map_err(|_| invalid_args("operator edition dispatch requires only one validated edition identifier"))?;
-                if edition.edition.is_empty() || edition.edition.len() > 128
-                    || edition.edition.contains(['"', '\0'])
-                    || edition.edition.chars().any(char::is_control)
-                {
-                    return Err(invalid_args("operator edition identifier is invalid"));
-                }
-                let sql = format!("ALTER DATABASE DEFAULT EDITION = \"{}\"", edition.edition);
-                if OperatorStatementClass::from_exact_rendered_sql(&sql)
-                    != Some(OperatorStatementClass::DefaultEditionFlip)
-                {
-                    return Err(ErrorEnvelope::new(ErrorClass::ForbiddenStatement,
-                        "operator edition SQL differs from the fixed template"));
-                }
-                if state.level.is_protected() || scoped_level.is_protected()
-                    || state.level.max_level() != OperatingLevel::Admin
-                    || scoped_level.max_level() != OperatingLevel::Admin
-                    || scoped_level.effective_level() != OperatingLevel::Admin
-                {
-                    return Err(ErrorEnvelope::new(ErrorClass::OperatingLevelTooLow,
-                        "operator edition change requires an unprotected ADMIN lane"));
-                }
-                if state.active_profile.as_deref() != Some(edition.profile.as_str()) {
-                    return Err(ErrorEnvelope::new(ErrorClass::RuntimeStateRequired,
-                        "operator edition proposal profile no longer matches the active lane"));
-                }
-                // This dedicated operator route consumes the same matrix as
-                // other approvals. The W12 producer must supply its complete
-                // manifest/CAS proof before it can authorize the default flip.
-                let envelope = ddl_action_material(&sql, ActionKind::ChangeRequestPromote, None);
-                let operator_binding = local_impact(&envelope, impact_generations(&state, context));
-                oraclemcp_guard::impact_binding::check_decisive(
-                    &operator_binding,
-                    oraclemcp_guard::impact_binding::DecisiveFieldMatrixV1::required(
-                        &ActionKind::ChangeRequestPromote,
-                        DecisiveMatrixContext { dml_rows_supported: false, has_ddl_event: false, ..Default::default() },
-                    ),
-                ).map_err(oraclemcp_guard::impact_binding::DecisiveRefusal::into_envelope)?;
+                let flip = edition_flip.ok_or_else(execution_identity_unavailable)?;
+                flip.revalidate()?;
+                let sql = flip.sql;
                 let db_evidence = collect_effect_audit_db_evidence_bounded(
                     cx, self.auditor.as_deref(), conn, &request_budget, &self.quarantine,
                 ).await?;
@@ -15334,6 +15300,7 @@ impl OracleDispatcher {
                     return Err(ErrorEnvelope::new(ErrorClass::PolicyDenied,
                         "edition_change_requests must be enabled on the current operator profile"));
                 }
+                reviewed_edition_destination(cx, conn, &flip.review.binding).await?;
                 append_audit(audit_entry, "operator_edition_default_flip", &sql,
                     "ADMIN", None, AuditOutcome::Pending)?;
                 state.catalog_cache.invalidate(CatalogInvalidation::Ddl);
@@ -15349,7 +15316,7 @@ impl OracleDispatcher {
                                 "operator edition succeeded but terminal audit failed")?;
                             return Err(error);
                         }
-                        Ok(json!({ "status": "applied", "edition": edition.edition,
+                        Ok(json!({ "status": "applied", "edition": flip.edition,
                             "rows_affected": rows }))
                     }
                     Err(error) => {

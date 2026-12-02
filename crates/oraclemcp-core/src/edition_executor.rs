@@ -383,6 +383,24 @@ impl OperatorEditionExecutor {
 }
 
 #[cfg(test)]
+fn test_execution_identity(instance: &str) -> [u8; 32] {
+    use oraclemcp_db::{OracleCell, OracleRow};
+    let columns = [
+        ("DBID", "NUMBER", "42"),
+        ("CON_DBID", "NUMBER", "73"),
+        ("CON_ID", "NUMBER", "3"),
+        ("CON_NAME", "VARCHAR2", "TESTPDB"),
+        ("DB_UNIQUE_NAME", "VARCHAR2", "TESTDB"),
+        ("INSTANCE_NAME", "VARCHAR2", instance),
+        ("INSTANCE_NUMBER", "NUMBER", "1"),
+    ]
+    .map(|(name, ty, value)| (name.to_owned(), OracleCell::new(ty, Some(value.to_owned()))))
+    .into();
+    oraclemcp_db::catalog_facts::execution_identity(&[OracleRow { columns }])
+        .expect("complete synthetic execution identity")
+}
+
+#[cfg(test)]
 pub(crate) fn test_edition_binding() -> ImpactBindingV1 {
     use oraclemcp_guard::FieldStatus::Computed;
     use oraclemcp_guard::impact_binding::{DbIdentity, DecisiveField};
@@ -409,6 +427,12 @@ pub(crate) fn test_edition_binding() -> ImpactBindingV1 {
             .action_fields
             .insert(field, Computed { value: [byte; 32] });
     }
+    binding.decisive.action_fields.insert(
+        DecisiveField::ExecutionIdentity,
+        Computed {
+            value: test_execution_identity("instance-a"),
+        },
+    );
     binding
 }
 
@@ -542,6 +566,46 @@ mod tests {
                 .unwrap_err(),
             EditionExecutorRefusal::Unauthenticated
         );
+    }
+
+    #[test]
+    fn executor_refuses_a_different_physical_destination_at_confirmation() {
+        use oraclemcp_guard::impact_binding::{DecisiveField, FieldStatus};
+        let executor = OperatorEditionExecutor::new();
+        let proposal = proposal();
+        let operator = OperatorAuth::authenticated("operator".into());
+        let policy = policy();
+        let field = DecisiveField::ExecutionIdentity;
+        let mut moved = test_edition_binding();
+        moved.decisive.action_fields.insert(
+            field,
+            FieldStatus::Computed {
+                value: test_execution_identity("instance-b"),
+            },
+        );
+
+        for target in [EditionFlipTarget::Merge, EditionFlipTarget::Rollback] {
+            let confirmation = executor
+                .preview(&operator, &proposal, target, facts(Some(7)), &policy)
+                .unwrap();
+            let current = EditionConfirmationFacts {
+                binding: &moved,
+                ..facts(Some(7))
+            };
+            assert_eq!(
+                executor
+                    .consume_confirmation(
+                        &operator,
+                        &confirmation.token,
+                        &proposal,
+                        target,
+                        current,
+                        &policy
+                    )
+                    .unwrap_err(),
+                EditionExecutorRefusal::Decisive(DecisiveRevalidationRefusal::Changed { field })
+            );
+        }
     }
 
     #[test]

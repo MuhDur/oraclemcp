@@ -248,6 +248,61 @@ where
 }
 
 #[test]
+fn operator_edition_destination_reads_the_execution_connection_and_refuses_drift() {
+    run_with_cx(|cx| async move {
+        let conn = FactConnection::default();
+        let mut approved = oraclemcp_guard::ImpactBindingV1::default();
+        let field = DecisiveField::ExecutionIdentity;
+        let missing = reviewed_edition_destination(&cx, &conn, &approved)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.error_class, ErrorClass::ImpactDecisiveUnavailable);
+        assert_eq!(conn.queries.load(Ordering::Relaxed), 0);
+
+        let identity = |instance: &str| {
+            let observed = row(&[
+                ("DBID", "1".into()),
+                ("CON_DBID", "2".into()),
+                ("CON_ID", "3".into()),
+                ("CON_NAME", "FREEPDB1".into()),
+                ("DB_UNIQUE_NAME", "FREE".into()),
+                ("INSTANCE_NAME", instance.into()),
+                ("INSTANCE_NUMBER", "1".into()),
+            ]);
+            oraclemcp_db::catalog_facts::execution_identity(&[observed]).unwrap()
+        };
+        let current = identity("free");
+        approved
+            .decisive
+            .action_fields
+            .insert(field, FieldStatus::Computed { value: current });
+        assert_eq!(
+            reviewed_edition_destination(&cx, &conn, &approved)
+                .await
+                .unwrap(),
+            current
+        );
+        approved.decisive.action_fields.insert(
+            field,
+            FieldStatus::Computed {
+                value: identity("peer"),
+            },
+        );
+        let changed = reviewed_edition_destination(&cx, &conn, &approved)
+            .await
+            .unwrap_err();
+        assert_eq!(changed.error_class, ErrorClass::RepreviewRequired);
+        assert_eq!(
+            changed.statement_outcome,
+            Some(StatementOutcome::NotStarted)
+        );
+        assert_eq!(changed.impact_decisive.unwrap().field, "execution_identity");
+        assert_eq!(conn.execution_identity_reads.load(Ordering::Relaxed), 2);
+        assert_eq!(conn.queries.load(Ordering::Relaxed), 2);
+    });
+}
+
+#[test]
 fn snapshot_display_estimate_commits_complete_inputs_only() {
     use oraclemcp_guard::{RowEstimate, RowEstimateKind, ScnBounds};
     let statement = computed([1; 32]);

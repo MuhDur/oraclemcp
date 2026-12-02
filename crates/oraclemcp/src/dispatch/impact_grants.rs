@@ -1274,6 +1274,130 @@ pub(super) async fn read_execution_identity(
         .ok_or_else(execution_identity_unavailable)
 }
 
+pub(super) struct OperatorEditionExecution<'a> {
+    pub(super) edition: String,
+    pub(super) sql: String,
+    pub(super) review: &'a oraclemcp_core::edition_executor::ConfirmedEditionReview,
+    current: ImpactBindingV1,
+}
+
+impl<'a> OperatorEditionExecution<'a> {
+    pub(super) async fn observe(
+        cx: &Cx,
+        state: &DispatcherState,
+        context: DispatchContext<'a>,
+        args: &Value,
+    ) -> Result<Self, ErrorEnvelope> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct OperatorEditionArgs {
+            edition: String,
+            profile: String,
+        }
+
+        let args = OperatorEditionArgs::deserialize(args).map_err(|_| {
+            invalid_args("operator edition dispatch requires one validated edition identifier")
+        })?;
+        let level = scoped_session_level(&state.level, context);
+        if state.level.is_protected()
+            || level.is_protected()
+            || state.level.max_level() != OperatingLevel::Admin
+            || level.max_level() != OperatingLevel::Admin
+            || level.effective_level() != OperatingLevel::Admin
+        {
+            return Err(ErrorEnvelope::new(
+                ErrorClass::OperatingLevelTooLow,
+                "operator edition change requires an unprotected ADMIN lane",
+            ));
+        }
+        if state.active_profile.as_deref() != Some(&args.profile) {
+            return Err(ErrorEnvelope::new(
+                ErrorClass::RuntimeStateRequired,
+                "operator edition proposal profile no longer matches the active lane",
+            ));
+        }
+        let edition = args.edition;
+        if edition.is_empty()
+            || edition.len() > 128
+            || edition.contains(['"', '\0'])
+            || edition.chars().any(char::is_control)
+        {
+            return Err(invalid_args("operator edition identifier is invalid"));
+        }
+        let sql = format!("ALTER DATABASE DEFAULT EDITION = \"{edition}\"");
+        if OperatorStatementClass::from_exact_rendered_sql(&sql)
+            != Some(OperatorStatementClass::DefaultEditionFlip)
+        {
+            return Err(ErrorEnvelope::new(
+                ErrorClass::ForbiddenStatement,
+                "operator edition SQL differs from the fixed template",
+            ));
+        }
+        let review = context.confirmed_edition_review().ok_or_else(|| {
+            oraclemcp_guard::impact_binding::DecisiveRefusal {
+                field: DecisiveField::EditionManifest,
+                reason: oraclemcp_guard::impact_binding::DecisiveRefusalReason::Missing,
+            }
+            .into_envelope()
+        })?;
+        let destination =
+            reviewed_edition_destination(cx, state.conn.as_ref(), &review.binding).await?;
+        let envelope = ddl_action_material(&sql, ActionKind::ChangeRequestPromote, None);
+        let mut current = local_impact(&envelope, impact_generations(state, context));
+        current.decisive.action_fields.insert(
+            DecisiveField::ExecutionIdentity,
+            FieldStatus::Computed { value: destination },
+        );
+        Ok(Self {
+            edition,
+            sql,
+            review,
+            current,
+        })
+    }
+
+    pub(super) fn revalidate(&self) -> Result<(), ErrorEnvelope> {
+        let required = oraclemcp_guard::impact_binding::DecisiveFieldMatrixV1::required(
+            &ActionKind::ChangeRequestPromote,
+            DecisiveMatrixContext {
+                has_ddl_event: false,
+                ..Default::default()
+            },
+        );
+        // The W12 manifest producer supplies the remaining fields when the
+        // change-request verification path is available on this lane.
+        oraclemcp_guard::impact_binding::check_decisive(&self.current, required)
+            .map_err(oraclemcp_guard::impact_binding::DecisiveRefusal::into_envelope)?;
+        oraclemcp_guard::impact_binding::check_decisive_revalidation(
+            &self.review.binding,
+            &self.current,
+            required,
+        )
+        .map_err(oraclemcp_guard::impact_binding::DecisiveRevalidationRefusal::into_envelope)
+    }
+}
+
+/// Read from the connection that will execute the fixed edition DDL. Keep the
+/// authenticated review independent of the observations in the new binding.
+pub(super) async fn reviewed_edition_destination(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    approved: &ImpactBindingV1,
+) -> Result<[u8; 32], ErrorEnvelope> {
+    let field = DecisiveField::ExecutionIdentity;
+    oraclemcp_guard::impact_binding::check_decisive(approved, &[field])
+        .map_err(oraclemcp_guard::impact_binding::DecisiveRefusal::into_envelope)?;
+    let actual = read_execution_identity(cx, conn).await?;
+    if approved.decisive.action_fields.get(&field) != Some(&FieldStatus::Computed { value: actual })
+    {
+        return Err(
+            oraclemcp_guard::impact_binding::DecisiveRevalidationRefusal::Changed { field }
+                .into_envelope(),
+        );
+    }
+    Ok(actual)
+}
+
 pub(super) fn repreview_required() -> ErrorEnvelope {
     ErrorEnvelope::new(
         ErrorClass::RepreviewRequired,
