@@ -16,7 +16,7 @@
       "path_filtered": false
     },
     {
-      "check_name": "Oracle FREE 23ai W4 (http)",
+      "check_name": "Oracle FREE 23ai W4 (http, aliases)",
       "tier": "required",
       "workflow": "CI",
       "workflow_file": "ci.yml",
@@ -29,7 +29,33 @@
       "path_filtered": false
     },
     {
-      "check_name": "Oracle FREE 23ai W4 (stdio)",
+      "check_name": "Oracle FREE 23ai W4 (http, core)",
+      "tier": "required",
+      "workflow": "CI",
+      "workflow_file": "ci.yml",
+      "job_id": "oracle-free23-w4",
+      "triggers": [
+        "pull_request",
+        "push",
+        "workflow_dispatch"
+      ],
+      "path_filtered": false
+    },
+    {
+      "check_name": "Oracle FREE 23ai W4 (stdio, aliases)",
+      "tier": "required",
+      "workflow": "CI",
+      "workflow_file": "ci.yml",
+      "job_id": "oracle-free23-w4",
+      "triggers": [
+        "pull_request",
+        "push",
+        "workflow_dispatch"
+      ],
+      "path_filtered": false
+    },
+    {
+      "check_name": "Oracle FREE 23ai W4 (stdio, core)",
       "tier": "required",
       "workflow": "CI",
       "workflow_file": "ci.yml",
@@ -47,6 +73,19 @@
       "workflow": "CI",
       "workflow_file": "ci.yml",
       "job_id": "oracle-free23-w4-build",
+      "triggers": [
+        "pull_request",
+        "push",
+        "workflow_dispatch"
+      ],
+      "path_filtered": false
+    },
+    {
+      "check_name": "Oracle FREE 23ai W4 complete",
+      "tier": "required",
+      "workflow": "CI",
+      "workflow_file": "ci.yml",
+      "job_id": "oracle-free23-w4-merge",
       "triggers": [
         "pull_request",
         "push",
@@ -952,9 +991,12 @@
         "workflow_dispatch"
       ],
       "jobs": [
-        "Oracle FREE 23ai W4 (http)",
-        "Oracle FREE 23ai W4 (stdio)",
+        "Oracle FREE 23ai W4 (http, aliases)",
+        "Oracle FREE 23ai W4 (http, core)",
+        "Oracle FREE 23ai W4 (stdio, aliases)",
+        "Oracle FREE 23ai W4 (stdio, core)",
         "Oracle FREE 23ai W4 build + manifest units",
+        "Oracle FREE 23ai W4 complete",
         "Oracle FREE 23ai cross-backend parity",
         "Oracle FREE 23ai matrix + VECTOR smoke",
         "PL/SQL intelligence feature matrix",
@@ -1140,9 +1182,12 @@
       "web bundle (npm ci + vite build)"
     ],
     "required": [
-      "Oracle FREE 23ai W4 (http)",
-      "Oracle FREE 23ai W4 (stdio)",
+      "Oracle FREE 23ai W4 (http, aliases)",
+      "Oracle FREE 23ai W4 (http, core)",
+      "Oracle FREE 23ai W4 (stdio, aliases)",
+      "Oracle FREE 23ai W4 (stdio, core)",
       "Oracle FREE 23ai W4 build + manifest units",
+      "Oracle FREE 23ai W4 complete",
       "Oracle FREE 23ai cross-backend parity",
       "Oracle FREE 23ai matrix + VECTOR smoke",
       "PL/SQL intelligence feature matrix",

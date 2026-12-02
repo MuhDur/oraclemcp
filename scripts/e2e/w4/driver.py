@@ -9,6 +9,7 @@ import argparse
 import base64
 import collections
 import contextlib
+import copy
 import datetime
 import decimal
 import array
@@ -2469,7 +2470,9 @@ def killed_session_dml_call(client, case, connection, descriptor, lane):
     outcome = payload.get("structuredContent", {}).get("statement_outcome")
     require(payload.get("isError") is True and outcome == "protocol_unsynchronized"
             and "no statement was executed" in payload.get("structuredContent", {}).get("message", ""),
-            "killed DML did not report its unexecuted protocol-unsynchronized preflight")
+            "killed DML did not report its unexecuted protocol-unsynchronized preflight: "
+            + compact(scrub({key: payload.get("structuredContent", {}).get(key)
+                             for key in ("error_class", "statement_outcome", "message")})))
     # Check statement audits before transport teardown: a stdio launcher may
     # detach from a shared broker whose shutdown audit arrives later.
     return lost, {"baseline": scrub(tool_payload(baseline)), "killed_sessions": len(evidence),
@@ -3175,17 +3178,22 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
     return row
 
 
+HTTP_AUTH_CHECKS = (
+    ("missing_bearer", False, None, 401, None),
+    ("bad_signature", True, "bad", 401, "invalid_token"),
+    ("expired_bearer", True, "expired", 401, "invalid_token"),
+    ("missing_scope", True, "unscoped", 403, "insufficient_scope"),
+    ("valid_bearer", True, "valid", 200, None),
+)
+
+
 def run_http_auth_family(client, lane):
     frame = compact({"jsonrpc": "2.0", "id": 900000, "method": "tools/list"}).encode()
-    checks = (
-        ("missing_bearer", False, None, 401, None),
-        ("bad_signature", True, client.token() + "x", 401, "invalid_token"),
-        ("expired_bearer", True, client.token(expires_in=-10), 401, "invalid_token"),
-        ("missing_scope", True, client.token(scope=""), 403, "insufficient_scope"),
-        ("valid_bearer", True, client.token(), 200, None),
-    )
+    tokens = {"bad": client.token() + "x", "expired": client.token(expires_in=-10),
+              "unscoped": client.token(scope=""), "valid": client.token()}
     rows = []
-    for name, auth, token, expected_status, expected_error in checks:
+    for name, auth, token_kind, expected_status, expected_error in HTTP_AUTH_CHECKS:
+        token = tokens.get(token_kind)
         started = time.monotonic()
         row = {"case_id": "w4_http_auth_" + name, "test_id": "w4_http_auth_" + name,
                "tool": "http_auth", "level": "READ_ONLY", "lane": lane, "transport": "http",
@@ -3589,7 +3597,128 @@ def case_families():
     return families
 
 
-def ci_verdict(results_path, lane, summary_path, output_path, transport=None):
+W4_SHARDS = ("aliases", "core")
+
+
+def validate_shard_partition(manifest):
+    """Every scheduled case belongs to exactly one shard, including new cases."""
+    case_ids, shards = manifest["case_ids"], manifest["shards"]
+    require(len(case_ids) == len(set(case_ids)), "duplicate case in W4 manifest")
+    require(set(manifest["source_ids"]) == set(case_ids)
+            and len(set(manifest["source_ids"].values())) == len(case_ids),
+            "W4 manifest source identities are missing or duplicated")
+    require(set(shards) == set(W4_SHARDS), "missing or unknown W4 shard")
+    assigned = [case_id for shard in W4_SHARDS for case_id in shards[shard]]
+    require(len(assigned) == len(set(assigned)), "case appears in multiple W4 shards")
+    require(set(assigned) == set(case_ids), "W4 shards omit or invent a manifest case")
+
+
+def shard_manifest(cases, lane, transport, required):
+    # Selection comes from the executable case definitions, including the live
+    # registry's generated aliases/contracts, rather than a list of case names.
+    rows = [{"case_id": case["case_id"], "test_id": case.get("test_id", case["case_id"]),
+             "source_case_id": case["case_id"],
+             "lane": lane, "transport": transport,
+             "shard": "aliases" if "alias_proof" in case else "core"} for case in cases]
+    auxiliary = ["w4_error_malformed_frame", "rel012_i56_connect_phase", "w4_error_server_kill_restart"]
+    if transport == "http":
+        auxiliary += ["w4_http_auth_" + check[0] for check in HTTP_AUTH_CHECKS]
+        auxiliary.append("w4_http_parallel_tools_list")
+    rows += [{"case_id": case_id, "lane": lane, "transport": transport, "shard": "core"}
+             for case_id in auxiliary]
+    map_live_manifest_case_ids({"cases": rows}, json.loads(RELEASE_MANIFEST.read_text()), required)
+    manifest = {"case_ids": sorted(row["case_id"] for row in rows),
+                "source_ids": {row["case_id"]: row.get("source_case_id", row["case_id"]) for row in rows},
+                "shards": {shard: sorted(row["case_id"] for row in rows if row["shard"] == shard)
+                           for shard in W4_SHARDS}}
+    validate_shard_partition(manifest)
+    missing = sorted(required - set(manifest["case_ids"]))
+    require(not missing, f"W4 shard schedule lacks required release cases: {', '.join(missing)}")
+    return manifest
+
+
+def map_scheduled_shard_case_ids(rows, manifest):
+    # A generated alias can share the test ID of a file-backed core case.
+    # Use the complete schedule to preserve ownership when only one shard ran.
+    case_ids = {source: case_id for case_id, source in manifest["source_ids"].items()}
+    for row in rows:
+        row["case_id"] = case_ids.get(row["case_id"], row["case_id"])
+
+
+def validate_shard_results(results, shard, transport):
+    require(shard in W4_SHARDS and results.get("shard") == shard, "W4 result has the wrong shard")
+    for field, width in (("binary_source_sha", 40), ("binary_sha256", 64)):
+        require(isinstance(results.get(field), str)
+                and re.fullmatch(f"[0-9a-f]{{{width}}}", results[field]),
+                f"W4 shard lacks its exact {field}")
+    require(results["binary_source_sha"] == results.get("checkout_sha"),
+            "W4 shard binary and checkout are from different revisions")
+    manifest = results["case_manifest"][transport]
+    validate_shard_partition(manifest)
+    rows = results["cases"]
+    ids = [row["case_id"] for row in rows]
+    require(all(row["transport"] == transport and row["lane"] == results["lane"] for row in rows),
+            "W4 shard contains another lane or transport")
+    require(not any(row.get("audit_pending_final_chain") for row in rows),
+            "W4 shard still has unfinished alias audit verification")
+    require(len(ids) == len(set(ids)) and set(ids) == set(manifest["shards"][shard]),
+            "W4 shard rows differ from its complete manifest partition")
+    require(results.get("audit_verification", {}).get(transport, {}).get("verified") is True,
+            "W4 shard audit chain was not verified")
+
+
+def merge_shards(paths, destination, lane, transport, summary_path, output_path):
+    require(destination.name == "results.json", "merged W4 destination must be named results.json")
+    require(destination.resolve() not in {path.resolve() for path in paths},
+            "W4 merge destination must differ from every input")
+    failed = {"lane": lane, "transports": [transport], "verdict": "fail", "cases": [],
+              "run_failure": {"class": "DriverError", "detail": "W4 shard merge did not complete"}}
+    persist_run_results(destination.parent, failed)
+    try:
+        _merge_shards(paths, destination, lane, transport, summary_path, output_path)
+    except BaseException as exc:
+        failed = json.loads(destination.read_text())
+        failed.update(verdict="fail", run_failure={"class": type(exc).__name__, "detail": str(exc)[:240]})
+        persist_run_results(destination.parent, failed)
+        with output_path.open("a") as out:
+            out.write("verdict=fail\n")
+        with summary_path.open("a") as out:
+            out.write(f"\nW4 {lane}/{transport} shard merge: FAIL: {failed['run_failure']['detail']}\n")
+        raise
+
+
+def _merge_shards(paths, destination, lane, transport, summary_path, output_path):
+    require(len(paths) == len(W4_SHARDS), "missing W4 shard result")
+    inputs = [json.loads(path.read_text()) for path in paths]
+    require({result.get("shard") for result in inputs} == set(W4_SHARDS),
+            "missing or duplicate W4 shard result")
+    first = inputs[0]
+    for path, result in zip(paths, inputs):
+        for field in ("case_manifest", "checkout_sha", "binary_source_sha", "binary_sha256",
+                      "capabilities", "registry", "cargo_test_output"):
+            require(field in result and result[field] == first[field],
+                    f"W4 shards disagree on {field}")
+        ci_verdict(path, lane, summary_path, output_path, transport, result["shard"])
+    merged = copy.deepcopy(first)
+    merged["shard"] = None
+    merged.pop("run_dir", None)
+    merged["cases"] = [row for result in inputs for row in result["cases"]]
+    manifest = merged["case_manifest"][transport]
+    ids = [row["case_id"] for row in merged["cases"]]
+    require(len(ids) == len(set(ids)) and set(ids) == set(manifest["case_ids"]),
+            "merged W4 results are not disjoint and exhaustive")
+    merged["fixture_runs"] = {f"{transport}/{result['shard']}": result["fixture_runs"][transport]
+                              for result in inputs}
+    merged["audit_verification"] = {transport: {
+        "verified": True, "shards": {result["shard"]: result["audit_verification"][transport]
+                                      for result in inputs}}}
+    merged["summary"] = summary_table(merged["cases"])
+    merged["verdict"] = run_verdict(merged["cases"])
+    persist_run_results(destination.parent, merged)
+    ci_verdict(destination, lane, summary_path, output_path, transport)
+
+
+def ci_verdict(results_path, lane, summary_path, output_path, transport=None, shard=None):
     """The CI verdict step: pass only when every check over this run's own results passes.
 
     A missing or unparsable results.json, a cases.jsonl that differs from it, results
@@ -3602,6 +3731,7 @@ def ci_verdict(results_path, lane, summary_path, output_path, transport=None):
     require(results.get("lane") == lane, f"W4 results are for lane {results.get('lane')!r}, not {lane}")
     require(results.get("transports") == list(transports),
             f"W4 results cover {results.get('transports')!r}, not {list(transports)}")
+    require(results.get("shard") == shard, "W4 verdict must name the result's exact shard")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     require(results.get("checkout_sha") == head, "W4 results were not produced by this checkout")
     jsonl = results_path.with_name("cases.jsonl").read_text()
@@ -3610,6 +3740,11 @@ def ci_verdict(results_path, lane, summary_path, output_path, transport=None):
             "W4 cases.jsonl differs from results.json")
     cargo_log = results_path.with_name("cargo-tests.log")
     cargo_log.write_text(results.get("cargo_test_output", ""))
+    if shard is not None:
+        require(transport is not None, "W4 shard verdict needs one transport")
+        validate_shard_results(results, shard, transport)
+        ci_summary(results_path, summary_path, output_path)
+        return
     command = [sys.executable, str(MANIFEST), "--check-results", str(results_path), "--lane", lane,
                "--cargo-test-log", str(cargo_log)]
     for capability in results.get("capabilities", []):
@@ -3709,6 +3844,98 @@ def ci_verdict_selftest():
             pass
         else:
             raise DriverError(f"CI verdict accepted {label}")
+    for transport in ("stdio", "http"):
+        # Unit fixtures exercise the real CI merger; live runs supply actual
+        # rows, registry-derived manifests and independently verified audits.
+        complete = green((transport,))
+        alias_row = {**complete["cases"][0], "case_id": "w4_selftest_generated_alias"}
+        complete["cases"].append(alias_row)
+        complete.update(binary_source_sha=head, binary_sha256="a" * 64, registry=["oracle_query"],
+                        fixture_runs={transport: "unit-only"},
+                        audit_verification={transport: {"verified": True, "records": 1}})
+        manifest = {"case_ids": sorted(row["case_id"] for row in complete["cases"]),
+                    "source_ids": {row["case_id"]: row["case_id"] for row in complete["cases"]},
+                    "shards": {"aliases": [alias_row["case_id"]], "core": list(required)}}
+        validate_shard_partition(manifest)
+        for label in ("omitted", "duplicated"):
+            bad = copy.deepcopy(manifest)
+            if label == "omitted":
+                bad["shards"]["aliases"].clear()
+            else:
+                bad["shards"]["core"].append(alias_row["case_id"])
+            try:
+                validate_shard_partition(bad)
+            except DriverError:
+                pass
+            else:
+                raise DriverError(f"shard checker accepted {label} case")
+        scheduled = load_cases() + [{"case_id": alias_row["case_id"], "alias_proof": {}}]
+        planned = shard_manifest(scheduled, lane, transport, set(required))
+        require(planned["shards"]["aliases"] == [alias_row["case_id"]]
+                and len(planned["case_ids"]) == len(scheduled) + (9 if transport == "http" else 3),
+                "generated shard manifest omitted or misassigned an executable case")
+        require(planned["source_ids"]["rel012_i38_argument_class"] == "w4_get_source_argument_class",
+                "file-backed case with a default test ID lost its release identity")
+        alias_id = "w4_alias_arg_sample_rows_table_equivalent"
+        release_id = "rel012_i40_common_name"
+        planned = shard_manifest(scheduled + [{"case_id": alias_id, "alias_proof": {}}],
+                                 lane, transport, set(required))
+        require(planned["shards"]["aliases"] == sorted([alias_row["case_id"], alias_id])
+                and release_id in planned["shards"]["core"],
+                "generated alias and file-backed release case lost independent ownership")
+        alias_result = {"case_id": alias_id, "test_id": alias_id}
+        core_result = {"case_id": planned["source_ids"][release_id], "test_id": alias_id}
+        map_scheduled_shard_case_ids([alias_result], planned)
+        map_scheduled_shard_case_ids([core_result], planned)
+        require(alias_result["case_id"] == alias_id and core_result["case_id"] == release_id,
+                "shard result did not retain its scheduled case ID")
+        paths = [directory / transport / shard / "results.json" for shard in W4_SHARDS]
+        destination = directory / transport / "merged/results.json"
+
+        def write_shards(mutate=None):
+            for path, shard in zip(paths, W4_SHARDS):
+                result = copy.deepcopy(complete)
+                result.update(shard=shard, case_manifest={transport: copy.deepcopy(manifest)})
+                result["cases"] = [row for row in result["cases"]
+                                   if row["case_id"] in manifest["shards"][shard]]
+                if mutate:
+                    mutate(result)
+                persist_run_results(path.parent, result)
+
+        write_shards()
+        with contextlib.redirect_stdout(open(os.devnull, "w")), \
+                contextlib.redirect_stderr(open(os.devnull, "w")):
+            merge_shards(paths, destination, lane, transport, summary_path, output_path)
+        require(len(json.loads(destination.read_text())["cases"]) == len(complete["cases"]),
+                "green W4 merge lost cases")
+        for label, inputs, mutate in (
+            ("missing_shard", paths[:1], None),
+            ("duplicate_shard", [paths[0], paths[0]], None),
+            ("missing_file", [paths[0], paths[1].with_name("missing.json")], None),
+            ("missing_row", paths, lambda result: result["cases"].pop()),
+            ("red_shard", paths, lambda result: result.update(verdict="fail", run_failure={
+                "class": "DriverError", "detail": "unit timeout"})),
+            ("unverified_audit", paths, lambda result: result["audit_verification"][transport].update(verified=False)),
+            ("missing_partition", paths, lambda result: result.pop("case_manifest")),
+            ("both_binaries_from_another_revision", paths,
+             lambda result: result.update(binary_source_sha="0" * 40)),
+            ("different_binary", paths, lambda result: result.update(binary_sha256="b" * 64)
+             if result["shard"] == "aliases" else None),
+            ("wrong_transport", paths, lambda result: result.update(transports=["stdio", "http"])),
+            ("pending_audit", paths, lambda result: result["cases"][0].update(audit_pending_final_chain=True)),
+        ):
+            write_shards(mutate)
+            try:
+                with contextlib.redirect_stdout(open(os.devnull, "w")), \
+                        contextlib.redirect_stderr(open(os.devnull, "w")):
+                    merge_shards(inputs, destination, lane, transport, summary_path, output_path)
+            except (DriverError, OSError, ValueError, KeyError):
+                require(json.loads(destination.read_text())["verdict"] == "fail"
+                        and output_path.read_text().endswith("verdict=fail\n"),
+                        "failed shard merge left a green report")
+            else:
+                raise DriverError(f"W4 merger accepted {label}")
+    print(compact({"selftest": "shard_partition_and_merge_fail_closed", "verdict": "pass"}))
     print(compact({"selftest": "ci_verdict_fail_closed", "verdict": "pass"}))
 
 
@@ -3951,6 +4178,18 @@ def persist_run_results(base, output):
     (base / "cases.jsonl").write_text("".join(compact(row) + "\n" for row in output["cases"]))
 
 
+def record_case_progress(base, row):
+    # Preserve completed-case evidence when CI kills the process before the
+    # final report. The initial results.json remains a failing run verdict.
+    with (base / "cases.jsonl").open("a") as progress:
+        progress.write(compact(row) + "\n")
+    print(compact({"event": "w4_case_complete", "case_id": row["case_id"],
+                   "transport": row["transport"], "duration_ms": row["duration_ms"],
+                   "verdict": "pending_audit" if row.get("audit_pending_final_chain") else row["verdict"],
+                   "audit_pending_final_chain": row.get("audit_pending_final_chain", False)}),
+          file=sys.stderr, flush=True)
+
+
 def selected_transports(args):
     return (args.transport,) if getattr(args, "transport", None) else ("stdio", "http")
 
@@ -3982,6 +4221,7 @@ def run_lane(args):
         "binary_source_sha": args.binary_source_sha, "binary_sha256": None,
         "fixture_runs": {}, "capabilities": [], "registry": [], "cases": [], "summary": {},
         "cargo_test_logs": [str(path) for path in args.cargo_test_log],
+        "shard": getattr(args, "shard", None),
         "transports": list(selected_transports(args)),
         "run_failure": {"class": "DriverError", "detail": "W4 run did not complete"}}
     persist_run_results(base, output)
@@ -3999,6 +4239,7 @@ def run_lane(args):
 
 
 def _run_lane(args, output):
+    shard = getattr(args, "shard", None)
     settings = load_lane(HERE / "rig.toml", args.lane)
     config = json.loads(CAPABILITIES.read_text())
     require(config.get("schema_version") == 1 and args.lane in config.get("lanes", {}),
@@ -4088,7 +4329,7 @@ def _run_lane(args, output):
                                      metadata_pool=args.metadata_pool,
                                      metadata_read_only_transaction=args.metadata_read_only_transaction,
                                      diagnostics_pack_licensed=args.diagnostics_pack_licensed)
-                needs_retention_probe = not args.alias_contracts_only and any(
+                needs_retention_probe = shard != "aliases" and not args.alias_contracts_only and any(
                     case.get("runtime_retention_probe")
                     and (not args.case or case["case_id"] in args.case)
                     and transport in case["transports"]
@@ -4105,7 +4346,7 @@ def _run_lane(args, output):
                     retention_probe = None
                     retention_failure = {"class": type(exc).__name__, "detail": str(exc)[:240]}
                 awr_skip = None
-                if not args.alias_contracts_only and any(case.get("runtime_awr_probe")
+                if shard != "aliases" and not args.alias_contracts_only and any(case.get("runtime_awr_probe")
                        and (not args.case or case["case_id"] in args.case)
                        and transport in case["transports"] for case in family_cases):
                     try:
@@ -4142,9 +4383,9 @@ def _run_lane(args, output):
                           else HttpClient(binary, args.lane, client_env, port, secret, audience,
                                           streaming=needs_streaming))
                 initialize(client)
-                if not args.case:
+                if not args.case and shard != "aliases":
                     rows.append(run_malformed_frame(client, args.lane, transport))
-                if transport == "http" and not args.case:
+                if transport == "http" and not args.case and shard != "aliases":
                     rows.extend(run_http_auth_family(client, args.lane))
                     rows.append(run_http_parallel_discovery(client, args.lane, barriers))
                 elevate(client, "ADMIN")
@@ -4175,9 +4416,18 @@ def _run_lane(args, output):
                                    if args.alias_contracts_only else expanded_family)
                 cases = select_requested_cases(selected_family, generated_cases,
                                                requested_here if args.case else None)
+                if not args.case and not args.contract_only and not args.alias_contracts_only:
+                    manifest = shard_manifest(cases, args.lane, transport,
+                                              manifest_required(args.lane, transport, capabilities))
+                    output.setdefault("case_manifest", {})[transport] = manifest
+                    if shard is not None:
+                        selected = {manifest["source_ids"][case_id] for case_id in manifest["shards"][shard]}
+                        cases = [case for case in cases if case["case_id"] in selected]
                 current_level = "READ_ONLY"
                 current_profile = args.lane
                 for case in cases:
+                    print(compact({"event": "w4_case_start", "case_id": case["case_id"],
+                                   "transport": transport}), file=sys.stderr, flush=True)
                     if case.get("runtime_retention_probe") and retention_failure is not None:
                         rows.append(retention_precondition_failure_row(
                             case, transport, args.lane, retention_failure))
@@ -4231,6 +4481,7 @@ def _run_lane(args, output):
                     if case.get("flashback_grant_owner"):
                         row["flashback_grant"] = {"scope": "case", "revoked": True}
                     rows.append(row)
+                    record_case_progress(base, row)
                     cancelled_mutation = case["call"].get("cancel_mutation_audit") is True
                     if ("kill_served_session_dml_user" in case["call"] or cancelled_mutation
                             or "queued_read" in case["call"]):
@@ -4252,9 +4503,10 @@ def _run_lane(args, output):
                         require(dropped.get("structuredContent", {}).get("session", {}).get("current_level") == "READ_ONLY",
                                 "failed to drop after a multi-step case")
                         current_level = "READ_ONLY"
-                if not args.case and not args.contract_only and not args.alias_contracts_only:
+                if (not args.case and not args.contract_only and not args.alias_contracts_only
+                        and shard != "aliases"):
                     rows.append(run_doctor_manifest_case(binary, args.lane, transport))
-                if not args.case:
+                if not args.case and shard != "aliases":
                     restart_row, replacement = run_restart_recovery(
                         client, binary, args.lane, client_env, transport, port,
                         secret, audience, discovered)
@@ -4277,7 +4529,10 @@ def _run_lane(args, output):
         if args.case:
             missing = set(args.case) - selected_case_ids
             require(not missing, f"unknown scoped W4 case(s): {', '.join(sorted(missing))}")
-        if not args.case and not args.contract_only and not args.alias_contracts_only:
+        if shard is not None:
+            map_scheduled_shard_case_ids(rows, output["case_manifest"][args.transport])
+            validate_shard_results(output, shard, args.transport)
+        elif not args.case and not args.contract_only and not args.alias_contracts_only:
             required = set().union(*(manifest_required(args.lane, transport, capabilities)
                                      for transport in selected_transports(args)))
             map_live_manifest_case_ids(output, json.loads(RELEASE_MANIFEST.read_text()), required)
@@ -4292,10 +4547,11 @@ def _run_lane(args, output):
         if args.coverage_report:
             (base / "coverage.json").write_text(json.dumps(
                 coverage_status(descriptors, family_cases), indent=2, sort_keys=True) + "\n")
-        if not args.contract_only and not args.case and not args.alias_contracts_only:
+        if not args.contract_only and not args.case and not args.alias_contracts_only and shard is None:
             for transport in selected_transports(args):
                 enforce_manifest(results_path, args.lane, transport, capabilities)
-        if (not args.contract_only and not args.case and not args.alias_contracts_only) or args.coverage_report:
+        if ((not args.contract_only and not args.case and not args.alias_contracts_only)
+                or args.coverage_report):
             verify_coverage(descriptors, family_cases)
         print(compact({"lane": args.lane, "registry_count": len(descriptors),
                        "cases": len(rows), "verdict": verdict, "results": str(results_path)}))
@@ -5985,6 +6241,11 @@ def main():
     parser.add_argument("--ci-summary", type=Path, help="validate W4 disposition and write CI pass/skip summary")
     parser.add_argument("--ci-verdict", type=Path,
                         help="CI verdict step: check results, JSONL, release manifest (both transports) and summarize")
+    parser.add_argument("--shard", choices=W4_SHARDS,
+                        help="run or validate one exhaustive partition of the generated case manifest")
+    parser.add_argument("--merge-shards", nargs="+", type=Path,
+                        help="validate every shard and merge their disjoint, exhaustive results")
+    parser.add_argument("--merged-results", type=Path, help="merged destination named results.json")
     parser.add_argument("--manifest-enforcement-integration", action="store_true")
     parser.add_argument("--lane", choices=("offline", "free23", "xe18", "xe21"))
     parser.add_argument("--transport", choices=("stdio", "http"),
@@ -6013,13 +6274,21 @@ def main():
         args.metadata_pool = args.metadata_pool or args.metadata_read_only_transaction == "on"
         args.metadata_read_only_transaction = args.metadata_read_only_transaction == "on"
     try:
+        require(not args.shard or (args.lane in {"free23", "xe18", "xe21"} and args.transport
+                and not any((args.case, args.contract_only, args.alias_contracts_only, args.coverage_report))),
+                "--shard requires one live transport and the full manifest")
         require(sum(bool(value) for value in (args.case, args.contract_only, args.alias_contracts_only)) <= 1, "--case, --contract-only and --alias-contracts-only are exclusive")
         require(not args.binary_source_sha or re.fullmatch(r"[0-9a-f]{40}", args.binary_source_sha),
                 "--binary-source-sha needs a full Git SHA")
-        if args.ci_verdict:
+        if args.merge_shards:
+            require(args.lane and args.transport and args.merged_results and not args.shard,
+                    "--merge-shards needs --lane, --transport and --merged-results")
+            merge_shards(args.merge_shards, args.merged_results, args.lane, args.transport,
+                         Path(os.environ["GITHUB_STEP_SUMMARY"]), Path(os.environ["GITHUB_OUTPUT"]))
+        elif args.ci_verdict:
             require(args.lane, "--ci-verdict needs --lane")
             ci_verdict(args.ci_verdict, args.lane, Path(os.environ["GITHUB_STEP_SUMMARY"]),
-                       Path(os.environ["GITHUB_OUTPUT"]), args.transport)
+                       Path(os.environ["GITHUB_OUTPUT"]), args.transport, args.shard)
         elif args.manifest_units_only:
             manifest_units_only(args.manifest_units_only)
         elif args.ci_summary:

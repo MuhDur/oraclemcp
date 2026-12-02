@@ -33,6 +33,7 @@ ALIAS_FRESHNESS_PATHS = {
 VERIFIED_FRESHNESS_PATHS = {
     ("binding", "decisive", "envelope_digest"): "envelope",
     ("binding", "decisive", "objects", "value", "*", "dependency_hash"): "dependencies",
+    ("binding", "decisive", "action_fields", "dependents"): "dependents_action",
 }
 
 
@@ -117,8 +118,8 @@ def _binding_digest(api, binding):
     return hashlib.sha256(encoded).digest()
 
 
-def _dependency_digest(api, graph):
-    """Independent encoding of the published DependentsClosure commitment."""
+def _dependency_commitment_facts(api, graph):
+    """Recover the collector's ordered fields from the published observation."""
     def fields(value, names):
         api.require(isinstance(value, dict) and set(names) <= value.keys(),
                     "incomplete dependency commitment facts")
@@ -162,12 +163,25 @@ def _dependency_digest(api, graph):
     result["uncertainties"] = gaps
     for gap in result["uncertainties"]:
         gap["object"] = obj(gap["object"])
-    result["dependency_hash"] = [0] * 32
-    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()
+    return result
+
+
+def _dependency_digest(api, graph):
+    facts = _dependency_commitment_facts(api, graph)
+    facts["dependency_hash"] = [0] * 32
+    encoded = json.dumps(facts, ensure_ascii=False, separators=(",", ":")).encode()
     return hashlib.sha256(b"omcp/dependents-closure/v1\0" + encoded).digest()
 
 
-def _native_dependency_edges(api, connection, graph):
+def _dependents_action_digest(api, graph):
+    facts = _dependency_commitment_facts(api, graph)
+    api.require(not facts["truncated"] and not facts["truncation"] and not facts["uncertainties"],
+                "incomplete dependency facts cannot prove the action commitment")
+    encoded = json.dumps(facts, ensure_ascii=False, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).digest()
+
+
+def _native_dependency_edges(api, cursor, graph):
     """Reread both directions at every published frontier, including missing nodes."""
     nodes = [*graph["roots"], *graph["nodes"]]
     objects = [node["object"] for node in nodes]
@@ -175,25 +189,32 @@ def _native_dependency_edges(api, connection, graph):
                 and len(objects) <= 1032, "native dependency frontier exceeds collector bounds")
     requested = json.dumps(objects, ensure_ascii=False, separators=(",", ":"))
     api.require(len(requested.encode()) <= 32767, "native dependency frontier exceeds bind bound")
-    rows = connection.cursor().execute("""SELECT * FROM (
+    rows = cursor.execute("""SELECT * FROM (
         WITH bound AS (
             SELECT j.owner, j.name, j.object_type
             FROM JSON_TABLE(:1, '$[*]' COLUMNS (
                 owner VARCHAR2(128) PATH '$.owner', name VARCHAR2(128) PATH '$.name',
                 object_type VARCHAR2(30) PATH '$.object_type')) j
+        ), links AS (
+            SELECT d.owner, d.name, d.type, d.referenced_owner, d.referenced_name,
+                d.referenced_type, d.referenced_link_name, d.dependency_type
+            FROM SYS.ALL_DEPENDENCIES d JOIN bound b
+                ON d.owner=b.owner AND d.name=b.name AND d.type=b.object_type
+            UNION ALL
+            SELECT d.owner, d.name, d.type, d.referenced_owner, d.referenced_name,
+                d.referenced_type, d.referenced_link_name, d.dependency_type
+            FROM SYS.ALL_DEPENDENCIES d JOIN bound b
+                ON (d.referenced_owner=b.owner OR d.referenced_owner IS NULL)
+                AND d.referenced_name=b.name
+                AND (d.referenced_type=b.object_type OR d.referenced_type IS NULL
+                    OR d.referenced_type='NON-EXISTENT')
         )
         SELECT DISTINCT d.owner, d.name, d.type, d.referenced_owner, d.referenced_name,
             d.referenced_type, o.object_id, d.referenced_link_name, d.dependency_type
-        FROM SYS.ALL_DEPENDENCIES d
+        FROM links d
         LEFT JOIN SYS.ALL_OBJECTS o ON d.referenced_link_name IS NULL
             AND o.owner=d.referenced_owner AND o.object_name=d.referenced_name
             AND o.object_type=d.referenced_type AND o.subobject_name IS NULL
-        WHERE EXISTS (SELECT 1 FROM bound b
-            WHERE (d.owner=b.owner AND d.name=b.name AND d.type=b.object_type)
-            OR ((d.referenced_owner=b.owner OR d.referenced_owner IS NULL)
-                AND d.referenced_name=b.name
-                AND (d.referenced_type=b.object_type OR d.referenced_type IS NULL
-                    OR d.referenced_type='NON-EXISTENT')))
         ) WHERE ROWNUM <= 8001""", (requested,)).fetchall()
     api.require(len(rows) <= 8000, "native dependency edge reread exceeds collector bound")
 
@@ -211,33 +232,83 @@ def _native_dependency_edges(api, connection, graph):
             if edge["referenced_link_name"] is None and api.compact(edge["referenced"]) in identities:
                 api.require(api.compact(edge["dependent"]) in identities,
                             "complete dependency closure omits a native dependent")
+    return requested
 
 
 def _native_dependency_facts(api, connection, graph):
     digest = _dependency_digest(api, graph)
     api.require(digest == _digest_bytes(api, graph["dependency_hash"]),
                 "dependency_hash differs from its complete dependency facts")
-    _native_dependency_edges(api, connection, graph)
+    nodes = [*graph["roots"], *graph["nodes"]]
+    # One cursor and three bounded set reads replace per-node dictionary trips.
+    # Ordinality preserves duplicate identities and the published node order.
+    with connection.cursor() as cursor:
+        requested = _native_dependency_edges(api, cursor, graph)
+        object_binds = {"roots": requested}
+        owners = {node["object"]["owner"] for node in nodes}
+        object_owner = ""
+        if len(owners) == 1:
+            # A direct bind lets Oracle prune dictionary branches before the
+            # JSON join. It repeats the same owner predicate, preserving scope.
+            object_binds["owner"] = next(iter(owners))
+            object_owner = " AND o.owner=:owner"
+        rows = cursor.execute("""SELECT /*+ LEADING(b) USE_NL(o) PUSH_PRED(o) */
+            b.position, o.object_id, o.status,
+            TO_CHAR(o.last_ddl_time, 'YYYY-MM-DD"T"HH24:MI:SS')
+            FROM JSON_TABLE(:roots, '$[*]' COLUMNS (
+                position FOR ORDINALITY, owner VARCHAR2(128) PATH '$.owner',
+                name VARCHAR2(128) PATH '$.name', object_type VARCHAR2(30) PATH '$.object_type')) b
+            JOIN SYS.ALL_OBJECTS o ON o.owner=b.owner AND o.object_name=b.name
+                AND o.object_type=b.object_type AND o.subobject_name IS NULL"""
+            + object_owner, object_binds).fetchall()
+        identities = {}
+        for position, *fact in rows:
+            api.require(type(position) is int and 1 <= position <= len(nodes),
+                        "native identity row has an invalid frontier position")
+            identities.setdefault(position, []).append(tuple(fact))
+        computed = [node["object"] for node in nodes if node["source_hash"]["status"] == "computed"]
+        sources = {}
+        if computed:
+            source_roots = json.dumps(computed, ensure_ascii=False, separators=(",", ":"))
+            source_binds = {"roots": source_roots}
+            source_owners = {obj["owner"] for obj in computed}
+            source_owner = view_owner = ""
+            if len(source_owners) == 1:
+                source_binds["owner"] = next(iter(source_owners))
+                source_owner, view_owner = " AND s.owner=:owner", " AND v.owner=:owner"
+            source_rows = cursor.execute("""WITH bound AS (
+                SELECT j.position, j.owner, j.name, j.object_type
+                FROM JSON_TABLE(:roots, '$[*]' COLUMNS (
+                    position FOR ORDINALITY, owner VARCHAR2(128) PATH '$.owner',
+                    name VARCHAR2(128) PATH '$.name', object_type VARCHAR2(30) PATH '$.object_type')) j
+            )
+            SELECT /*+ LEADING(b) USE_NL(s) PUSH_PRED(s) */ b.position, s.line, s.text
+            FROM bound b JOIN SYS.ALL_SOURCE s ON s.owner=b.owner
+                AND s.name=b.name AND s.type=b.object_type
+            WHERE b.object_type <> 'VIEW'""" + source_owner + """
+            UNION ALL
+            SELECT /*+ LEADING(b) USE_NL(v) PUSH_PRED(v) */ b.position, 1, v.text_vc
+            FROM bound b JOIN SYS.ALL_VIEWS v ON v.owner=b.owner AND v.view_name=b.name
+            WHERE b.object_type='VIEW'""" + view_owner + """
+            ORDER BY 1, 2""", source_binds).fetchall()
+            for position, _, text in source_rows:
+                api.require(type(position) is int and 1 <= position <= len(computed),
+                            "native source row has an invalid frontier position")
+                sources.setdefault(position, []).append(text)
     observed = []
-    for node in [*graph["roots"], *graph["nodes"]]:
+    source_position = 0
+    for position, node in enumerate(nodes, 1):
         obj = node["object"]
-        cursor = connection.cursor()
-        rows = cursor.execute("SELECT OBJECT_ID, STATUS, TO_CHAR(LAST_DDL_TIME, 'YYYY-MM-DD\"T\"HH24:MI:SS') "
-            "FROM SYS.ALL_OBJECTS WHERE OWNER=:1 AND OBJECT_NAME=:2 AND OBJECT_TYPE=:3 "
-            "AND SUBOBJECT_NAME IS NULL", (obj["owner"], obj["name"], obj["object_type"])).fetchall()
+        rows = identities.get(position, [])
         api.require(rows == [(node["object_id"], node["status"], node["last_ddl_time"])],
                     "dependency identity/status/timestamp differs from native reread")
         source = node["source_hash"]
         if source["status"] == "computed":
-            if obj["object_type"] == "VIEW":
-                lines = cursor.execute("SELECT TEXT_VC FROM SYS.ALL_VIEWS WHERE OWNER=:1 AND VIEW_NAME=:2",
-                    (obj["owner"], obj["name"])).fetchall()
-            else:
-                lines = cursor.execute("SELECT TEXT FROM SYS.ALL_SOURCE WHERE OWNER=:1 AND NAME=:2 "
-                    "AND TYPE=:3 ORDER BY LINE", (obj["owner"], obj["name"], obj["object_type"])).fetchall()
-            api.require(lines and all(isinstance(row[0], str) for row in lines),
+            source_position += 1
+            lines = sources.get(source_position, [])
+            api.require(lines and all(isinstance(line, str) for line in lines),
                         "computed source is unavailable in native reread")
-            actual = hashlib.sha256("".join(row[0] for row in lines).encode()).digest()
+            actual = hashlib.sha256("".join(lines).encode()).digest()
             api.require(actual == _digest_bytes(api, source["sha256"]),
                         "dependency source hash differs from native reread")
         observed.append({"object": obj, "object_id": rows[0][0], "status": rows[0][1],
@@ -245,7 +316,7 @@ def _native_dependency_facts(api, connection, graph):
     return digest, observed
 
 
-def _validate_impact_preview(api, connection, payload, reread_graph=None):
+def _validate_impact_preview(api, connection, payload, reread_graph=None, request_tool=None):
     impact = payload.get("impact", {})
     if "binding" not in impact:
         return None
@@ -258,7 +329,24 @@ def _validate_impact_preview(api, connection, payload, reread_graph=None):
     parts = token.rsplit(".", 1)[0].rsplit("~", 2)
     api.require(len(parts) == 3 and re.fullmatch(r"[0-9a-f]{64}", parts[1])
                 and re.fullmatch(r"[0-9a-f]{64}", parts[2]), "invalid impact-bound grant reference")
-    api.require(_digest_bytes(api, facts["statement_digest"]["value"]).hex() == parts[1],
+    statement = facts["statement_digest"]
+    if statement.get("status") == "computed":
+        statement_digest = _digest_bytes(api, statement["value"]).hex()
+    else:
+        # Session-level grants authorize a server-owned envelope, not SQL.
+        # The actual requested tool, never response fields alone, selects this
+        # typed no-SQL contract. local_impact leaves statement_digest at the
+        # DecisiveFacts default. Execution grants still require their SQL fact.
+        api.require(request_tool == "oracle_set_session_level"
+                    and payload.get("preview") is True and payload.get("action") == "preview"
+                    and payload.get("target_level") in {"READ_WRITE", "DDL", "ADMIN"}
+                    and type(payload.get("ttl_seconds")) is int and payload["ttl_seconds"] > 0
+                    and statement == {"status": "unavailable", "reason": "not_collected"},
+                    "execution confirmation lacks a computed statement digest")
+        # local_impact hashes the complete canonical envelope string, exactly
+        # as GrantMaterial hashes its non-SQL execution material.
+        statement_digest = _digest_bytes(api, envelope["value"]).hex()
+    api.require(statement_digest == parts[1],
                 "statement digest differs from the confirmation's execution material")
     api.require(_binding_digest(api, impact["binding"]).hex() == parts[2],
                 "decisive facts, including envelope_digest, differ from the confirmation binding")
@@ -281,6 +369,12 @@ def _validate_impact_preview(api, connection, payload, reread_graph=None):
                         and _digest_bytes(api, status["value"]) == digest,
                         "binding dependency_hash differs from native-checked dependency facts")
         record.update(dependencies=digest.hex(), native_objects=observed)
+        dependents = facts["action_fields"].get("dependents", {})
+        if dependents.get("status") == "computed":
+            action_digest = _dependents_action_digest(api, graph)
+            api.require(action_digest == _digest_bytes(api, dependents["value"]),
+                        "action dependents digest differs from native-checked dependency facts")
+            record["dependents_action"] = action_digest.hex()
     return record
 
 
@@ -289,7 +383,8 @@ def binding_freshness_selftest(api):
     api.require(VERIFIED_FRESHNESS_PATHS == {
         ("binding", "decisive", "envelope_digest"): "envelope",
         ("binding", "decisive", "objects", "value", "*", "dependency_hash"): "dependencies",
-    }, "verified freshness paths widened beyond the two independently checked digests")
+        ("binding", "decisive", "action_fields", "dependents"): "dependents_action",
+    }, "verified freshness paths differ from independently checked digests")
     source = "PROCEDURE P AS BEGIN NULL; END;\n"
     obj = {"owner": "APP", "name": "P", "object_type": "PROCEDURE"}
 
@@ -297,23 +392,33 @@ def binding_freshness_selftest(api):
         def __init__(self, timestamp, edges=()):
             self.timestamp = timestamp
             self.edges = list(edges)
+            self.identities = [(1, 7, "VALID", timestamp)]
+            self.sources = [(1, 1, source)]
 
         def cursor(self):
             return self
 
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
         def execute(self, sql, binds):
+            api.require(json.loads(binds[0] if isinstance(binds, tuple) else binds["roots"]) == [obj],
+                        "unexpected checker-unit frontier")
             if "SYS.ALL_DEPENDENCIES" in sql:
-                api.require(json.loads(binds[0]) == [obj], "unexpected checker-unit frontier")
                 self.rows = self.edges
+            elif "SYS.ALL_OBJECTS" in sql:
+                self.rows = self.identities
             else:
-                api.require(binds[:2] == ("APP", "P"), "unexpected checker-unit object")
-                self.rows = ([(7, "VALID", self.timestamp)] if "SYS.ALL_OBJECTS" in sql else [(source,)])
+                self.rows = self.sources
             return self
 
         def fetchall(self):
             return self.rows
 
-    def fixture(byte, timestamp, decisive_changes=None):
+    def fixture(byte, timestamp, decisive_changes=None, bind_dependents=False):
         graph = {"requested_roots": [obj], "roots": [{"object": obj, "depth": 0,
             "object_id": 7, "status": "VALID", "last_ddl_time": timestamp,
             "source_hash": {"status": "computed", "sha256": list(hashlib.sha256(source.encode()).digest())}}],
@@ -342,6 +447,9 @@ def binding_freshness_selftest(api):
             facts[key] = {"status": "unavailable", "reason": "not_wired"}
         facts["statement_digest"] = {"status": "computed", "value": [3] * 32}
         facts["action_fields"] = {}
+        if bind_dependents:
+            facts["action_fields"]["dependents"] = {
+                "status": "computed", "value": list(_dependents_action_digest(api, graph))}
         facts.update(decisive_changes or {})
         body["confirmation"]["confirm"] = ("xgrant-1~" + bytes([3] * 32).hex() + "~"
             + _binding_digest(api, body["impact"]["binding"]).hex() + "." + "b" * 64)
@@ -372,6 +480,120 @@ def binding_freshness_selftest(api):
         raise api.DriverError("reference codec accepted an unknown public reason")
     after, right = fixture(2, "2026-10-31T12:00:01")
     verify_equivalent_runs(api, left, right, {})
+    _, left_action = fixture(1, "2026-10-31T12:00:00", bind_dependents=True)
+    action_body, right_action = fixture(2, "2026-10-31T12:00:01", bind_dependents=True)
+    verify_equivalent_runs(api, left_action, right_action, {})
+    action_record = dict(right_action["native_impact_facts"][0])
+    action_record.pop("dependents_action")
+    try:
+        verify_equivalent_runs(api, left_action, {**right_action, "native_impact_facts": [action_record]}, {})
+    except api.DriverError:
+        pass
+    else:
+        raise api.DriverError("alias comparator accepted an unverified dependents action digest")
+    action_binding = action_body["impact"]["binding"]
+    action_binding["decisive"]["action_fields"]["dependents"]["value"][0] ^= 1
+    action_body["confirmation"]["confirm"] = ("xgrant-1~" + bytes([3] * 32).hex() + "~"
+        + _binding_digest(api, action_binding).hex() + "." + "b" * 64)
+    try:
+        _validate_impact_preview(api, NativeRows("2026-10-31T12:00:01"), action_body)
+    except api.DriverError as error:
+        api.require(str(error) == "action dependents digest differs from native-checked dependency facts",
+                    "action dependents fault reached the wrong check")
+    else:
+        raise api.DriverError("native alias fact checker accepted a wrong action dependents digest")
+    for label, field, rows in [
+        ("wrong object id", "identities", [(1, 8, "VALID", "2026-10-31T12:00:01")]),
+        ("wrong object status", "identities", [(1, 7, "INVALID", "2026-10-31T12:00:01")]),
+        ("missing object", "identities", []),
+        ("duplicate object", "identities", [(1, 7, "VALID", "2026-10-31T12:00:01")] * 2),
+        ("missing source", "sources", []),
+        ("wrong source", "sources", [(1, 1, source + "-- changed\n")]),
+        ("wrong source position", "sources", [(2, 1, source)]),
+    ]:
+        native = NativeRows("2026-10-31T12:00:01")
+        setattr(native, field, rows)
+        try:
+            _validate_impact_preview(api, native, after)
+        except api.DriverError:
+            pass
+        else:
+            raise api.DriverError(f"batched native checker accepted {label}")
+
+    class BatchedRows(NativeRows):
+        def __init__(self):
+            super().__init__("2026-10-31T12:00:01")
+            self.calls = 0
+
+        def execute(self, sql, binds):
+            self.calls += 1
+            requested = json.loads(binds[0] if isinstance(binds, tuple) else binds["roots"])
+            api.require(requested == [obj] * 32, "batch changed frontier identities or order")
+            if "SYS.ALL_DEPENDENCIES" in sql:
+                self.rows = []
+            elif "SYS.ALL_OBJECTS" in sql:
+                self.rows = [(i, 7, "VALID", self.timestamp) for i in range(1, 33)]
+            else:
+                self.rows = [(i, 1, source) for i in range(1, 33)]
+            return self
+
+    graph = copy.deepcopy(after["impact"]["dependents"]["value"])
+    graph["requested_roots"] = [obj] * 32
+    graph["roots"] *= 32
+    graph["dependency_hash"] = list(_dependency_digest(api, graph))
+    native = BatchedRows()
+    _, observed = _native_dependency_facts(api, native, graph)
+    api.require(native.calls == 3 and len(observed) == 32,
+                "32 source-bearing roots must retain every fact with three set reads")
+
+    class PreviewClient:
+        def __init__(self, body):
+            self.body, self.calls = body, 0
+
+        def rpc(self, *args, **kwargs):
+            self.calls += 1
+            return {"jsonrpc": "2.0", "id": self.calls, "result": {
+                "isError": False, "content": [{"type": "text", "text": api.compact(self.body)}],
+                "structuredContent": self.body}}
+
+    no_token = copy.deepcopy(after)
+    no_token.pop("confirmation")
+    no_token["impact"].pop("dependents")
+    forwarded = PreviewClient(no_token)
+    checked = _NativeImpactClient(api, forwarded, NativeRows("2026-10-31T12:00:01"), {})
+    checked.rpc("tools/call", {"name": "deploy_ddl", "arguments": {}})
+    api.require(forwarded.calls == 1 and not checked.records,
+                "a response without confirmation must not trigger an unused closure fetch")
+    level = copy.deepcopy(after)
+    level.update(preview=True, action="preview", target_level="READ_WRITE", ttl_seconds=60)
+    level["impact"].pop("dependents")
+    envelope = _digest_bytes(api, level["impact"]["binding"]["decisive"]["envelope_digest"]["value"])
+    material_digest = envelope.hex()
+
+    def bind_level_fixture(value, statement_reason):
+        binding = value["impact"]["binding"]
+        binding["decisive"]["statement_digest"] = {"status": "unavailable", "reason": statement_reason}
+        value["confirmation"]["confirm"] = ("xgrant-1~" + material_digest + "~"
+            + _binding_digest(api, binding).hex() + "." + "b" * 64)
+
+    bind_level_fixture(level, "not_collected")
+    _validate_impact_preview(api, None, level, request_tool="oracle_set_session_level")
+    for label, request_tool, change in [
+        ("missing SQL on execution", "oracle_execute", lambda value: None),
+        ("untyped no-SQL payload", None, lambda value: None),
+        ("wrong statement status reason", "oracle_set_session_level", lambda value:
+            bind_level_fixture(value, "not_wired")),
+        ("wrong session material", "oracle_set_session_level", lambda value:
+            value["confirmation"].update(confirm=value["confirmation"]["confirm"].replace(material_digest, "0" * 64))),
+    ]:
+        bad = copy.deepcopy(level)
+        change(bad)
+        try:
+            _validate_impact_preview(api, None, bad, request_tool=request_tool)
+        except api.DriverError:
+            pass
+        else:
+            raise api.DriverError(f"typed confirmation verifier accepted {label}")
     for field, values in {
         "lane_generation": (3, 4), "ruleset_digest": ([4] * 32, [5] * 32),
     }.items():
@@ -442,8 +664,8 @@ def binding_freshness_selftest(api):
 
 class _NativeImpactClient:
     """Observe each preview before the next step can change its Oracle facts."""
-    def __init__(self, api, client, connection):
-        self.api, self.client, self.connection, self.records = api, client, connection, []
+    def __init__(self, api, client, connection, index):
+        self.api, self.client, self.connection, self.index, self.records = api, client, connection, index, []
 
     def __getattr__(self, name):
         return getattr(self.client, name)
@@ -454,6 +676,11 @@ class _NativeImpactClient:
             payload = self.api.tool_payload(reply).get("structuredContent", {})
             impact = payload.get("impact", {})
             facts = impact.get("binding", {}).get("decisive", {})
+            token = (payload.get("confirmation") or payload.get("execute_confirmation") or {}).get("confirm")
+            # These are exactly the validator's eligibility checks. Apply
+            # replies have no confirmation to verify and need no fresh graph.
+            if "binding" not in impact or not isinstance(token, str):
+                return reply
             graph = None
             if not isinstance(impact.get("dependents", {}).get("value"), dict):
                 objects = facts.get("objects", {}).get("value", [])
@@ -470,7 +697,9 @@ class _NativeImpactClient:
                     graph = self.api.tool_payload(fresh).get("structuredContent", {}).get(
                         "impact", {}).get("dependents", {}).get("value")
                     self.api.require(isinstance(graph, dict), "fresh dependency graph unavailable")
-            checked = _validate_impact_preview(self.api, self.connection, payload, graph)
+            invoked = (params or {}).get("name")
+            canonical = self.index.get(invoked, {}).get("alias_of") or invoked
+            checked = _validate_impact_preview(self.api, self.connection, payload, graph, canonical)
             if checked is not None:
                 self.records.append(self.api.scrub(checked))
         return reply
@@ -1093,7 +1322,7 @@ def run_proof(api, client, case, row, transport, lane, capabilities, connection,
                 # generated names and DDL timestamps. Clean up after the pair.
                 inner["cleanup"] = []
             before = _audit_offset(audit_path)
-            checked_client = _NativeImpactClient(api, client, connection)
+            checked_client = _NativeImpactClient(api, client, connection, index)
             observed = (_negative_run(api, checked_client, inner, spec, connection, binary, audit_path, env)
                         if side == "alias" and spec["kind"] not in {"tool", "equivalent"} else
                         api.run_case(checked_client, inner, transport, lane, capabilities, connection, barriers,
