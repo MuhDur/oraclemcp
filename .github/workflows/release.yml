@@ -320,8 +320,8 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             build_tool: cargo
-            binary_warn_bytes: 117617531
-            binary_limit_bytes: 128819201
+            binary_warn_bytes: 99279928
+            binary_limit_bytes: 108735159
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             build_tool: cargo
