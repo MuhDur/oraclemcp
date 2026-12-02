@@ -2077,10 +2077,7 @@ fn handle_operator_edition_default_flip(
     };
     let (status, executor_response) = match outcome {
         Outcome::Ok(value) => (200, value),
-        Outcome::Err(error) => (
-            409,
-            json!({"error_class": error.error_class, "message": error.message}),
-        ),
+        Outcome::Err(error) => (409, json!(error)),
         Outcome::Cancelled(_) | Outcome::Panicked(_) => (
             503,
             json!({

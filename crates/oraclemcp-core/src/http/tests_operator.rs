@@ -3498,7 +3498,7 @@ fn edition_draft_rejects_client_supplied_pdb_coordination_scope() {
         edition_change_requests: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         calls: Arc::new(AtomicUsize::new(0)),
         profile: "synthetic_stage",
-        deny: false,
+        refusal: None,
     }));
     let dir = dashboard_test_dir("edition-draft-untrusted-scope");
     let store = Arc::new(
@@ -3579,7 +3579,7 @@ struct EditionDispatch {
     edition_change_requests: Arc<std::sync::atomic::AtomicBool>,
     calls: Arc<AtomicUsize>,
     profile: &'static str,
-    deny: bool,
+    refusal: Option<ErrorEnvelope>,
 }
 
 impl ToolDispatch for EditionDispatch {
@@ -3605,11 +3605,8 @@ impl ToolDispatch for EditionDispatch {
             assert_eq!(review.stage_revision, 1);
             assert!(!review.proposal_id.is_empty());
             self.calls.fetch_add(1, AtomicOrdering::SeqCst);
-            if self.deny {
-                Outcome::Err(ErrorEnvelope::new(
-                    ErrorClass::PolicyDenied,
-                    "current operator policy refused the edition change",
-                ))
+            if let Some(error) = &self.refusal {
+                Outcome::Err(error.clone())
             } else {
                 Outcome::Ok(serde_json::json!({"edition": args["edition"], "status": "applied"}))
             }
@@ -3663,7 +3660,7 @@ fn operator_executor_not_registered_as_mcp_tool() {
         edition_change_requests: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         calls: Arc::clone(&calls),
         profile: "synthetic_stage",
-        deny: false,
+        refusal: None,
     }));
     let response = server.run_tool_blocking(
         crate::server::OPERATOR_EDITION_INTERNAL_DISPATCH.to_owned(),
@@ -3685,7 +3682,7 @@ fn edition_merge_and_rollback_use_executor_not_oracle_execute() {
         edition_change_requests: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         calls: Arc::clone(&calls),
         profile: "synthetic_stage",
-        deny: false,
+        refusal: None,
     }));
     let dir = dashboard_test_dir("edition-executor-only-route");
     let store = Arc::new(
@@ -3774,7 +3771,7 @@ fn edition_default_flip_requires_admin_confirmation_reclassification_and_audit()
         edition_change_requests: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         calls: Arc::clone(&calls),
         profile: "synthetic_stage",
-        deny: false,
+        refusal: None,
     }));
     let dir = dashboard_test_dir("edition-default-flip");
     let store = Arc::new(
@@ -3911,7 +3908,7 @@ fn edition_default_flip_preserves_the_exact_lane_generation() {
         edition_change_requests: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         calls: Arc::clone(&calls),
         profile: "prod",
-        deny: false,
+        refusal: None,
     }));
     let dir = dashboard_test_dir("edition-default-lane-generation");
     let store = Arc::new(
@@ -4002,7 +3999,7 @@ fn edition_default_flip_refuses_forked_or_replayed_review_state() {
         edition_change_requests: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         calls: Arc::clone(&calls),
         profile: "synthetic_stage",
-        deny: false,
+        refusal: None,
     }));
     let dir = dashboard_test_dir("edition-default-fork");
     let store = Arc::new(
@@ -4104,7 +4101,7 @@ fn edition_draft_refuses_a_second_live_request_for_the_same_identified_pdb() {
         edition_change_requests: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         calls: Arc::new(AtomicUsize::new(0)),
         profile: "synthetic_stage",
-        deny: false,
+        refusal: None,
     }));
     let dir = dashboard_test_dir("edition-live-pdb-conflict");
     let cfg = HttpTransportConfig {
@@ -4141,12 +4138,38 @@ fn edition_draft_refuses_a_second_live_request_for_the_same_identified_pdb() {
 
 #[test]
 fn edition_default_flip_surfaces_a_live_policy_refusal_as_an_audited_block() {
+    assert_edition_wire_refusal(ErrorEnvelope::new(
+        ErrorClass::PolicyDenied,
+        "current operator policy refused the edition change",
+    ));
+}
+
+#[test]
+fn edition_flip_routes_preserve_the_executing_connections_decisive_refusal() {
+    use oraclemcp_guard::impact_binding::{DecisiveField, DecisiveRevalidationRefusal};
+
+    let error = DecisiveRevalidationRefusal::Changed {
+        field: DecisiveField::ExecutionIdentity,
+    }
+    .into_envelope();
+    assert_eq!(error.error_class, ErrorClass::RepreviewRequired);
+    assert_eq!(
+        error.statement_outcome,
+        Some(oraclemcp_error::StatementOutcome::NotStarted)
+    );
+    let detail = error.impact_decisive.as_ref().unwrap();
+    assert_eq!(detail.field, "execution_identity");
+    assert_eq!(detail.reason, "changed");
+    assert_edition_wire_refusal(error);
+}
+
+fn assert_edition_wire_refusal(error: ErrorEnvelope) {
     let (auditor, sink) = operator_auditor();
     let server = server_with_dispatch(Arc::new(EditionDispatch {
         edition_change_requests: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         calls: Arc::new(AtomicUsize::new(0)),
         profile: "synthetic_stage",
-        deny: true,
+        refusal: Some(error.clone()),
     }));
     let dir = dashboard_test_dir("edition-default-reclassified-refusal");
     let store = Arc::new(
@@ -4161,46 +4184,63 @@ fn edition_default_flip_surfaces_a_live_policy_refusal_as_an_audited_block() {
     // Prepare a verified request through the legal offline state sequence.
     // HTTP effect and audit assertions below cover only the actual route calls.
     let proposal_id = crate::change_proposal::test_reviewed_edition_request(
-        cfg.change_proposals.as_deref().unwrap(), "synthetic_stage", "SYNTHETIC_CHILD", "SYNTHETIC_BASE",
-    ).proposal_id;
+        cfg.change_proposals.as_deref().unwrap(),
+        "synthetic_stage",
+        "SYNTHETIC_CHILD",
+        "SYNTHETIC_BASE",
+    )
+    .proposal_id;
 
-    let preview = handle_http_request(
-        &server,
-        &cfg,
-        authenticated_edition_post(
-            "/operator/v1/edition-proposals/merge",
-            &serde_json::json!({ "proposal_id": proposal_id }),
-        ),
-    );
-    assert_eq!(preview.status, 200);
-    let token = response_json(&preview)["data"]["confirmation"]
-        .as_str()
-        .expect("operator confirmation")
-        .to_owned();
-    let refused = handle_http_request(
-        &server,
-        &cfg,
-        authenticated_edition_post(
-            "/operator/v1/edition-proposals/merge",
-            &serde_json::json!({
-                "proposal_id": proposal_id,
-                "confirm": token
-            }),
-        ),
-    );
-    assert_eq!(refused.status, 409);
-    let refused_json = response_json(&refused);
-    assert_eq!(refused_json["data"]["status"], serde_json::json!("refused"));
+    let mut replies = Vec::new();
+    for path in [
+        "/operator/v1/edition-proposals/merge",
+        "/operator/v1/edition-proposals/rollback",
+    ] {
+        let preview = handle_http_request(
+            &server,
+            &cfg,
+            authenticated_edition_post(path, &serde_json::json!({"proposal_id": proposal_id})),
+        );
+        assert_eq!(preview.status, 200, "{path} preview");
+        let token = response_json(&preview)["data"]["confirmation"]
+            .as_str()
+            .expect("operator confirmation")
+            .to_owned();
+        let refused = handle_http_request(
+            &server,
+            &cfg,
+            authenticated_edition_post(
+                path,
+                &serde_json::json!({
+                    "proposal_id": proposal_id, "confirm": token
+                }),
+            ),
+        );
+        assert_eq!(refused.status, 409, "{path} apply");
+        let body = response_json(&refused);
+        assert_eq!(body["data"]["status"], "refused");
+        replies.push(body["data"]["executor_response"].clone());
+    }
+    let expected = serde_json::json!(error);
     assert_eq!(
-        refused_json["data"]["executor_response"]["error_class"],
-        serde_json::json!("POLICY_DENIED"),
-        "a current dispatcher denial wins over any prior review-board state"
+        replies,
+        [expected.clone(), expected],
+        "merge and rollback wire refusals"
     );
     let records = sink.records();
-    assert_eq!(records.len(), 4); // preview and refused apply, two records each
-    assert_operator_audit_pair(&records[0..2], AuditDecision::Allowed, AuditOutcome::Succeeded);
-    assert_operator_audit_pair(&records[2..4], AuditDecision::Blocked, AuditOutcome::Failed);
-
+    assert_eq!(records.len(), 8);
+    for preview_and_refusal in records.chunks_exact(4) {
+        assert_operator_audit_pair(
+            &preview_and_refusal[..2],
+            AuditDecision::Allowed,
+            AuditOutcome::Succeeded,
+        );
+        assert_operator_audit_pair(
+            &preview_and_refusal[2..],
+            AuditDecision::Blocked,
+            AuditOutcome::Failed,
+        );
+    }
 }
 
 fn change_proposals_test_config() -> (OracleMcpServer, HttpTransportConfig, String) {

@@ -515,7 +515,7 @@ fn dashboard_edition_flip_requires_decisive_binding_and_current_opt_in() {
     let server = server_with_dispatch(Arc::new(EditionDispatch {
         calls: Arc::clone(&calls),
         profile: "synthetic_stage",
-        deny: false,
+        refusal: None,
         edition_change_requests: Arc::clone(&enabled),
     }));
     let dir = dashboard_test_dir("browser-edition-flip");
@@ -689,7 +689,7 @@ fn operator_edition_flip_refuses_confirmation_after_review_revision_changes() {
         edition_change_requests: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         calls: Arc::clone(&calls),
         profile: "synthetic_stage",
-        deny: false,
+        refusal: None,
     }));
     let dir = dashboard_test_dir("browser-edition-review-drift");
     let store =
