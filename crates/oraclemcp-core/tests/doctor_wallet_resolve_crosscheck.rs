@@ -6,7 +6,7 @@
 //! The doctor keeps its OWN posture logic on purpose (option (b)): the driver's
 //! `resolve_wallet` deliberately DISCARDS the specific `WalletError` class on a
 //! successful fallthrough (it returns `chosen == Sso`, not "the pem failed with
-//! KeyDecrypt"), and it reports "no wallet files" as an `Err`, whereas the doctor
+//! WrongPassword"), and it reports "no wallet files" as an `Err`, whereas the doctor
 //! must surface the exact error class + a distinct `NoWalletFiles` posture and
 //! keep its audited secret-free output shape stable. This test pins the two
 //! decisions together so the precedence / fallthrough-eligibility inference can
@@ -14,11 +14,11 @@
 
 use std::path::PathBuf;
 
-use oraclemcp_core::doctor::{DoctorWalletPosture, probe_wallet_posture};
+use oraclemcp_core::doctor::{DoctorWalletErrorKind, DoctorWalletPosture, probe_wallet_posture};
 use oraclemcp_db::{WalletFileChoice, WalletResolveError, resolve_wallet_choice};
 
 /// Same wrong wallet password the C1 posture fixtures are probed with, so the
-/// encrypted `ewallet.pem` fails `KeyDecrypt` in both the doctor probe and the
+/// encrypted `ewallet.pem` fails `WrongPassword` in both the doctor probe and the
 /// driver resolver.
 const WRONG_WALLET_PASSWORD: &str = "WrongWalletPwZ9";
 
@@ -49,7 +49,7 @@ fn doctor_posture_agrees_with_driver_resolve_wallet() {
         assert_eq!(report.fallthrough, resolved.fell_through);
     }
 
-    // undecryptable_with_sso: encrypted ewallet.pem (wrong password ⇒ KeyDecrypt,
+    // undecryptable_with_sso: encrypted ewallet.pem (wrong password ⇒ WrongPassword,
     // a fallthrough-eligible class) + a usable cwallet.sso → the driver falls
     // through, and the doctor must classify the SAME fallthrough.
     {
@@ -76,18 +76,22 @@ fn doctor_posture_agrees_with_driver_resolve_wallet() {
     }
 
     // undecryptable_without_sso: the same encrypted ewallet.pem, no sso → the
-    // driver surfaces the typed KeyDecrypt error verbatim (no fallthrough), and
+    // driver surfaces the typed WrongPassword error verbatim (no fallthrough), and
     // the doctor must classify a hard load failure with the SAME error class.
     {
         let dir = wallet_fixture_dir("undecryptable_without_sso");
         let report = probe_wallet_posture(&dir, Some(WRONG_WALLET_PASSWORD));
         let resolved = resolve_wallet_choice(&dir, Some(WRONG_WALLET_PASSWORD));
         assert_eq!(report.posture, DoctorWalletPosture::WalletLoadWouldFail);
+        assert_eq!(
+            report.error_kind,
+            Some(DoctorWalletErrorKind::WrongPassword)
+        );
         assert!(!report.fallthrough);
         assert_eq!(
             resolved,
-            Err(WalletResolveError::KeyDecrypt),
-            "the driver surfaces the primary's KeyDecrypt verbatim with no sso fallback"
+            Err(WalletResolveError::WrongPassword),
+            "the driver surfaces the primary's WrongPassword verbatim with no sso fallback"
         );
     }
 }

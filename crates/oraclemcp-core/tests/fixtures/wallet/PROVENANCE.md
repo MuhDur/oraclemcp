@@ -17,14 +17,14 @@ it never regenerates them.
 | Directory                    | Files                          | Doctor posture (probed) |
 |------------------------------|--------------------------------|-------------------------|
 | `good_sso/`                  | `cwallet.sso`                  | `auto_login_usable` — "auto-login (cwallet.sso) usable" |
-| `undecryptable_with_sso/`    | `ewallet.pem` + `cwallet.sso`  | `ewallet_undecryptable_sso_fallthrough` — "ewallet undecryptable (KeyDecrypt) — would fall through to cwallet.sso" |
-| `undecryptable_without_sso/` | `ewallet.pem`                  | `wallet_load_would_fail` — "wallet load would fail: KeyDecrypt, no auto-login fallback" |
+| `undecryptable_with_sso/`    | `ewallet.pem` + `cwallet.sso`  | `ewallet_undecryptable_sso_fallthrough` — "ewallet undecryptable (WrongPassword) — would fall through to cwallet.sso" |
+| `undecryptable_without_sso/` | `ewallet.pem`                  | `wallet_load_would_fail` — "wallet load would fail: WrongPassword, no auto-login fallback" |
 | `expired_cert/`              | `ewallet.pem` (cert only)      | `primary_usable`, but the K1 cert-expiry probe escalates the TNS/wallet check to a WARN — the certificate has expired |
 | `legacy_3des_p12/`           | `ewallet.p12` (legacy 3DES)    | `primary_usable` — decrypts through the driver's `parse_ewallet_p12` |
 
 The `undecryptable_*` postures arise because the test probes the encrypted
 `ewallet.pem` with the **wrong** wallet password, so the driver's
-`parse_ewallet_pem` returns `WalletError::KeyDecrypt`.
+`parse_ewallet_pem` returns `WalletError::WrongPassword`.
 
 The `expired_cert/` fixture (K1; iec3.6.6) is a **cert-only** `ewallet.pem`
 (no private key, so no secret material) whose self-signed certificate was minted
@@ -48,7 +48,7 @@ openssl req -new -x509 -key tmp.key -out ewallet.pem -subj "$SUBJ" \
 
 * `ewallet.pem` encrypted-key password (correct): `oracle-test-wallet-16`.
 * The doctor/test probes with the WRONG password `WrongWalletPwZ9` to synthesize
-  the `KeyDecrypt` posture. (Both constants live in `doctor_wallet_posture.rs`.)
+  the `WrongPassword` posture. (Both constants live in `doctor_wallet_posture.rs`.)
 
 ## How the bytes were generated (OpenSSL 3.5.5)
 
@@ -66,7 +66,7 @@ openssl pkcs8 -topk8 -in server.key -out server_enc_pk8.key \
   -passout pass:oracle-test-wallet-16
 
 # ewallet.pem = leaf cert + ENCRYPTED PRIVATE KEY block. Probing it with a wrong
-# password fails PKCS#8 PBES2 padding -> WalletError::KeyDecrypt.
+# password fails PKCS#8 PBES2 padding -> WalletError::WrongPassword.
 cat server.pem server_enc_pk8.key > ewallet.pem
 ```
 

@@ -95,8 +95,8 @@ plsql-output = { version = "=0.7.0", default-features = false }
 # Train-0.12 development pins. These exact public sibling revisions keep the
 # unreleased driver and PL/SQL crates in sync until R.5 publishes their RCs.
 [patch.crates-io]
-oraclemcp-driver-cx = { git = "https://github.com/MuhDur/rust-oracledb", rev = "ab191a13a6c73b9db2f14d782b8c52b0c38c8b2f" }
-oraclemcp-driver-cx-protocol = { git = "https://github.com/MuhDur/rust-oracledb", rev = "ab191a13a6c73b9db2f14d782b8c52b0c38c8b2f" }
+oraclemcp-driver-cx = { git = "https://github.com/MuhDur/rust-oracledb", rev = "e308c463a3c27a5f01488472515e65ededc14ab9" }
+oraclemcp-driver-cx-protocol = { git = "https://github.com/MuhDur/rust-oracledb", rev = "e308c463a3c27a5f01488472515e65ededc14ab9" }
 plsql-core = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508" }
 plsql-engine = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508" }
 plsql-catalog = { git = "https://github.com/MuhDur/plsql-intelligence", rev = "7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508" }

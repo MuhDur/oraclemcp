@@ -1695,10 +1695,14 @@ pub enum DoctorWalletErrorKind {
     SsoNotEnabled,
     /// A recognized wallet file exists, but this build does not support that file format.
     UnsupportedFormat,
-    /// An encrypted `ewallet.pem`/`.p12` private key could not be decrypted
-    /// (wrong/missing wallet password, or an unsupported encryption scheme).
-    /// Surfaced by the offline active probe (B2.1).
+    /// An encrypted PEM key has malformed metadata or unsupported armor.
     KeyDecrypt,
+    /// The wallet password is incorrect or the encrypted data is damaged.
+    WrongPassword,
+    /// The wallet uses an unsupported password-based encryption algorithm.
+    UnsupportedPbe,
+    /// The driver reported a wallet error this doctor does not recognize.
+    Unknown,
     /// A PKCS#12 (`ewallet.p12`) container failed to parse or decrypt. Surfaced
     /// by the offline active probe (B2.1).
     Pkcs12,
@@ -1718,7 +1722,7 @@ pub enum DoctorWalletErrorKind {
 pub struct DoctorWalletDiagnostic {
     /// Stable wallet error kind.
     pub kind: DoctorWalletErrorKind,
-    /// Unsupported wallet format, when the driver reported one.
+    /// Wallet format associated with the error, when the driver reported one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
 }
@@ -1729,8 +1733,8 @@ pub struct DoctorWalletDiagnostic {
 /// driver's documented `load_wallet` precedence (`ewallet.pem` → password-bearing
 /// `ewallet.p12` → auto-login `cwallet.sso`) and its fallthrough-eligibility
 /// contract (a present-but-unusable primary wallet whose failure is
-/// `KeyDecrypt`/`Pkcs12`/`PasswordRequired`/`UnsupportedFormat` falls through to a
-/// **parseable** `cwallet.sso`). It never renders a wallet path, password, or key
+/// eligible for auto-login resolution falls through to a **parseable**
+/// `cwallet.sso`). It never renders a wallet path, password, or key
 /// material.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1793,19 +1797,19 @@ fn wallet_error_kind(
     match error {
         WalletError::FileMissing(_) => DoctorWalletErrorKind::FileMissing,
         WalletError::Io { .. } => DoctorWalletErrorKind::Io,
+        WalletError::NotRegularFile { .. } => DoctorWalletErrorKind::NotRegularFile,
         WalletError::Pem(_) => DoctorWalletErrorKind::Pem,
         WalletError::NoCertificates => DoctorWalletErrorKind::NoCertificates,
         WalletError::Sso(_) => DoctorWalletErrorKind::Sso,
         WalletError::SsoNotEnabled => DoctorWalletErrorKind::SsoNotEnabled,
         WalletError::Pkcs12(_) => DoctorWalletErrorKind::Pkcs12,
         WalletError::KeyDecrypt(_) => DoctorWalletErrorKind::KeyDecrypt,
+        WalletError::WrongPassword { .. } => DoctorWalletErrorKind::WrongPassword,
+        WalletError::UnsupportedPbe { .. } => DoctorWalletErrorKind::UnsupportedPbe,
         WalletError::PasswordRequired { .. } => DoctorWalletErrorKind::PasswordRequired,
         WalletError::UnsupportedFormat { .. } => DoctorWalletErrorKind::UnsupportedFormat,
         WalletError::TooLarge { .. } => DoctorWalletErrorKind::TooLarge,
-        // Forward-compat only. A future driver variant lands on Pem, which is
-        // wrong-but-safe; `wallet_error_kind_maps_every_pinned_driver_variant`
-        // is what keeps this arm from quietly absorbing a real one again.
-        _ => DoctorWalletErrorKind::Pem,
+        _ => DoctorWalletErrorKind::Unknown,
     }
 }
 
@@ -1834,6 +1838,8 @@ fn wallet_error_falls_through(kind: DoctorWalletErrorKind) -> bool {
     matches!(
         kind,
         DoctorWalletErrorKind::KeyDecrypt
+            | DoctorWalletErrorKind::WrongPassword
+            | DoctorWalletErrorKind::UnsupportedPbe
             | DoctorWalletErrorKind::Pkcs12
             | DoctorWalletErrorKind::PasswordRequired
             | DoctorWalletErrorKind::UnsupportedFormat
@@ -1852,6 +1858,9 @@ fn wallet_error_label(kind: DoctorWalletErrorKind) -> &'static str {
         DoctorWalletErrorKind::SsoNotEnabled => "SsoNotEnabled",
         DoctorWalletErrorKind::UnsupportedFormat => "UnsupportedFormat",
         DoctorWalletErrorKind::KeyDecrypt => "KeyDecrypt",
+        DoctorWalletErrorKind::WrongPassword => "WrongPassword",
+        DoctorWalletErrorKind::UnsupportedPbe => "UnsupportedPbe",
+        DoctorWalletErrorKind::Unknown => "Unknown",
         DoctorWalletErrorKind::Pkcs12 => "Pkcs12",
         DoctorWalletErrorKind::PasswordRequired => "PasswordRequired",
         DoctorWalletErrorKind::TooLarge => "TooLarge",
@@ -2093,6 +2102,23 @@ fn unsupported_wallet_format(error: &str) -> Option<String> {
 
 fn classify_wallet_error(error: &str) -> Option<DoctorWalletDiagnostic> {
     let lower = error.to_ascii_lowercase();
+    for form in ["ewallet.pem", "ewallet.p12", "cwallet.sso"] {
+        if let Some((_, detail)) = lower.rsplit_once(&format!("{form}: ")) {
+            let kind = if detail
+                .starts_with("incorrect wallet_password or damaged encrypted wallet data")
+            {
+                DoctorWalletErrorKind::WrongPassword
+            } else if detail.starts_with("unsupported wallet encryption oid ") {
+                DoctorWalletErrorKind::UnsupportedPbe
+            } else {
+                continue;
+            };
+            return Some(DoctorWalletDiagnostic {
+                kind,
+                format: Some(form.to_owned()),
+            });
+        }
+    }
     if !(lower.contains("wallet error:")
         || lower.contains("wallet file")
         || lower.contains("wallet pem")
@@ -2129,7 +2155,7 @@ fn classify_wallet_error(error: &str) -> Option<DoctorWalletDiagnostic> {
 fn wallet_connectivity_fix(wallet: &DoctorWalletDiagnostic) -> &'static str {
     match wallet.kind {
         DoctorWalletErrorKind::UnsupportedFormat => {
-            "convert the wallet to ewallet.pem; standalone ewallet.p12 is not supported by this thin build"
+            "use a supported ewallet.pem, PKCS#12 or auto-login wallet"
         }
         DoctorWalletErrorKind::SsoNotEnabled => {
             "convert the wallet to ewallet.pem; cwallet.sso parsing is experimental and not enabled in this build"
@@ -2157,6 +2183,15 @@ fn wallet_connectivity_fix(wallet: &DoctorWalletDiagnostic) -> &'static str {
         }
         DoctorWalletErrorKind::KeyDecrypt => {
             "supply the correct wallet_password_ref for the encrypted ewallet key, or re-export it as an unencrypted PKCS#8 ewallet.pem; a valid auto-login cwallet.sso would also let the loader fall through"
+        }
+        DoctorWalletErrorKind::WrongPassword => {
+            "verify wallet_password_ref resolves to the password for this wallet and check the wallet file for damage"
+        }
+        DoctorWalletErrorKind::UnsupportedPbe => {
+            "re-export the wallet with a supported encryption scheme such as PBES2/PBKDF2 with AES-CBC"
+        }
+        DoctorWalletErrorKind::Unknown => {
+            "check the driver's wallet error and the configured wallet location"
         }
         DoctorWalletErrorKind::Pkcs12 => {
             "regenerate ewallet.p12 with a supported PBES2/PBKDF2/AES-CBC cipher, or convert the wallet to ewallet.pem"
@@ -2282,6 +2317,8 @@ fn connectivity_failure_class(error: &str) -> ErrorClass {
             DoctorWalletErrorKind::UnsupportedFormat
             | DoctorWalletErrorKind::SsoNotEnabled
             | DoctorWalletErrorKind::KeyDecrypt
+            | DoctorWalletErrorKind::WrongPassword
+            | DoctorWalletErrorKind::UnsupportedPbe
             | DoctorWalletErrorKind::Pkcs12
             | DoctorWalletErrorKind::PasswordRequired
             | DoctorWalletErrorKind::TooLarge => ErrorClass::InvalidArguments,
@@ -2290,7 +2327,8 @@ fn connectivity_failure_class(error: &str) -> ErrorClass {
             | DoctorWalletErrorKind::NotRegularFile
             | DoctorWalletErrorKind::Pem
             | DoctorWalletErrorKind::NoCertificates
-            | DoctorWalletErrorKind::Sso => ErrorClass::ConnectionFailed,
+            | DoctorWalletErrorKind::Sso
+            | DoctorWalletErrorKind::Unknown => ErrorClass::ConnectionFailed,
         }
     } else if lower.contains("[fast-auth-not-advertised]")
         || lower.contains("[unsupported-wire-feature]")
@@ -5058,16 +5096,9 @@ mod tests {
         assert!(connectivity.detail.contains(crate::redacted::REDACTED));
     }
 
-    /// The comment above `wallet_error_kind` used to assert that every variant
-    /// the pinned driver can produce is mapped explicitly. It was not true:
-    /// `WalletError::TooLarge` fell into the `_` arm and was reported to the
-    /// operator as `Pem` — "regenerate ewallet.pem with valid PEM material" for
-    /// a wallet whose bytes were never parsed, because the image exceeded the
-    /// driver's 16 MiB fail-closed limit.
-    ///
-    /// This exhausts the driver enum instead of restating a list: the match is
-    /// written without a wildcard, so a variant added by a future pinned driver
-    /// fails to compile here rather than silently landing on `Pem` again.
+    /// Exercise every wallet error in the pinned driver. Keep the cases in sync
+    /// when refreshing the pin. An earlier mapping reported oversized wallets
+    /// as malformed PEM even though the reader refused them before parsing.
     #[test]
     fn wallet_error_kind_maps_every_pinned_driver_variant() {
         use oraclemcp_driver_cx_protocol::tls::wallet::WalletError;
@@ -5084,15 +5115,21 @@ mod tests {
                 WalletError::SsoNotEnabled => DoctorWalletErrorKind::SsoNotEnabled,
                 WalletError::Pkcs12(_) => DoctorWalletErrorKind::Pkcs12,
                 WalletError::KeyDecrypt(_) => DoctorWalletErrorKind::KeyDecrypt,
+                WalletError::WrongPassword { .. } => DoctorWalletErrorKind::WrongPassword,
+                WalletError::UnsupportedPbe { .. } => DoctorWalletErrorKind::UnsupportedPbe,
                 WalletError::PasswordRequired { .. } => DoctorWalletErrorKind::PasswordRequired,
                 WalletError::UnsupportedFormat { .. } => DoctorWalletErrorKind::UnsupportedFormat,
-                // Deliberately NO wildcard: see the doc comment.
                 other => panic!("unmapped pinned-driver wallet variant: {other}"),
             }
         }
 
         let cases = [
             WalletError::FileMissing("/w".to_owned()),
+            WalletError::Io {
+                path: "/w".into(),
+                source: std::io::ErrorKind::PermissionDenied.into(),
+            },
+            WalletError::NotRegularFile { path: "/w".into() },
             WalletError::TooLarge {
                 maximum_bytes: 16 * 1024 * 1024,
             },
@@ -5102,6 +5139,13 @@ mod tests {
             WalletError::SsoNotEnabled,
             WalletError::Pkcs12("bad".to_owned()),
             WalletError::KeyDecrypt("bad".to_owned()),
+            WalletError::WrongPassword {
+                form: "ewallet.pem",
+            },
+            WalletError::UnsupportedPbe {
+                form: "ewallet.p12",
+                oid: "1.2.840.113549.1.12.1.6".into(),
+            },
             WalletError::PasswordRequired { format: "p12" },
             WalletError::UnsupportedFormat { format: "p12" },
         ];
@@ -5128,6 +5172,73 @@ mod tests {
         assert_eq!(
             wallet_error_label(DoctorWalletErrorKind::TooLarge),
             "TooLarge"
+        );
+    }
+
+    #[test]
+    fn wallet_wrong_password_reaches_doctor() {
+        use oraclemcp_driver_cx_protocol::tls::wallet::WalletError;
+        let err = WalletError::WrongPassword {
+            form: "ewallet.pem",
+        };
+        assert_wallet_encryption_diagnostic(
+            err,
+            DoctorWalletErrorKind::WrongPassword,
+            "ewallet.pem",
+            "wallet_password_ref",
+        );
+    }
+
+    #[test]
+    fn wallet_unsupported_pbe_reaches_doctor() {
+        use oraclemcp_driver_cx_protocol::tls::wallet::WalletError;
+        let err = WalletError::UnsupportedPbe {
+            form: "ewallet.p12",
+            oid: "1.2.840.113549.1.12.1.6".into(),
+        };
+        assert_wallet_encryption_diagnostic(
+            err,
+            DoctorWalletErrorKind::UnsupportedPbe,
+            "ewallet.p12",
+            "PBES2",
+        );
+    }
+
+    fn assert_wallet_encryption_diagnostic(
+        err: oraclemcp_driver_cx_protocol::tls::wallet::WalletError,
+        kind: DoctorWalletErrorKind,
+        form: &str,
+        remedy: &str,
+    ) {
+        assert_eq!(wallet_error_kind(&err), kind);
+        assert!(wallet_error_falls_through(kind));
+        let report = doctor(&DoctorContext {
+            connection_error: Some(format!("wallet error: {err}")),
+            ..DoctorContext::default()
+        });
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.id == 3)
+            .expect("connectivity check");
+        assert_eq!(check.status, CheckStatus::Fail);
+        assert_eq!(
+            check.failure_class,
+            Some(oraclemcp_error::ErrorClass::InvalidArguments)
+        );
+        assert_eq!(
+            check.wallet_error,
+            Some(DoctorWalletDiagnostic {
+                kind,
+                format: Some(form.to_owned())
+            })
+        );
+        assert!(
+            check
+                .fix
+                .as_deref()
+                .expect("wallet remediation")
+                .contains(remedy)
         );
     }
 

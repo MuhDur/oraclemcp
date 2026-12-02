@@ -6176,6 +6176,8 @@ pub oraclemcp_db::WalletResolveError::Pkcs12
 pub oraclemcp_db::WalletResolveError::Sso
 pub oraclemcp_db::WalletResolveError::SsoNotEnabled
 pub oraclemcp_db::WalletResolveError::UnsupportedFormat
+pub oraclemcp_db::WalletResolveError::UnsupportedPbe
+pub oraclemcp_db::WalletResolveError::WrongPassword
 impl core::clone::Clone for oraclemcp_db::WalletResolveError
 pub fn oraclemcp_db::WalletResolveError::clone(&self) -> oraclemcp_db::WalletResolveError
 impl core::cmp::Eq for oraclemcp_db::WalletResolveError

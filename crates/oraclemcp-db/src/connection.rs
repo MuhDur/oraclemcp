@@ -562,9 +562,12 @@ pub enum WalletResolveError {
     SsoNotEnabled,
     /// A PKCS#12 (`ewallet.p12`) container failed to parse or decrypt.
     Pkcs12,
-    /// An encrypted private key could not be decrypted (wrong/missing password
-    /// or unsupported scheme).
+    /// An encrypted PEM key has malformed metadata or unsupported armor.
     KeyDecrypt,
+    /// The wallet password is incorrect or the encrypted data is damaged.
+    WrongPassword,
+    /// The wallet uses an unsupported password-based encryption algorithm.
+    UnsupportedPbe,
     /// The wallet requires a password that was not supplied.
     PasswordRequired,
     /// A recognized wallet file used an unsupported format.
@@ -611,6 +614,8 @@ pub fn resolve_wallet_choice(
             WalletError::SsoNotEnabled => WalletResolveError::SsoNotEnabled,
             WalletError::Pkcs12(_) => WalletResolveError::Pkcs12,
             WalletError::KeyDecrypt(_) => WalletResolveError::KeyDecrypt,
+            WalletError::WrongPassword { .. } => WalletResolveError::WrongPassword,
+            WalletError::UnsupportedPbe { .. } => WalletResolveError::UnsupportedPbe,
             WalletError::PasswordRequired { .. } => WalletResolveError::PasswordRequired,
             WalletError::UnsupportedFormat { .. } => WalletResolveError::UnsupportedFormat,
             // The driver's `WalletError` is `#[non_exhaustive]`.

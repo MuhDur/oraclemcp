@@ -7,7 +7,7 @@
 //!
 //! * `good_sso/` — a parseable auto-login `cwallet.sso`.
 //! * `undecryptable_with_sso/` — an encrypted `ewallet.pem` (probed with the
-//!   WRONG password ⇒ `KeyDecrypt`) + a parseable `cwallet.sso` fallback.
+//!   WRONG password ⇒ `WrongPassword`) + a parseable `cwallet.sso` fallback.
 //! * `undecryptable_without_sso/` — the same encrypted `ewallet.pem`, no
 //!   `cwallet.sso`.
 
@@ -31,10 +31,10 @@ use tempfile::tempdir;
 
 /// The password the committed encrypted `ewallet.pem` fixtures were sealed with
 /// (see PROVENANCE). The probe below deliberately uses the WRONG password to
-/// synthesize the `KeyDecrypt` undecryptable posture.
+/// synthesize the `WrongPassword` undecryptable posture.
 const FIXTURE_RIGHT_PASSWORD: &str = "oracle-test-wallet-16";
 /// A deliberately wrong wallet password: decrypting the committed encrypted
-/// `ewallet.pem` with it fails PKCS#8 PBES2 padding ⇒ `WalletError::KeyDecrypt`.
+/// `ewallet.pem` with it fails PKCS#8 PBES2 padding ⇒ `WalletError::WrongPassword`.
 const WRONG_WALLET_PASSWORD: &str = "WrongWalletPwZ9";
 
 fn wallet_fixture_dir(scenario: &str) -> PathBuf {
@@ -73,8 +73,8 @@ fn c1_cases() -> Vec<Case> {
         Case {
             scenario: "undecryptable_with_sso",
             posture: DoctorWalletPosture::EwalletUndecryptableSsoFallthrough,
-            summary: "ewallet undecryptable (KeyDecrypt) — would fall through to cwallet.sso",
-            error_kind: Some(DoctorWalletErrorKind::KeyDecrypt),
+            summary: "ewallet undecryptable (WrongPassword) — would fall through to cwallet.sso",
+            error_kind: Some(DoctorWalletErrorKind::WrongPassword),
             fallthrough: true,
             usable_file: Some("cwallet.sso"),
             failed_file: Some("ewallet.pem"),
@@ -83,8 +83,8 @@ fn c1_cases() -> Vec<Case> {
         Case {
             scenario: "undecryptable_without_sso",
             posture: DoctorWalletPosture::WalletLoadWouldFail,
-            summary: "wallet load would fail: KeyDecrypt, no auto-login fallback",
-            error_kind: Some(DoctorWalletErrorKind::KeyDecrypt),
+            summary: "wallet load would fail: WrongPassword, no auto-login fallback",
+            error_kind: Some(DoctorWalletErrorKind::WrongPassword),
             fallthrough: false,
             usable_file: None,
             failed_file: Some("ewallet.pem"),
