@@ -1245,6 +1245,41 @@ async fn guard_native_activation(
 }
 
 #[cfg(feature = "plsql-intelligence")]
+fn verify_native_apply_refusal(
+    case: &str,
+    error: &ErrorEnvelope,
+    candidate_calls: usize,
+) -> Result<(), String> {
+    if candidate_calls != 0 {
+        return Err(format!(
+            "{case}: expected zero candidate calls, observed {candidate_calls}"
+        ));
+    }
+    if case == "same_sid" {
+        if !error
+            .message
+            .contains("fresh DDL session identity is unproven")
+        {
+            return Err(format!("same SID identity boundary missing: {error:?}"));
+        }
+    } else {
+        let expected = CustomToolQuarantine {
+            reason: ClosureDriftReason::Stale,
+            component: ClosureComponent::ExecutionPlan,
+        };
+        if error.error_class != ErrorClass::CustomToolQuarantined
+            || error.custom_tool_quarantine != Some(expected)
+            || error.statement_outcome != Some(StatementOutcome::NotStarted)
+        {
+            return Err(format!(
+                "{case}: wrong post-consumption quarantine: {error:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "plsql-intelligence")]
 fn run_native_package_guard_case(case: &str) {
     use oraclemcp_audit::{MemoryAuditSink, SigningKey};
     use oraclemcp_db::{OracleConnectOptions, RustOracleConnection};
@@ -1307,10 +1342,7 @@ fn run_native_package_guard_case(case: &str) {
             let mut apply=request;apply["confirm"]=json!(token);
             let ctx=package_guard_test_context(&dispatcher,&state,&cx,&binding,&subject);
             let error=Box::pin(dispatcher.execute_package_call(ctx,&plan,&apply,state.profile_generation.as_ref(),&Default::default())).await.err().ok_or("unsafe apply reached success")?;
-            if case=="same_sid"{
-                if !error.message.contains("fresh DDL session identity is unproven"){return Err(format!("same SID identity boundary missing: {error:?}"));}
-            }else if error.error_class!=ErrorClass::RepreviewRequired{return Err(format!("post-consume drift was not refused: {error:?}"));}
-            if candidates.load(Ordering::SeqCst)!=0{return Err("candidate reached wire after proof/identity failure".into());}
+            verify_native_apply_refusal(case, &error, candidates.load(Ordering::SeqCst))?;
             let _=close_conn_cleanup(&cx,state.conn.as_ref()).await;
             Ok(())
         }).await;
