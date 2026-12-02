@@ -485,6 +485,17 @@ fn edition_flip_refuses_an_initialized_agent_session_on_both_operator_routes() {
                 request.headers.push(("cookie".into(), cookie.into()));
                 request
             },
+            {
+                let mut request = authenticated_edition_post(path, &body);
+                request
+                    .headers
+                    .push(("cookie".into(), "preferences=compact".into()));
+                request.headers.push((
+                    "cookie".into(),
+                    format!("{STATEFUL_SESSION_COOKIE}=test-marker"),
+                ));
+                request
+            },
         ] {
             let refused = handle_http_request(&server, &cfg, request);
             assert_eq!(refused.status, 403);
@@ -568,6 +579,27 @@ fn dashboard_edition_flip_requires_decisive_binding_and_current_opt_in() {
         let approved = handle_http_request(&server, &cfg, paired_dashboard_json_post(&auth, path, &draft));
         assert_eq!(approved.status, 200);
         let token = response_json(&approved)["data"]["confirmation"].as_str().unwrap().to_owned();
+        let scope = response_json(&approved);
+        assert_eq!(scope["data"].get("lane_id"), Some(&serde_json::Value::Null));
+        assert_eq!(scope["data"].get("lane_generation"), Some(&serde_json::Value::Null));
+        let before = calls.load(AtomicOrdering::SeqCst);
+        for confirm in [None, Some(&token)] {
+            for coordinates in [
+                serde_json::json!({"lane_id": "unused"}),
+                serde_json::json!({"lane_generation": 1}),
+                serde_json::json!({"lane_id": "unused", "lane_generation": 1}),
+            ] {
+                let mut body = coordinates;
+                body["proposal_id"] = draft["proposal_id"].clone();
+                if let Some(confirm) = confirm {
+                    body["confirm"] = serde_json::json!(confirm);
+                }
+                let response = handle_http_request(&server, &cfg, paired_dashboard_json_post(&auth, path, &body));
+                assert_eq!(response.status, 400);
+                assert_eq!(response_json(&response)["data"]["error"], "stateless_edition_lane");
+            }
+        }
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), before);
         producer.0.lock().unwrap().decisive.action_fields.insert(manifest, oraclemcp_guard::FieldStatus::Computed { value: [99; 32] });
         let apply = serde_json::json!({"proposal_id": reviewed.proposal_id, "confirm": token});
         let before_drift = calls.load(AtomicOrdering::SeqCst);

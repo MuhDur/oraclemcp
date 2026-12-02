@@ -851,6 +851,16 @@ fn stateful_session_cookie(request: &HttpRequest) -> Option<&str> {
         .and_then(|cookie| cookie_value(cookie, STATEFUL_SESSION_COOKIE))
 }
 
+// Edition operator routes reject the presence of agent credentials, even when
+// an intermediary split Cookie into multiple fields.
+fn carries_mcp_session(request: &HttpRequest) -> bool {
+    request.header("mcp-session-id").is_some()
+        || request.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("cookie")
+                && cookie_value(value, STATEFUL_SESSION_COOKIE).is_some()
+        })
+}
+
 fn cookie_value<'a>(cookie: &'a str, name: &str) -> Option<&'a str> {
     cookie.split(';').find_map(|part| {
         let (candidate, value) = part.trim().split_once('=')?;
@@ -1138,7 +1148,7 @@ fn handle_http_exchange(
                 operator_route,
                 OperatorRouteKind::EditionProposalsMerge
                     | OperatorRouteKind::EditionProposalsRollback
-            ) && (stateful_session_id(&request, true).is_some()
+            ) && (carries_mcp_session(&request)
                 || (principal_key.is_none() && config.dashboard_auth.is_none()))
             {
                 return HttpExchange::Buffered(operator_authority_required_response());

@@ -1907,6 +1907,14 @@ fn handle_operator_edition_default_flip(
             );
         }
     };
+    if !context.config.stateful && (apply.lane_id.is_some() || apply.lane_generation.is_some()) {
+        return operator_json_response(
+            400,
+            &context.original_request.path,
+            json!({"source": "edition_proposals", "error": "stateless_edition_lane",
+                "message": "omit lane_id and lane_generation on a stateless edition request"}),
+        );
+    }
     let proposal = match store.edition_proposal(&apply.proposal_id) {
         Ok(proposal) => proposal,
         Err(error) => {
@@ -2024,7 +2032,7 @@ fn handle_operator_edition_default_flip(
     };
     let facts = EditionConfirmationFacts {
         lane_id: binding.as_ref().map(|lane| lane.lane_id.as_str()),
-        lane_generation: apply.lane_generation,
+        lane_generation: binding.as_ref().map(|lane| lane.generation),
         binding: &current,
     };
     let target_edition = match flip {
@@ -2045,8 +2053,8 @@ fn handle_operator_edition_default_flip(
                     "source": "edition_proposals", "status": "preview",
                     "action": flip.action(), "proposal_id": proposal.proposal_id,
                     "target_edition": target_edition,
-                    "lane_id": apply.lane_id.as_deref(),
-                    "lane_generation": apply.lane_generation,
+                    "lane_id": binding.as_ref().map(|lane| &lane.lane_id),
+                    "lane_generation": binding.as_ref().map(|lane| lane.generation),
                     "confirmation": preview.token, "sql_sha256": preview.sql_sha256,
                     "required_level": OperatingLevel::Admin,
                 }),
