@@ -1958,6 +1958,7 @@ fn profile_hot_reload_compatible(before: &ConnectionProfile, after: &ConnectionP
         && before.session_release_statements == after.session_release_statements
         && before.logoff_statements == after.logoff_statements
         && before.call_timeout_seconds == after.call_timeout_seconds
+        && before.impact_dependency_timeout_ms == after.impact_dependency_timeout_ms
         && before.max_query_cost == after.max_query_cost
         && before.cumulative_query_cost_budget == after.cumulative_query_cost_budget
         && before.connect_timeout_seconds == after.connect_timeout_seconds
@@ -4069,6 +4070,11 @@ trusted_policy_functions = ['APP.FN', 'APP.PKG.FN', '"Mixed.Owner"."Policy Funct
                 "call_timeout_seconds",
                 |_| {},
                 |p| p.call_timeout_seconds = Some(7),
+            ),
+            (
+                "impact_dependency_timeout_ms",
+                |_| {},
+                |p| p.impact_dependency_timeout_ms = std::num::NonZeroU16::new(5),
             ),
             ("max_query_cost", |_| {}, |p| p.max_query_cost = Some(42)),
             (

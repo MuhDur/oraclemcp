@@ -823,6 +823,10 @@ pub struct ConnectionProfile {
     /// Operator-owned statements run immediately before logical Oracle logoff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logoff_statements: Option<Vec<String>>,
+    /// Optional DDL impact dependency-read deadline in milliseconds. The request deadline
+    /// and the default field ceiling of 30 seconds still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact_dependency_timeout_ms: Option<std::num::NonZeroU16>,
     /// Optional per-round-trip Oracle call timeout, in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_timeout_seconds: Option<u64>,
@@ -1007,6 +1011,10 @@ impl std::fmt::Debug for ConnectionProfile {
                 &session_release_statement_count,
             )
             .field("logoff_statement_count", &logoff_statement_count)
+            .field(
+                "impact_dependency_timeout_ms",
+                &self.impact_dependency_timeout_ms,
+            )
             .field("call_timeout_seconds", &self.call_timeout_seconds)
             .field("max_query_cost", &self.max_query_cost)
             .field(
@@ -1265,6 +1273,7 @@ impl ConnectionProfile {
             session_release_statements,
             logoff_statements,
             call_timeout_seconds,
+            impact_dependency_timeout_ms,
             max_query_cost,
             cumulative_query_cost_budget,
             connect_timeout_seconds,
@@ -1548,6 +1557,7 @@ mod tests {
             session_release_statements: None,
             logoff_statements: None,
             call_timeout_seconds: None,
+            impact_dependency_timeout_ms: None,
             max_query_cost: None,
             cumulative_query_cost_budget: None,
             connect_timeout_seconds: None,
@@ -2451,6 +2461,7 @@ mod tests {
         base.connect_string = Some("host:1521/svc".to_owned());
         base.max_level = Some(OperatingLevel::ReadWrite);
         base.call_timeout_seconds = Some(30);
+        base.impact_dependency_timeout_ms = std::num::NonZeroU16::new(250);
         base.max_query_cost = Some(1_000);
         base.cumulative_query_cost_budget = Some(CumulativeQueryCostBudgetConfig {
             max_cost: 5_000,
@@ -2465,6 +2476,7 @@ mod tests {
         assert_eq!(dev.connect_string.as_deref(), Some("host:1521/svc"));
         assert_eq!(dev.max_level(), OperatingLevel::ReadWrite);
         assert_eq!(dev.call_timeout_seconds, Some(30));
+        assert_eq!(dev.impact_dependency_timeout_ms.map(|n| n.get()), Some(250));
         assert_eq!(dev.max_query_cost, Some(1_000));
         assert_eq!(
             dev.cumulative_query_cost_budget,
@@ -3097,6 +3109,26 @@ mod tests {
     // ------------------------------------------------------------------
     // #48 / 6si2: config-load refusal + ceiling-merge properties.
     // ------------------------------------------------------------------
+
+    #[test]
+    fn dependency_deadline_requires_a_positive_bounded_number_of_milliseconds() {
+        for (ms, valid) in [
+            (-1, false),
+            (0, false),
+            (1, true),
+            (65_535, true),
+            (65_536, false),
+        ] {
+            let input = format!(
+                "[[profiles]]\nname='ddl'\nconnect_string='localhost/test'\nimpact_dependency_timeout_ms={ms}"
+            );
+            assert_eq!(
+                crate::OracleMcpConfig::from_toml_str(&input).is_ok(),
+                valid,
+                "{ms}"
+            );
+        }
+    }
 
     /// Every operating level, as a proptest strategy.
     fn any_level() -> impl Strategy<Value = OperatingLevel> {

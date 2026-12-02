@@ -54,6 +54,8 @@ credential_ref = "env:ORACLE_SALES_RO_PASSWORD"
 # logoff_statements = ["BEGIN NULL; END;"]
 # Per-round-trip Oracle call timeout, in seconds (default 30 when omitted).
 # call_timeout_seconds = 30
+# Maximum time in milliseconds to read DDL impact dependencies, capped by the remaining request budget and 30 seconds.
+# impact_dependency_timeout_ms = 1000
 # Per-query cooperative cost ceiling for oracle_query; per-call overrides may only lower it.
 # max_query_cost = 100000
 # Oracle Net transport connect timeout, in seconds (default: the thin driver's 20s).
@@ -171,6 +173,8 @@ credential_ref = "env:ORACLE_PRIMARY_TCPS_PASSWORD"
 # logoff_statements = ["BEGIN NULL; END;"]
 # Per-round-trip Oracle call timeout, in seconds (default 30 when omitted).
 # call_timeout_seconds = 30
+# Maximum time in milliseconds to read DDL impact dependencies, capped by the remaining request budget and 30 seconds.
+# impact_dependency_timeout_ms = 1000
 # Per-query cooperative cost ceiling for oracle_query; per-call overrides may only lower it.
 # max_query_cost = 100000
 # Oracle Net transport connect timeout, in seconds (default: the thin driver's 20s).

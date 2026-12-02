@@ -104,6 +104,7 @@ static DOCS: &[ConfigFieldDoc] = &[
     doc!("profiles.session_release_statements", "array of string", "none", true, false, "2", "Operator-authored cleanup before a pooled session returns to idle reuse."),
     doc!("profiles.logoff_statements", "array of string", "none", true, false, "2", "Operator-authored cleanup before logical Oracle logoff."),
     doc!("profiles.call_timeout_seconds", "integer", "30", true, false, "1", "Oracle call timeout and total request-budget ceiling, in seconds."),
+    doc!("profiles.impact_dependency_timeout_ms", "integer", "request budget (up to 30s)", true, false, "2", "Maximum time in milliseconds to read DDL impact dependencies, capped by the remaining request budget and 30 seconds."),
     doc!("profiles.max_query_cost", "integer", "none", true, false, "2", "Arc G: per-query optimizer-cost ceiling for oracle_query; can only lower the effective ceiling."),
     doc!("profiles.cumulative_query_cost_budget.max_cost", "integer", "required", true, false, "2", "Arc G: total estimated optimizer cost a principal may consume per window."),
     doc!("profiles.cumulative_query_cost_budget.window_seconds", "integer", "required", true, false, "2", "Arc G: duration of one cumulative-cost accounting window, in seconds."),
@@ -233,6 +234,7 @@ mod tests {
             ]),
             logoff_statements: Some(vec!["ALTER SESSION SET CURRENT_SCHEMA=SYS".to_owned()]),
             call_timeout_seconds: Some(30),
+            impact_dependency_timeout_ms: std::num::NonZeroU16::new(1000),
             max_query_cost: Some(1000),
             cumulative_query_cost_budget: Some(CumulativeQueryCostBudgetConfig {
                 max_cost: 100_000,

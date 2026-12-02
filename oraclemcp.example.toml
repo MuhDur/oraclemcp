@@ -446,6 +446,7 @@ default_level = "READ_ONLY"
 # | `profiles.session_release_statements` | array of string | none | yes | no | 2 | Operator-authored cleanup before a pooled session returns to idle reuse. |
 # | `profiles.logoff_statements` | array of string | none | yes | no | 2 | Operator-authored cleanup before logical Oracle logoff. |
 # | `profiles.call_timeout_seconds` | integer | 30 | yes | no | 1 | Oracle call timeout and total request-budget ceiling, in seconds. |
+# | `profiles.impact_dependency_timeout_ms` | integer | request budget (up to 30s) | yes | no | 2 | Maximum time in milliseconds to read DDL impact dependencies, capped by the remaining request budget and 30 seconds. |
 # | `profiles.max_query_cost` | integer | none | yes | no | 2 | Arc G: per-query optimizer-cost ceiling for oracle_query; can only lower the effective ceiling. |
 # | `profiles.cumulative_query_cost_budget.max_cost` | integer | required | yes | no | 2 | Arc G: total estimated optimizer cost a principal may consume per window. |
 # | `profiles.cumulative_query_cost_budget.window_seconds` | integer | required | yes | no | 2 | Arc G: duration of one cumulative-cost accounting window, in seconds. |

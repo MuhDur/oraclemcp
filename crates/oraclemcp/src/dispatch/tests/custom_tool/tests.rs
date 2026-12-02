@@ -824,6 +824,7 @@ pub(super) fn package_guard_test_context<'a>(
         profile_classifier: &state.profile_classifier,
         cx,
         conn: state.conn.as_ref(),
+        profile_generation: state.profile_generation.as_ref(),
         read_only_backstop: &state.read_only_backstop,
         checkpoints: &state.checkpoints,
         request_budget: RequestBudget::from_profile(cx.now(), None),

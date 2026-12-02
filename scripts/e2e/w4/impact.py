@@ -653,12 +653,11 @@ def supplemental_cases():
     setup = [f"CREATE VIEW {root} AS SELECT ID FROM {PARENT}"]
     for i in range(20):
         setup.append(f"CREATE VIEW {OWNER}.W14_TO{i}_{STAMP} AS SELECT ID FROM {root}")
-    sql = f"ALTER /* {TAG}{STAMP}_TIMEOUT {' ' * 256} */ VIEW {root} COMPILE"
+    sql = f"ALTER /* {TAG}{STAMP}_TIMEOUT */ VIEW {root} COMPILE"
     yield scenario("decisive_timeout_ddl_refused", "oracle_preview_sql", "DDL",
-                   {"sql": sql, "timeout_seconds": 1},
+                   {"sql": sql, "timeout_seconds": 30},
                    {"error_class": "IMPACT_DECISIVE_UNAVAILABLE", "statement_outcome": "not_started",
                     "impact_decisive": {"field": "dependents", "reason": "timeout"}},
-                   profile_variant="impact_timeout",
                    setup=[{"sql": statement} for statement in setup],
                    db_reread=[{"sql": f"SELECT STATUS FROM SYS.ALL_OBJECTS WHERE OWNER='{OWNER}' "
                                       f"AND OBJECT_NAME='W14_TO_{STAMP}' AND OBJECT_TYPE='VIEW'", "rows": [["VALID"]]}])

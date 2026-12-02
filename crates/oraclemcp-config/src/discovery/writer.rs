@@ -215,6 +215,7 @@ fn render_profile_block(synth_profile: &SynthesizedProfile) -> String {
                 push_commented_scalar(&mut scalars, fd, "[\"BEGIN NULL; END;\"]");
             }
             "call_timeout_seconds" => push_commented_scalar(&mut scalars, fd, "30"),
+            "impact_dependency_timeout_ms" => push_commented_scalar(&mut scalars, fd, "1000"),
             "max_query_cost" => push_commented_scalar(&mut scalars, fd, "100000"),
             "connect_timeout_seconds" => push_commented_scalar(&mut scalars, fd, "20"),
             "inactivity_timeout_seconds" => push_commented_scalar(&mut scalars, fd, "300"),

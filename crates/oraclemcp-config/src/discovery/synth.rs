@@ -242,6 +242,7 @@ pub fn synthesize_profiles(
             session_release_statements: None,
             logoff_statements: None,
             call_timeout_seconds: None,
+            impact_dependency_timeout_ms: None,
             max_query_cost: None,
             cumulative_query_cost_budget: None,
             connect_timeout_seconds: None,

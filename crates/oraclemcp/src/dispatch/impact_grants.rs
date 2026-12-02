@@ -2041,6 +2041,22 @@ impl BoundImpact {
     }
 }
 
+pub(super) fn dependency_read_budget(
+    lease: Option<&ProfileGenerationLease>,
+    request: &RequestBudget,
+    now: Time,
+) -> Duration {
+    let field_limit = lease
+        .and_then(|lease| lease.config()?.profile(lease.profile()))
+        .and_then(|profile| profile.impact_dependency_timeout_ms)
+        .map_or(DEFAULT_REQUEST_TIMEOUT, |ms| {
+            Duration::from_millis(u64::from(ms.get())).min(DEFAULT_REQUEST_TIMEOUT)
+        });
+    request.deadline().map_or(field_limit, |deadline| {
+        Duration::from_nanos(deadline.duration_since(now)).min(field_limit)
+    })
+}
+
 impl<'a> DbToolCtx<'a> {
     pub(super) fn fact_probe(&self) -> FactProbeContext<'a> {
         FactProbeContext {
@@ -2057,12 +2073,10 @@ impl<'a> DbToolCtx<'a> {
             is_preview: false,
             require_impact: false,
             named_target: None,
-            dependency_budget: self.request_budget.deadline().map_or(
-                DEFAULT_REQUEST_TIMEOUT,
-                |deadline| {
-                    Duration::from_nanos(deadline.duration_since(self.cx.now()))
-                        .min(DEFAULT_REQUEST_TIMEOUT)
-                },
+            dependency_budget: dependency_read_budget(
+                self.profile_generation,
+                &self.request_budget,
+                self.cx.now(),
             ),
         }
     }

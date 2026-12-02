@@ -158,6 +158,11 @@ pub const CONNECTION_PROFILE_FIELD_DISPOSITIONS: &[FieldDisposition] = &[
         help: "Per-round-trip Oracle call timeout, in seconds (default 30 when omitted).",
     },
     FieldDisposition {
+        field: "impact_dependency_timeout_ms",
+        disposition: Disposition::Commented,
+        help: "Maximum time in milliseconds to read DDL impact dependencies, capped by the remaining request budget and 30 seconds.",
+    },
+    FieldDisposition {
         field: "max_query_cost",
         disposition: Disposition::Commented,
         help: "Per-query cooperative cost ceiling for oracle_query; per-call overrides may only lower it.",
@@ -387,6 +392,7 @@ mod tests {
             session_release_statements: Some(vec!["BEGIN NULL; END;".to_owned()]),
             logoff_statements: Some(vec!["BEGIN NULL; END;".to_owned()]),
             call_timeout_seconds: Some(30),
+            impact_dependency_timeout_ms: std::num::NonZeroU16::new(1000),
             max_query_cost: Some(1_000),
             cumulative_query_cost_budget: Some(CumulativeQueryCostBudgetConfig {
                 max_cost: 5_000,
@@ -464,8 +470,8 @@ mod tests {
         // Diagnostics Pack licensing is a separate explicit opt-in.
         assert_eq!(
             CONNECTION_PROFILE_FIELD_DISPOSITIONS.len(),
-            45,
-            "ConnectionProfile has 45 serde fields"
+            46,
+            "ConnectionProfile has 46 serde fields"
         );
     }
 

@@ -65,7 +65,8 @@ FLASHBACK_OWNER_PROFILES = {
 PROFILE_VARIANTS = {"masked", "synthetic_raw", "synthetic_owner", "synthetic_owner_rw", "synthetic_owner_compile", "synthetic_cross_rw",
                     "synthetic_cross_rw_no_dictionary", "synthetic_cross_rw_strict", "synthetic_cross_security",
                     "synthetic_cross_security_strict", "protected", "capped_rw", "synthetic_licensed",
-                    "trusted_views", "short_admin", "synthetic_owner_short", "impact_timeout"}
+                    "trusted_views", "short_admin", "synthetic_owner_short"}
+DEPENDENCY_TIMEOUT_CASE = "w4_impact_decisive_timeout_ddl_refused"
 LEVELS = ("READ_ONLY", "READ_WRITE", "DDL", "ADMIN")
 # A multi-step case captures structured values from one step and feeds them
 # to later ones (a confirmation token from a preview, for example).
@@ -748,10 +749,10 @@ def validate_case(case, filename):
     if case.get("profile_variant") in {"synthetic_raw", "synthetic_owner", "synthetic_owner_short"}:
         require(case["level"] == "READ_ONLY" and case.get("setup_phase") == "before_server",
                 "synthetic fixture profiles require precreated READ_ONLY fixtures")
-    if case["case_id"] == "w4_impact_decisive_timeout_ddl_refused" or case.get("profile_variant") == "impact_timeout":
-        require(case.get("profile_variant") == "impact_timeout" and case["level"] == "DDL"
-                and case["case_id"] == "w4_impact_decisive_timeout_ddl_refused",
-                "the dependency timeout needs its own DDL lane")
+    if case["case_id"] == DEPENDENCY_TIMEOUT_CASE:
+        require(case.get("profile_variant", "masked") == "masked" and case["level"] == "DDL"
+                and case["tool"] == "oracle_preview_sql" and case["call"]["arguments"].get("timeout_seconds") == 30,
+                "the dependency timeout needs the existing DDL lane with a separate 30-second request budget")
     if "runtime_timeout_probe" in case:
         require(case["runtime_timeout_probe"] is True
                 and case["case_id"] == "w4_runtime_issue48_timeout_zero_refused_and_long_read_cut_at_2s"
@@ -1658,7 +1659,9 @@ def pick_port():
 
 def write_lab_config(path, lane, dsn, port, owner=None, cross=None,
                      metadata_pool=False, metadata_read_only_transaction=None,
-                     diagnostics_pack_licensed=False):
+                     diagnostics_pack_licensed=False, impact_dependency_timeout_ms=None):
+    dependency_limit = ("" if impact_dependency_timeout_ms is None
+                        else f"impact_dependency_timeout_ms = {impact_dependency_timeout_ms}\n")
     audience = f"http://127.0.0.1:{port}/mcp"
     content = f'''schema_version = 2
 default_profile = "{lane}"
@@ -1673,7 +1676,7 @@ hs256_secret_ref = "env:W4_OAUTH_SECRET"
 [[profiles]]
 name = "{lane}"
 description = "synthetic W4 disposable lab lane"
-connect_string = "{dsn}"
+{dependency_limit}connect_string = "{dsn}"
 username = "system"
 credential_ref = "env:W4_DB_PASSWORD"
 max_level = "ADMIN"
@@ -1739,14 +1742,6 @@ max_level = "ADMIN"
 default_level = "READ_ONLY"
 call_timeout_seconds = 2
 
-[[profiles]]
-name = "{lane}_impact_timeout"
-description = "W14 dependency observation deadline on a dedicated DDL lane"
-connect_string = "{dsn}"
-username = "system"
-credential_ref = "env:W4_DB_PASSWORD"
-max_level = "DDL"
-default_level = "READ_ONLY"
 '''
     if owner is not None:
         require(re.fullmatch(r"W4O_W4[0-9]{4}[A-F0-9]{6}", owner) is not None,
@@ -4551,11 +4546,11 @@ def _run_lane(args, output):
                         # The disposable owner needs the same FGA catalog proof
                         # that every served relation read requires.
                         connection.cursor().execute(f"GRANT SELECT ANY DICTIONARY TO {owner}")
-                    write_lab_config(work / "profiles.toml", args.lane, settings["dsn"], port,
-                                     owner=owner, cross="W4X_" + fixture_id,
-                                     metadata_pool=args.metadata_pool,
-                                     metadata_read_only_transaction=args.metadata_read_only_transaction,
-                                     diagnostics_pack_licensed=args.diagnostics_pack_licensed)
+                    fixture_options = dict(owner=owner, cross="W4X_" + fixture_id,
+                                           metadata_pool=args.metadata_pool,
+                                           metadata_read_only_transaction=args.metadata_read_only_transaction,
+                                           diagnostics_pack_licensed=args.diagnostics_pack_licensed)
+                    write_lab_config(work / "profiles.toml", args.lane, settings["dsn"], port, **fixture_options)
                 needs_retention_probe = shard != "aliases" and not args.alias_contracts_only and any(
                     case.get("runtime_retention_probe")
                     and (not args.case or case["case_id"] in args.case)
@@ -4658,10 +4653,10 @@ def _run_lane(args, output):
                     if shard is not None:
                         selected = {manifest["source_ids"][case_id] for case_id in manifest["shards"][shard]}
                         cases = [case for case in cases if case["case_id"] in selected]
-                def fresh_client(previous):
+                def fresh_client(previous, env):
                     previous.close()
-                    new = (StdioClient(binary, args.lane, client_env) if transport == "stdio"
-                           else HttpClient(binary, args.lane, client_env, port, secret, audience,
+                    new = (StdioClient(binary, args.lane, env) if transport == "stdio"
+                           else HttpClient(binary, args.lane, env, port, secret, audience,
                                            streaming=needs_streaming))
                     initialize(new)
                     return new
@@ -4704,17 +4699,22 @@ def _run_lane(args, output):
                                        else args.lane + "_trusted_views" if variant == "trusted_views"
                                        else args.lane + "_protected" if variant == "protected"
                                        else args.lane + "_capped" if variant == "capped_rw"
-                                       else args.lane + "_impact_timeout" if variant == "impact_timeout"
                                        else args.lane + "_short_admin" if variant == "short_admin"
                                        else args.lane)
                     with case_flashback_grant(case, args.lane, settings,
                                              "W4O_" + fixture_id if fixture_id else None):
                         # A cold client prevents a cached missing grant from entering a positive
                         # case and keeps the dependency deadline off a previously busy lane.
-                        isolated = (case.get("flashback_grant_owner") is True
-                                    or case["case_id"] == "w4_impact_decisive_timeout_ddl_refused")
+                        case_env = client_env
+                        timeout_case = case["case_id"] == DEPENDENCY_TIMEOUT_CASE
+                        if timeout_case:
+                            config_path = work / f"{transport}-dependency-deadline.toml"
+                            write_lab_config(config_path, args.lane, settings["dsn"], port,
+                                             impact_dependency_timeout_ms=1, **fixture_options)
+                            case_env = {**client_env, "ORACLEMCP_CONFIG": str(config_path)}
+                        isolated = case.get("flashback_grant_owner") is True or timeout_case
                         if isolated:
-                            client = fresh_client(client)
+                            client = fresh_client(client, case_env)
                             current_profile = args.lane
                             current_level = "READ_ONLY"
                         if desired_profile != current_profile:
@@ -4738,7 +4738,7 @@ def _run_lane(args, output):
                             elevate(client, case["level"])
                             current_level = case["level"]
                         row = run_case(client, case, transport, args.lane, capabilities, connection,
-                                       barriers, binary, audit_path, client_env,
+                                       barriers, binary, audit_path, case_env,
                                        discovered.get(case["tool"]), timeout_calibrations=timeout_calibrations)
                     if case.get("flashback_grant_owner"):
                         row["flashback_grant"] = {"scope": "case", "revoked": True}
@@ -4751,7 +4751,7 @@ def _run_lane(args, output):
                         # A killed session, and every cancelled mutation whose wire outcome
                         # dispatch quarantined, cannot service the normal level drop. Restart
                         # at the lane's READ_ONLY baseline before another selected W4 case.
-                        client = fresh_client(client)
+                        client = fresh_client(client, client_env)
                         current_profile = args.lane
                         current_level = "READ_ONLY"
                     if "steps" in case or "alias_proof" in case:
@@ -5845,6 +5845,21 @@ def metadata_pool_reachability_probe(args):
             fixture_teardown(args.lane, settings, run_id)
 
 
+def dependency_deadline_config_selftest():
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "profiles.toml"
+        args = (path, "free23", "localhost:1523/FREEPDB1", 7070)
+        write_lab_config(*args)
+        ordinary = tomllib.loads(path.read_text())
+        write_lab_config(*args, impact_dependency_timeout_ms=1)
+        bounded = tomllib.loads(path.read_text())
+        default = next(p for p in bounded["profiles"] if p["name"] == bounded["default_profile"])
+        require(default.pop("impact_dependency_timeout_ms", None) == 1,
+                "the selected DDL lane needs the one-millisecond dependency deadline")
+        require(ordinary == bounded and all(p["name"] != "free23_impact_timeout" for p in ordinary["profiles"]),
+                "only the dependency deadline may change between ordinary and bounded configurations")
+
+
 def metadata_pool_config_selftest():
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "profiles.toml"
@@ -6077,6 +6092,7 @@ def selftest():
     argument_deprecations_selftest()
     json_subset_refusal_selftest()
     metadata_pool_config_selftest()
+    dependency_deadline_config_selftest()
     golden_path_selftest()
     audit_report_timeline_selftest()
     release_schedule_selftest()

@@ -60,6 +60,7 @@ fn fully_populated_profile() -> ConnectionProfile {
         session_release_statements: Some(vec!["BEGIN NULL; END;".to_owned()]),
         logoff_statements: Some(vec!["BEGIN NULL; END;".to_owned()]),
         call_timeout_seconds: Some(30),
+        impact_dependency_timeout_ms: std::num::NonZeroU16::new(1000),
         max_query_cost: Some(1_000),
         cumulative_query_cost_budget: Some(CumulativeQueryCostBudgetConfig {
             max_cost: 5_000,

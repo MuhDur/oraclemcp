@@ -563,6 +563,69 @@ fn context<'a>(
 }
 
 #[test]
+fn dependency_budget_never_extends_the_request_or_default_ceiling() {
+    let request = RequestBudget::from_profile(Time::ZERO, Some(60));
+    assert_eq!(
+        dependency_read_budget(None, &request, Time::ZERO),
+        DEFAULT_REQUEST_TIMEOUT
+    );
+    assert_eq!(
+        dependency_read_budget(None, &request, Time::from_secs(59)),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        dependency_read_budget(None, &request, Time::from_secs(61)),
+        Duration::ZERO
+    );
+}
+
+#[test]
+fn configured_dependency_deadline_refuses_ddl_with_time_left_in_request() {
+    run_with_cx(|cx| async move {
+        let config = OracleMcpConfig::from_toml_str(
+            r#"[[profiles]]
+name = "ddl"
+connect_string = "localhost/test"
+max_level = "DDL"
+impact_dependency_timeout_ms = 1
+"#,
+        )
+        .unwrap();
+        let conn = FactConnection::default();
+        conn.pending_dependents.store(true, Ordering::Relaxed);
+        let mut level = SessionLevelState::new(OperatingLevel::Ddl, false);
+        level.set_current_level(OperatingLevel::Ddl).unwrap();
+        let dispatcher =
+            OracleDispatcher::new_with_profile_level(Box::new(conn), Some("ddl".into()), level)
+                .with_profile_drain_state(ProfileDrainState::from_config(config));
+        let recorded = std::cell::Cell::new(false);
+        let preview = dispatcher.dispatch_with_cx_inner(
+            &cx,
+            DispatchContext::default(),
+            "oracle_preview_sql",
+            json!({"sql": "ALTER TABLE APP0.T ADD X NUMBER", "timeout_seconds": 30}),
+            &recorded,
+        );
+        let error = asupersync::time::timeout(
+            asupersync::time::wall_now(),
+            Duration::from_secs(3),
+            preview,
+        )
+        .await
+        .expect("dependency read must finish within its field budget")
+        .unwrap_err();
+        assert_eq!(error.error_class, ErrorClass::ImpactDecisiveUnavailable);
+        assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+        let detail = error.impact_decisive.unwrap();
+        assert_eq!(
+            (detail.field.as_str(), detail.reason.as_str()),
+            ("dependents", "timeout")
+        );
+        assert!(dispatcher.quarantine.lock().unwrap().is_some());
+    });
+}
+
+#[test]
 fn decisive_dependency_timeout_is_typed_and_does_not_mint() {
     run_with_cx(|cx| async move {
         let conn = FactConnection::default();
