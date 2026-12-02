@@ -25,7 +25,13 @@ struct AuditFile {
 impl AuditFile {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("audit.jsonl");
+        let audit_dir = dir.path().join("audit");
+        #[cfg(windows)]
+        oraclemcp_audit::create_windows_private_audit_directory(&audit_dir)
+            .expect("create private audit directory");
+        #[cfg(not(windows))]
+        std::fs::create_dir(&audit_dir).expect("create audit directory");
+        let log = audit_dir.join("audit.jsonl");
         let auditor = Arc::new(Auditor::new(
             Box::new(FileAuditSink::open(&log).unwrap()),
             SigningKey::new("grant_test", vec![4; 32]).unwrap(),
