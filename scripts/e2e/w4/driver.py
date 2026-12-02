@@ -55,10 +55,16 @@ OPTIONAL_CASE_FIELDS = {"setup_phase", "setup_ready_sql", "profile_variant", "au
                         "environment_skips", "skip_when_capability_missing", "runtime_awr_probe", "audit_optional_prefix", "test_id",
                         "name_alias_matrix", "mask_certificate_audit", "catalog_rows_positive", "view_proof_audit",
                         "runtime_timeout_probe"}
+FLASHBACK_OWNER_PROFILES = {
+    "w4_diff_as_of_scn_detects_change": "synthetic_owner_rw",
+    "w4_impact_rows_read_only_estimate": "synthetic_owner",
+    "w4_impact_token_scn_advance_accepted": "synthetic_owner_rw",
+    "w4_impact_bind_redaction_canary": "synthetic_owner_rw",
+}
 PROFILE_VARIANTS = {"masked", "synthetic_raw", "synthetic_owner", "synthetic_owner_rw", "synthetic_owner_compile", "synthetic_cross_rw",
                     "synthetic_cross_rw_no_dictionary", "synthetic_cross_rw_strict", "synthetic_cross_security",
                     "synthetic_cross_security_strict", "protected", "capped_rw", "synthetic_licensed",
-                    "trusted_views", "short_admin", "synthetic_owner_short"}
+                    "trusted_views", "short_admin", "synthetic_owner_short", "impact_timeout"}
 LEVELS = ("READ_ONLY", "READ_WRITE", "DDL", "ADMIN")
 # A multi-step case captures structured values from one step and feeds them
 # to later ones (a confirmation token from a preview, for example).
@@ -733,6 +739,10 @@ def validate_case(case, filename):
     if case.get("profile_variant") in {"synthetic_raw", "synthetic_owner", "synthetic_owner_short"}:
         require(case["level"] == "READ_ONLY" and case.get("setup_phase") == "before_server",
                 "synthetic fixture profiles require precreated READ_ONLY fixtures")
+    if case["case_id"] == "w4_impact_decisive_timeout_ddl_refused" or case.get("profile_variant") == "impact_timeout":
+        require(case.get("profile_variant") == "impact_timeout" and case["level"] == "DDL"
+                and case["case_id"] == "w4_impact_decisive_timeout_ddl_refused",
+                "the dependency timeout needs its own DDL lane")
     if "runtime_timeout_probe" in case:
         require(case["runtime_timeout_probe"] is True
                 and case["case_id"] == "w4_runtime_issue48_timeout_zero_refused_and_long_read_cut_at_2s"
@@ -794,11 +804,10 @@ def validate_case(case, filename):
                 or (case.get("runtime_awr_probe") is True
                     and case["environment_skips"] == AWR_SKIP_CODES),
                 "environment skip must name the exact declared retention or AWR limitation")
-    if "flashback_grant_owner" in case:
-        require(case["flashback_grant_owner"] is True
-                and case["case_id"] == "w4_diff_as_of_scn_detects_change"
-                and case.get("profile_variant") == "synthetic_owner_rw",
-                "flashback grant is reserved for the positive disposable-owner diff case")
+    if "flashback_grant_owner" in case or case["case_id"] in FLASHBACK_OWNER_PROFILES:
+        require(case.get("flashback_grant_owner") is True and case["case_id"] in FLASHBACK_OWNER_PROFILES
+                and case.get("profile_variant") == FLASHBACK_OWNER_PROFILES[case["case_id"]],
+                "flashback grant requires an explicit positive SCN case and its disposable owner")
     if "audit_optional_prefix" in case:
         prefix = case["audit_optional_prefix"]
         prefix_consumer = (case["case_id"] == "w4_runtime_issue47_killed_session_dml_not_replayed"
@@ -1707,6 +1716,15 @@ credential_ref = "env:W4_DB_PASSWORD"
 max_level = "ADMIN"
 default_level = "READ_ONLY"
 call_timeout_seconds = 2
+
+[[profiles]]
+name = "{lane}_impact_timeout"
+description = "W14 dependency observation deadline on a dedicated DDL lane"
+connect_string = "{dsn}"
+username = "system"
+credential_ref = "env:W4_DB_PASSWORD"
+max_level = "DDL"
+default_level = "READ_ONLY"
 '''
     if owner is not None:
         require(re.fullmatch(r"W4O_W4[0-9]{4}[A-F0-9]{6}", owner) is not None,
@@ -2618,7 +2636,7 @@ def killed_session_dml_call(client, case, connection, descriptor, lane):
 
 @contextlib.contextmanager
 def case_flashback_grant(case, lane, settings, owner, change_grant=set_flashback_grant):
-    """Keep the positive diff privilege inside its case, even when setup or execution fails.
+    """Keep the positive SCN privilege inside its case, even when setup or execution fails.
 
     A failed revoke aborts the lane rather than letting another case inherit the grant.
     """
@@ -4610,6 +4628,14 @@ def _run_lane(args, output):
                     if shard is not None:
                         selected = {manifest["source_ids"][case_id] for case_id in manifest["shards"][shard]}
                         cases = [case for case in cases if case["case_id"] in selected]
+                def fresh_client(previous):
+                    previous.close()
+                    new = (StdioClient(binary, args.lane, client_env) if transport == "stdio"
+                           else HttpClient(binary, args.lane, client_env, port, secret, audience,
+                                           streaming=needs_streaming))
+                    initialize(new)
+                    return new
+
                 current_level = "READ_ONLY"
                 current_profile = args.lane
                 for case in cases:
@@ -4639,30 +4665,39 @@ def _run_lane(args, output):
                                        else args.lane + "_trusted_views" if variant == "trusted_views"
                                        else args.lane + "_protected" if variant == "protected"
                                        else args.lane + "_capped" if variant == "capped_rw"
+                                       else args.lane + "_impact_timeout" if variant == "impact_timeout"
                                        else args.lane + "_short_admin" if variant == "short_admin"
                                        else args.lane)
-                    if desired_profile != current_profile:
-                        if current_level != "READ_ONLY":
-                            dropped = tool_payload(client.rpc("tools/call", {
-                                "name": "oracle_set_session_level", "arguments": {"action": "drop"}}))
-                            require(dropped.get("structuredContent", {}).get("session", {}).get("current_level") == "READ_ONLY",
-                                    "failed to drop before profile switch")
-                        switched = tool_payload(client.rpc("tools/call", {
-                            "name": "oracle_switch_profile", "arguments": {"profile": desired_profile}}))
-                        require(switched.get("isError") is not True,
-                                f"could not switch to W4 profile {desired_profile}")
-                        current_profile = desired_profile
-                        current_level = "READ_ONLY"
-                    if case["level"] != current_level:
-                        if current_level != "READ_ONLY":
-                            dropped = tool_payload(client.rpc("tools/call", {
-                                "name": "oracle_set_session_level", "arguments": {"action": "drop"}}))
-                            require(dropped.get("structuredContent", {}).get("session", {}).get("current_level") == "READ_ONLY",
-                                    "failed to drop between case levels")
-                        elevate(client, case["level"])
-                        current_level = case["level"]
                     with case_flashback_grant(case, args.lane, settings,
                                              "W4O_" + fixture_id if fixture_id else None):
+                        # A cold client prevents a cached missing grant from entering a positive
+                        # case and keeps the dependency deadline off a previously busy lane.
+                        isolated = (case.get("flashback_grant_owner") is True
+                                    or case["case_id"] == "w4_impact_decisive_timeout_ddl_refused")
+                        if isolated:
+                            client = fresh_client(client)
+                            current_profile = args.lane
+                            current_level = "READ_ONLY"
+                        if desired_profile != current_profile:
+                            if current_level != "READ_ONLY":
+                                dropped = tool_payload(client.rpc("tools/call", {
+                                    "name": "oracle_set_session_level", "arguments": {"action": "drop"}}))
+                                require(dropped.get("structuredContent", {}).get("session", {}).get("current_level") == "READ_ONLY",
+                                        "failed to drop before profile switch")
+                            switched = tool_payload(client.rpc("tools/call", {
+                                "name": "oracle_switch_profile", "arguments": {"profile": desired_profile}}))
+                            require(switched.get("isError") is not True,
+                                    f"could not switch to W4 profile {desired_profile}")
+                            current_profile = desired_profile
+                            current_level = "READ_ONLY"
+                        if case["level"] != current_level:
+                            if current_level != "READ_ONLY":
+                                dropped = tool_payload(client.rpc("tools/call", {
+                                    "name": "oracle_set_session_level", "arguments": {"action": "drop"}}))
+                                require(dropped.get("structuredContent", {}).get("session", {}).get("current_level") == "READ_ONLY",
+                                        "failed to drop between case levels")
+                            elevate(client, case["level"])
+                            current_level = case["level"]
                         row = run_case(client, case, transport, args.lane, capabilities, connection,
                                        barriers, binary, audit_path, client_env,
                                        discovered.get(case["tool"]), timeout_calibrations=timeout_calibrations)
@@ -4672,16 +4707,12 @@ def _run_lane(args, output):
                     record_case_progress(base, row)
                     cancelled_mutation = case["call"].get("cancel_mutation_audit") is True
                     if ("kill_served_session_dml_user" in case["call"] or cancelled_mutation
-                            or case["case_id"] == "w4_impact_decisive_timeout_ddl_refused"
+                            or isolated
                             or "queued_read" in case["call"]):
                         # A killed session, and every cancelled mutation whose wire outcome
                         # dispatch quarantined, cannot service the normal level drop. Restart
                         # at the lane's READ_ONLY baseline before another selected W4 case.
-                        client.close()
-                        client = (StdioClient(binary, args.lane, client_env) if transport == "stdio"
-                                  else HttpClient(binary, args.lane, client_env, port, secret, audience,
-                                                  streaming=needs_streaming))
-                        initialize(client)
+                        client = fresh_client(client)
                         current_profile = args.lane
                         current_level = "READ_ONLY"
                     if "steps" in case or "alias_proof" in case:

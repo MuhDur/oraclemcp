@@ -188,11 +188,13 @@ def package_case(name):
              f"CREATE PROCEDURE {obj('P')} AS n NUMBER; BEGIN n := {package}.g(); END;",
              f"CREATE FUNCTION {obj('F')} RETURN NUMBER AS BEGIN RETURN {package}.f(); END;"]
     if general:
-        previous = obj("V")
-        for depth in range(1, 12):
-            view = obj(f"V{depth}")
-            setup.append(f"CREATE VIEW {view} AS SELECT n FROM {previous}")
-            previous = view
+        # Views can acquire direct dependencies on the original package as Oracle
+        # expands their SQL. Each PL/SQL body names only its immediate predecessor.
+        previous = f"{package}.f"
+        for depth in range(1, 13):
+            function = obj(f"L{depth}")
+            setup.append(f"CREATE FUNCTION {function} RETURN NUMBER AS BEGIN RETURN {previous}(); END;")
+            previous = function
     function = "f" if general else "replacement"
     sql = f"CREATE OR REPLACE PACKAGE {package} AS FUNCTION {function} RETURN NUMBER; END;"
     argument = {"source_code": sql}
@@ -223,7 +225,7 @@ def differential_cases(cases):
         table = f"{OWNER}.W14_{'RO' if read_only else 'RW'}_{STAMP}"
         rows = [[1, "one"], [2, "two"], [7, "outside"]]
         sql = f"UPDATE /* {TAG}{STAMP}_{name.upper()} */ {table} SET LABEL='changed' WHERE ID IN (1,2)"
-        yield scenario(name, "oracle_preview_sql", "READ_ONLY" if read_only else "READ_WRITE",
+        case = scenario(name, "oracle_preview_sql", "READ_ONLY" if read_only else "READ_WRITE",
                        {"sql": sql}, {"impact": {"rows": {"status": "estimated",
                                                           "value": {"kind": "snapshot_estimate"}}}},
                        profile_variant="synthetic_owner" if read_only else "synthetic_owner_rw",
@@ -232,6 +234,9 @@ def differential_cases(cases):
                        setup=[{"sql": f"CREATE TABLE {table} (ID NUMBER PRIMARY KEY, LABEL VARCHAR2(40))"},
                               *[{"sql": f"INSERT INTO {table} VALUES ({i},'{label}')"} for i, label in rows]],
                        db_reread=[{"sql": f"SELECT ID, LABEL FROM {table} ORDER BY ID", "rows": rows}])
+        if read_only:
+            case["flashback_grant_owner"] = True
+        yield case
     for name, source in (
             ("cost_interleaved_ids", "w4_explain_plan_interleaved_requests_own_statement_id"),
             ("cost_local_plan_table_trigger", "w4_explain_plan_local_plan_table_trigger_refused"),
@@ -298,6 +303,14 @@ def candidate_ids(connection, marker):
 def observe(case, connection):
     owner = change_owner(case)
     if owner:
+        if case["case_id"] == "w4_impact_dependents_general_subset":
+            stamp = owner.removeprefix("W4O_")
+            chain = [f"GEN_K_{stamp}", *(f"GEN_L{i}_{stamp}" for i in range(1, 13))]
+            edges = connection.cursor().execute(
+                "SELECT NAME, REFERENCED_NAME FROM SYS.ALL_DEPENDENCIES "
+                "WHERE OWNER=:owner AND REFERENCED_OWNER=:owner AND TYPE='FUNCTION'", {"owner": owner})
+            observed = {(name, parent) for name, parent in edges if name in chain[1:] and parent in chain}
+            check(observed == set(zip(chain[1:], chain)), "Oracle did not record the twelve-link dependency chain")
         return {"owner": owner, "before": dictionary_status(connection, owner)}
     name = case["case_id"].removeprefix("w4_impact_")
     if not monitored(name):
@@ -367,6 +380,9 @@ def verify(case, row, connection, baseline, records):
                   "removing package function g did not invalidate its procedure in Oracle")
             check(prediction["truncated"] and "depth" in prediction["truncation"],
                   "deep fixture did not exercise the dependency depth limit")
+            deepest = "GEN_L12_" + owner.removeprefix("W4O_")
+            check(all(obj["name"] != deepest for obj in prediction["predicted_invalid_set"]),
+                  "prediction included the function beyond the depth limit")
         return
     check(not candidate_ids(connection, baseline["marker"]), "tagged candidate found in V$SQL")
     check(not any(r["tool"] in {"oracle_execute", "oracle_preview_dml", "oracle_compile_object", "oracle_create_or_replace"}
@@ -438,6 +454,7 @@ def token_cases():
         if not ddl:
             case["profile_variant"] = "synthetic_owner_rw"
         if not refused:
+            case["flashback_grant_owner"] = True
             case["call"]["mutation"] = True
             case["audit_expect"] = [
                 *[{"tool": "impact_probe", "decision": "ALLOWED", "outcome": stage}
@@ -537,6 +554,9 @@ def supplemental_cases():
                           {"sql": f"INSERT INTO {table} VALUES (1)"},
                           {"sql": f"CREATE TRIGGER {OWNER}.W14_AU_{STAMP} AFTER UPDATE ON {table} "
                                   f"BEGIN {OWNER}.PKG_W4_{STAMP}.AUTO_PROC(1411); END;"}],
+                   cleanup=[{"sql": f"DROP TRIGGER {OWNER}.W14_AU_{STAMP}"}],
+                   cleanup_reread=[{"sql": f"SELECT COUNT(*) FROM SYS.ALL_TRIGGERS WHERE OWNER='{OWNER}' "
+                                           f"AND TRIGGER_NAME='W14_AU_{STAMP}'", "rows": [[0]]}],
                    db_reread=[{"sql": f"SELECT ID FROM {table}", "rows": [[1]]},
                               {"sql": f"SELECT COUNT(*) FROM {OWNER}.T_AUTO_{STAMP} WHERE ID=1411",
                                "rows": [[0]]}])
@@ -554,6 +574,7 @@ def supplemental_cases():
                    {"sql": sql, "timeout_seconds": 1},
                    {"error_class": "IMPACT_DECISIVE_UNAVAILABLE", "statement_outcome": "not_started",
                     "impact_decisive": {"field": "dependents", "reason": "timeout"}},
+                   profile_variant="impact_timeout",
                    setup=[{"sql": statement} for statement in setup],
                    db_reread=[{"sql": f"SELECT STATUS FROM SYS.ALL_OBJECTS WHERE OWNER='{OWNER}' "
                                       f"AND OBJECT_NAME='W14_TO_{STAMP}' AND OBJECT_TYPE='VIEW'", "rows": [["VALID"]]}])
