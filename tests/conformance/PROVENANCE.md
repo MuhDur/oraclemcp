@@ -201,3 +201,31 @@ exact command + git-ref) and the check will fail until it does.
 | `crates/oraclemcp/tests/fixtures/hero_diff_dropcol/expected_what_breaks.json`<br>`crates/oraclemcp/tests/fixtures/hero_diff_dropcol/before/pkg_customer_report.pks`<br>`crates/oraclemcp/tests/fixtures/hero_diff_dropcol/before/pkg_customer_report.pkb`<br>`crates/oraclemcp/tests/fixtures/hero_diff_dropcol/before/proc_segment_summary.sql` | Synthetic PL/SQL DROP COLUMN hero corpus, copied byte-for-byte from the `plsql-intelligence` source pinned by this workspace at `27806fbeff15c73135df0e71d529d6bfa346a90e`; all identifiers are lab-only | `git -C ../plsql-intelligence show 27806fbeff15c73135df0e71d529d6bfa346a90e:corpus/lab/hero_diff_dropcol/<path>` is the source of truth. The files are consumed by `crates/oraclemcp/tests/plsql_live_xe.rs`, which creates a scratch schema and asserts the three dependent objects become INVALID after the column drop; preserve byte identity when updating the upstream corpus. |
 | `crates/oraclemcp-guard/tests/fixtures/grant_scope_timeout-c58375dfdc952fa0e853e4dd1f85240d76b4069a` | CI-generated libFuzzer timing regression input (268 bytes), copied unchanged from Fuzz Campaign run 37112989138, `grant_scope_match` shard 0/2 (bead db4ot) | Source: [run 37112989138](https://github.com/MuhDur/oraclemcp/actions/runs/37112989138), artifact `fuzz-artifacts-grant_scope_match-shard-0`, member `shard-0/timeout-c58375dfdc952fa0e853e4dd1f85240d76b4069a`. Preserve these exact bytes; SHA-1 `c58375dfdc952fa0e853e4dd1f85240d76b4069a`. Validate with `sha1sum crates/oraclemcp-guard/tests/fixtures/grant_scope_timeout-c58375dfdc952fa0e853e4dd1f85240d76b4069a`; consumed by `scope_match_ci_timeout_reproducers`. |
 | `crates/oraclemcp-guard/tests/fixtures/grant_scope_timeout-5e016f1a6c9f3855132ad02278b9320642cc6f04` | CI-generated libFuzzer timing regression input (609 bytes), copied unchanged from Fuzz Campaign run 36993196303, `grant_scope_match` shard 0/2 (bead db4ot) | Source: [run 36993196303](https://github.com/MuhDur/oraclemcp/actions/runs/36993196303), artifact `fuzz-artifacts-grant_scope_match-shard-0`, member `shard-0/timeout-5e016f1a6c9f3855132ad02278b9320642cc6f04`. Preserve these exact bytes; SHA-1 `5e016f1a6c9f3855132ad02278b9320642cc6f04`. Validate with `sha1sum crates/oraclemcp-guard/tests/fixtures/grant_scope_timeout-5e016f1a6c9f3855132ad02278b9320642cc6f04`; consumed by `scope_match_ci_timeout_reproducers`. |
+| `crates/oraclemcp-core/tests/fixtures/wallet/unsupported_rc2_p12/ewallet.p12` | Synthetic TLS wallet copied from `rust-oracledb` revision `e308c463a3c27a5f01488472515e65ededc14ab9`, SHA-256 `fdd55d66336f089b8c9777f22ac999edddb605b54c2f17c676cd9ccf714c3b5a` | Recover the exact bytes with `git -C ../rust-oracledb show e308c463a3c27a5f01488472515e65ededc14ab9:crates/oracledb/tests/fixtures/tls/synthetic/ewallet_rc2_40.p12`. The adjacent upstream provenance documents the synthetic leaf, key and CA and the OpenSSL export options `-legacy -certpbe PBE-SHA1-RC2-40 -keypbe PBE-SHA1-3DES`. |
+| `tests/golden/impact/compile_object.json` | FREE23 stdio and HTTP release captures of `w4_compile_object_procedure_valid` (step 0) | Run the paired impact capture below. |
+| `tests/golden/impact/create_or_replace.json` | FREE23 stdio and HTTP release captures of `w4_create_or_replace_procedure_preview_token_apply` (step 0) | Run the paired impact capture below. |
+| `tests/golden/impact/patch_source.json` | FREE23 stdio and HTTP release captures of `w4_impact_effects_golden` (direct call) | Run the paired impact capture below. |
+| `tests/golden/impact/preview_dml.json` | FREE23 stdio and HTTP release captures of `w4_preview_dml_row_estimate_matches_reread` (direct call) | Run the paired impact capture below. |
+| `tests/golden/impact/preview_sql_ddl.json` | FREE23 stdio and HTTP release captures of `w4_execute_ddl_preview_token_apply` (step 0) | Run the paired impact capture below. |
+| `tests/golden/impact/preview_sql_update.json` | FREE23 stdio and HTTP release captures of `w4_impact_preview_dml_cost` (direct call) | Run the paired impact capture below. |
+| `tests/golden/impact/set_session_level.json` | FREE23 stdio and HTTP release captures of `w4_set_session_level_elevate_confirm` (step 0) | Run the paired impact capture below. |
+
+### Paired impact capture
+
+The original seven bundles were recorded against release binary source
+`c5d62dddd7c9d517a1e04ba2a7447e98f68fc975` (SHA-256
+`82fc60d58ebde923bbb462287001bbb5eb440b873d6dd0d1320f4410ff0eec23`)
+with W4 harness `906d655f`. The recorder and bundles landed together in
+`03c64885`. To reproduce, run the source cases listed above on FREE23 over
+stdio and HTTP with the same release binary. Pass both result files, that
+binary, its full source revision and a fresh output directory to the recorder:
+
+```sh
+PYTHONPATH=scripts/e2e/w4 python3 -c \
+  'from pathlib import Path; import sys, impact; impact.capture(*sys.argv[1:5], destination=Path(sys.argv[5]))' \
+  "$STDIO_RESULTS" "$HTTP_RESULTS" "$RELEASE_BINARY" "$SOURCE_SHA" "$CAPTURE_DIR"
+```
+
+The recorder checks the binary digest, source revision, audit verification and
+canonical impact agreement across both transports. It refuses to overwrite a
+golden. Review any difference against the observed change in behavior.
