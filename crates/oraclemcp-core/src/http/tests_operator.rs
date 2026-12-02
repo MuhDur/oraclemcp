@@ -3617,9 +3617,12 @@ impl ToolDispatch for EditionDispatch {
         &'a self,
         _cx: &'a Cx,
         _context: DispatchContext<'a>,
-        _detail: McpSurfaceDetail,
+        detail: McpSurfaceDetail,
     ) -> McpSurfaceFuture<'a> {
         Box::pin(async move {
+            if self.refusal.is_some() {
+                assert_eq!(detail, McpSurfaceDetail::PolicyOnly, "edition refusals require only lane policy");
+            }
             Outcome::Ok(Some(McpSurfaceState {
                 current_level: OperatingLevel::Admin,
                 effective_ceiling: OperatingLevel::Admin,

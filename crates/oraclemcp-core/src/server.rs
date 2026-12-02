@@ -366,6 +366,8 @@ pub type DispatchStreamStartFuture<'a> =
 /// How much dynamic MCP surface state the caller needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpSurfaceDetail {
+    /// Read the current lane's authorization policy without activating tools or querying Oracle.
+    PolicyOnly,
     /// Session/profile level plus the immutable active custom catalog. Used for
     /// `tools/list`, where the server must not do extra DB metadata work just
     /// to render discovery.
@@ -1702,7 +1704,7 @@ impl OracleMcpServer {
             })?;
             match self
                 .dispatcher
-                .mcp_surface_state(&cx, context, McpSurfaceDetail::LevelOnly)
+                .mcp_surface_state(&cx, context, McpSurfaceDetail::PolicyOnly)
                 .await
             {
                 Outcome::Ok(Some(surface)) => Ok(OperatorLanePolicy {

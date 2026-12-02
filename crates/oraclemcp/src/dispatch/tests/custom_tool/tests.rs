@@ -25,7 +25,7 @@ impl OracleConnection for CaptureCatalog {
     ) -> Result<Vec<OracleRow>, DbError> {
         let at = self
             .capture_at
-            .expect("masked output must refuse before catalog I/O");
+            .expect("unexpected catalog query on an I/O-free path");
         let index = self.reads.fetch_add(1, Ordering::SeqCst);
         let expected = if index == 0 {
             CatalogQueryId::Objects
@@ -83,6 +83,50 @@ fn custom_dispatch_default_stack_refusal_has_no_database_io() {
             Outcome::Err(error) => assert_eq!(error.error_class, ErrorClass::InvalidArguments),
             other => panic!("unknown custom tool must refuse: {other:?}"),
         }
+    }));
+}
+
+#[test]
+fn operator_lane_policy_leaves_pending_packages_for_discovery() {
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(Box::pin(async {
+        let cx = Cx::current().unwrap();
+        let config = OracleMcpConfig::from_toml_str(
+            "[[profiles]]\nname='lab'\nconnect_string='localhost:1521/dev'\n\
+             max_level='ADMIN'\nedition_change_requests=true",
+        )
+        .unwrap();
+        let mut level = SessionLevelState::new(OperatingLevel::Admin, false);
+        level.set_current_level(OperatingLevel::Admin).unwrap();
+        let mut dispatcher = OracleDispatcher::new_with_profile_level(
+            Box::new(CaptureCatalog {
+                capture_at: None,
+                reads: AtomicUsize::new(0),
+            }),
+            Some("lab".into()),
+            level,
+        )
+        .with_profile_drain_state(ProfileDrainState::from_config(config));
+        dispatcher.state.get_mut().unwrap().custom_catalog = ActiveCustomCatalog::new(
+            2,
+            CustomToolCatalog::with_pending(Vec::new(), vec![signed_definition()]),
+        );
+        let policy = dispatcher
+            .surface_state_with_cx(
+                &cx,
+                DispatchContext::default(),
+                McpSurfaceDetail::PolicyOnly,
+            )
+            .await
+            .unwrap();
+        assert_eq!(policy.active_profile.as_deref(), Some("lab"));
+        assert_eq!(policy.current_level, OperatingLevel::Admin);
+        assert!(policy.edition_change_requests);
+        let catalog = &dispatcher.state.get_mut().unwrap().custom_catalog;
+        assert!(!catalog.activation_complete);
+        assert_eq!(catalog.catalog.pending().len(), 1);
     }));
 }
 

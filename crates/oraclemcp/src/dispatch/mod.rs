@@ -13771,8 +13771,10 @@ impl OracleDispatcher {
         let mut state = self.state.lock(cx).await.map_err(|_| {
             ErrorEnvelope::new(ErrorClass::Internal, "connection mutex lock failed")
         })?;
-        let budget = RequestBudget::from_call_timeout(cx.now(), self.request_timeout()?);
-        Box::pin(self.activate_package_catalog(cx, &mut state, &budget)).await?;
+        if detail != McpSurfaceDetail::PolicyOnly {
+            let budget = RequestBudget::from_call_timeout(cx.now(), self.request_timeout()?);
+            Box::pin(self.activate_package_catalog(cx, &mut state, &budget)).await?;
+        }
         let scoped_level = scoped_session_level(&state.level, context);
         let active_profile = state.active_profile.clone();
         let mut connection = ConnectionStatus {
