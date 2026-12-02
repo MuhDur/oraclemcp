@@ -1151,7 +1151,11 @@ capture_source_install() (
     --target x86_64-unknown-linux-musl \
     --prefix "$SOURCE_PREFIX" --force \
     --no-completions \
-    --no-service >"$FAKE_CARGO_DIR/installer.log"
+    --no-service >"$FAKE_CARGO_DIR/installer.log" 2>&1 || {
+      status=$?
+      cat "$FAKE_CARGO_DIR/installer.log" >&2
+      return "$status"
+    }
 )
 serial_flag='--cfg=curve25519_dalek_backend="serial"'
 capture_source_install
