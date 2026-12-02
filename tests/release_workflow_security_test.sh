@@ -426,6 +426,9 @@ cases = [
     ("release-disabled-windows", release, "      - name: Windows durable-state acceptance\n        if: runner.os == 'Windows'",
      "      - name: Windows durable-state acceptance\n        if: false"),
     ("release-advisory-acceptance", release, "  artifact-acceptance:\n", "  artifact-acceptance:\n    continue-on-error: true\n"),
+    ("release-truncates-windows-build", release, "    timeout-minutes: ${{ matrix.os == 'windows-latest' && 75 || 30 }}", "    timeout-minutes: 30"),
+    ("release-skips-partial-rehearsal", release, " && needs.build.result != 'skipped')) }}", " && needs.build.result == 'success')) }}"),
+    ("release-tag-accepts-partial-build", release, "github.event_name == 'workflow_dispatch' && inputs.artifact_rehearsal && needs.build.result != 'skipped'", "needs.build.result != 'skipped'"),
     ("release-no-negative-acl", release, "          Set-Acl -LiteralPath $auditDirectory -AclObject $acl\n",
      "          # Set-Acl -LiteralPath $auditDirectory -AclObject $acl\n"),
 ]
@@ -439,6 +442,7 @@ for case in ci-zero-filter ci-hidden-cargo-failure ci-zero-tests-pass ci-ignored
 done
 for case in release-wrong-version release-empty-audit release-unchecked-state \
   release-unchecked-anchor release-disabled-windows release-advisory-acceptance \
+  release-truncates-windows-build release-skips-partial-rehearsal release-tag-accepts-partial-build \
   release-no-negative-acl; do
   expect_fail "$case" env ORACLEMCP_RELEASE_WORKFLOW="$TMP/$case.yml" \
     bash "$ROOT/scripts/validate_release_security_workflows.sh"

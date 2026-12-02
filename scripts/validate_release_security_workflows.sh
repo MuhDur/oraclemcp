@@ -145,10 +145,26 @@ if steps_start is None:
     raise SystemExit(1)
 
 if mode == "pwsh-windows-line":
+    # Artifact rehearsals can execute a successful archive when a sibling
+    # target fails. Tag pushes still require the complete build matrix.
+    acceptance_if = (
+        "${{ !cancelled() && (needs.build.result == 'success' || "
+        "(github.event_name == 'workflow_dispatch' && inputs.artifact_rehearsal && needs.build.result != 'skipped')) }}"
+    )
+    gates = {"needs": [], "if": []}
     for raw in lines[start + 1 : steps_start]:
-        mapping = re.fullmatch(r"    (if|continue-on-error):\s*(.*)", strip_comment(raw))
-        if mapping and (mapping[1] == "if" or scalar(mapping[2]) != "false"):
+        if not re.match(r"^    \S", raw):
+            continue
+        mapping = step_mapping(raw[4:])
+        if mapping is None:
+            continue
+        key, value = mapping
+        if key in gates:
+            gates[key].append(value)
+        if key == "continue-on-error" and scalar(value) != "false":
             raise SystemExit(1)
+    if gates != {"needs": ["build"], "if": [acceptance_if]}:
+        raise SystemExit("artifact-acceptance must run for successful builds and partial artifact rehearsals")
 
 step_fields = {
     "name",
@@ -400,6 +416,9 @@ Invoke-WindowsTest oraclemcp startup_performs_authenticated_mixed_key_rotation_e
 Invoke-WindowsTest oraclemcp service_lifecycle::tests::
 Invoke-WindowsTest oraclemcp broker::tests
 WINDOWS_PROOF_COMMANDS
+
+# Keep the cold Windows build window scoped to the MSVC runner.
+require_exact "$RELEASE_WORKFLOW" "    timeout-minutes: \${{ matrix.os == 'windows-latest' && 75 || 30 }}"
 
 while IFS= read -r command; do
   require_job_run_contract "$RELEASE_WORKFLOW" artifact-acceptance "$command" "" pwsh-windows-line

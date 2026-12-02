@@ -356,19 +356,9 @@ jobs:
 
   windows-rust:
     name: Rust workspace (Windows)
-    # Keep this advisory until T5.3 promotes it, but run it on the existing
-    # push and dispatch triggers as well as pull requests so native-Windows
-    # proof can be recorded on successive main-equivalent revisions.
     needs: web-build
     runs-on: windows-latest
-    # Advisory until the native-Windows audit-DACL hardening lands. Operator
-    # steering 2026-09-16 (bead oraclemcp-2q4em.2.1; tracked by
-    # oraclemcp-xuaea): the strict-ownership fix needs an atomic
-    # CreateDirectoryW + SECURITY_ATTRIBUTES create-time descriptor, which has
-    # no vetted safe wrapper and conflicts with #[forbid(unsafe_code)], so the
-    # lane is demoted rather than fixed. `continue-on-error: true` is what makes
-    # scripts/ci_taxonomy.py classify this job `advisory`; the Windows
-    # installer/service lane stays required.
+    # T5.3 promotes this job to a required lane after Windows release acceptance.
     continue-on-error: true
     env:
       # E1's mandatory direct-Cargo interceptor is the POSIX flock host guard.
