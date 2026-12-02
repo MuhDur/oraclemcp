@@ -499,8 +499,15 @@ pub async fn extract_closure_facts(
             MAX_CLOSURE_TOTAL_DEPENDENCIES,
             "closure dependency",
         )?;
-        for row in dependency_rows {
+        for mut row in dependency_rows {
             require_local_dependency(&row)?;
+            crate::mutation_closure::complete_effect_dependency_identity(cx, conn, &mut row)
+                .await
+                .map_err(|why| {
+                    Revalidation::Unknown(format!(
+                        "local dependency identity incomplete in ALL_OBJECTS/DBA_OBJECTS: {why:?}"
+                    ))
+                })?;
             dependencies.push(DependencyFact {
                 member: input.routine.clone(),
                 owner: required_text(&row, "REFERENCED_OWNER", "dependency")?,

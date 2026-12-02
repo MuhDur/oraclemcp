@@ -5,9 +5,9 @@ use std::fmt::Write;
 
 use asupersync::Cx;
 use oraclemcp_db::mutation_closure::{
-    MAX_MUTATION_SCOPES, MAX_MUTATION_SOURCE_BYTES, MutationEffectOracle, MutationRequest,
-    MutationRoutineProof, MutationRoutineSource, MutationRoutineUse, read_mutation_routine_source,
-    read_pinned_mutation_routine_source,
+    MAX_MUTATION_SCOPES, MAX_MUTATION_SOURCE_BYTES, MAX_MUTATION_TOTAL_ROWS, MutationEffectOracle,
+    MutationRequest, MutationRoutineProof, MutationRoutineSource, MutationRoutineUse,
+    read_mutation_routine_source, read_pinned_mutation_routine_source,
 };
 use oraclemcp_db::{
     CatalogQueryId, FgaClosure, FgaStatementKind, OracleConnection, OracleRow, fga_closure,
@@ -30,6 +30,9 @@ use plsql_parser_antlr::Antlr4RustBackend;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod package_spec;
+pub(crate) use package_spec::{bodyless_package, revalidate_bodyless_package};
+
 /// Analyze fresh collector sources with the actual PL/SQL engine. There is no
 /// source-text purity fallback; incomplete or unsupported analysis is Unknown.
 pub struct EngineMutationEffects;
@@ -46,6 +49,25 @@ fn digest(bytes: &[u8]) -> String {
 
 fn encoded<T: Serialize>(value: &T) -> Vec<u8> {
     serde_json::to_vec(value).expect("mutation proof contains serializable values")
+}
+
+fn source_fingerprint(
+    material: impl Serialize,
+    columns: &plsql_engine::SqlColumnEvidence,
+    bodyless_specs: &[MutationRoutineSource],
+) -> String {
+    if !bodyless_specs.is_empty() {
+        digest(&encoded(&(
+            "source-dependency-specs/v1",
+            material,
+            columns,
+            bodyless_specs,
+        )))
+    } else if columns.relations.is_empty() {
+        digest(&encoded(&material))
+    } else {
+        digest(&encoded(&("sql-column-binding/v1", material, columns)))
+    }
 }
 
 fn required<'a>(row: &'a OracleRow, name: &str) -> Result<&'a str, Unknown> {
@@ -91,7 +113,85 @@ struct Sources {
     root: MutationRoutineSource,
     members: Vec<MutationRoutineSource>,
     dependencies: Vec<Dependency>,
+    sql_columns: plsql_engine::SqlColumnEvidence,
+    bodyless_specs: Vec<MutationRoutineSource>,
     synthetic: bool,
+}
+
+/// Read only column sets for exact local table/view identities. Missing rows,
+/// malformed metadata and read failures provide no binding for that relation.
+pub(crate) async fn sql_column_evidence(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    default_owner: Option<&str>,
+    relations: BTreeSet<(String, String)>,
+) -> plsql_engine::SqlColumnEvidence {
+    let mut evidence = plsql_engine::SqlColumnEvidence {
+        default_owner: default_owner.map(str::to_owned),
+        ..Default::default()
+    };
+    if relations.len() > MAX_MUTATION_SCOPES {
+        return evidence;
+    }
+    let mut budget = MAX_MUTATION_TOTAL_ROWS;
+    for (owner, name) in relations {
+        let Ok(rows) = run_catalog_query(
+            cx,
+            conn,
+            CatalogQueryId::EffectRelationColumns,
+            &[owner.as_str().into(), name.as_str().into(), 4097_i64.into()],
+        )
+        .await
+        else {
+            continue;
+        };
+        let Some(remaining) = budget.checked_sub(rows.len()) else {
+            break;
+        };
+        budget = remaining;
+        if let Some(columns) = relation_columns(&owner, &name, &rows) {
+            evidence
+                .relations
+                .entry(owner)
+                .or_default()
+                .insert(name, columns);
+        }
+    }
+    evidence
+}
+
+fn relation_columns(
+    owner: &str,
+    table: &str,
+    rows: &[OracleRow],
+) -> Option<plsql_engine::SqlRelationColumns> {
+    if rows.is_empty() || rows.len() > 4096 {
+        return None;
+    }
+    let mut columns = plsql_engine::SqlRelationColumns::default();
+    for row in rows {
+        if row.text("OWNER") != Some(owner) || row.text("TABLE_NAME") != Some(table) {
+            return None;
+        }
+        let name = row
+            .text("COLUMN_NAME")
+            .filter(|name| !name.is_empty() && name.len() <= 128)?;
+        if columns.visible.contains(name) || columns.invisible.contains(name) {
+            return None;
+        }
+        let id = row.cell("COLUMN_ID")?;
+        if !id.oracle_type.eq_ignore_ascii_case("NUMBER") {
+            return None;
+        }
+        if id.text().is_none() {
+            columns.invisible.insert(name.into());
+        } else if row.parse_i64("COLUMN_ID")? > 0 {
+            columns.visible.insert(name.into());
+        } else {
+            return None;
+        }
+    }
+    Some(columns)
 }
 
 struct SourceLiteral {
@@ -112,11 +212,16 @@ async fn dependencies(
     owner: &str,
     name: &str,
     kind: &str,
+    dba: bool,
 ) -> Result<Vec<Dependency>, Unknown> {
     let rows = run_catalog_query(
         cx,
         conn,
-        CatalogQueryId::ClosureDependencies,
+        if dba {
+            CatalogQueryId::EffectDependencyDependencies
+        } else {
+            CatalogQueryId::ClosureDependencies
+        },
         &[owner.into(), name.into(), kind.into(), 513_i64.into()],
     )
     .await
@@ -124,35 +229,31 @@ async fn dependencies(
     if rows.len() >= 513 {
         return Err(Unknown::RowCapExhausted);
     }
-    rows.iter()
-        .map(|row| {
-            // An unobserved link column is not proof of a local dependency.
-            if row
-                .cell("REFERENCED_LINK_NAME")
-                .is_none_or(|cell| cell.value.is_some())
-            {
-                return Err(Unknown::UnsupportedMechanism);
-            }
-            if required(row, "TARGET_STATUS")? != "VALID" {
-                return Err(Unknown::SourceUnavailable);
-            }
-            Ok(Dependency {
-                from_owner: owner.into(),
-                from_name: name.into(),
-                from_type: kind.into(),
-                owner: required(row, "REFERENCED_OWNER")?.into(),
-                name: required(row, "REFERENCED_NAME")?.into(),
-                object_type: required(row, "REFERENCED_TYPE")?.into(),
-                object_id: row
-                    .parse_i64("TARGET_OBJECT_ID")
-                    .and_then(|id| u64::try_from(id).ok())
-                    .filter(|id| *id != 0)
-                    .ok_or(Unknown::CatalogIncomplete)?,
-                last_ddl_time: required(row, "TARGET_LAST_DDL_TIME")?.into(),
-                dependency_type: required(row, "DEPENDENCY_TYPE")?.into(),
-            })
-        })
-        .collect()
+    let mut result = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        oraclemcp_db::mutation_closure::complete_effect_dependency_identity(cx, conn, &mut row)
+            .await?;
+        let row = &row;
+        if required(row, "TARGET_STATUS")? != "VALID" {
+            return Err(Unknown::SourceUnavailable);
+        }
+        result.push(Dependency {
+            from_owner: owner.into(),
+            from_name: name.into(),
+            from_type: kind.into(),
+            owner: required(row, "REFERENCED_OWNER")?.into(),
+            name: required(row, "REFERENCED_NAME")?.into(),
+            object_type: required(row, "REFERENCED_TYPE")?.into(),
+            object_id: row
+                .parse_i64("TARGET_OBJECT_ID")
+                .and_then(|id| u64::try_from(id).ok())
+                .filter(|id| *id != 0)
+                .ok_or(Unknown::CatalogIncomplete)?,
+            last_ddl_time: required(row, "TARGET_LAST_DDL_TIME")?.into(),
+            dependency_type: required(row, "DEPENDENCY_TYPE")?.into(),
+        });
+    }
+    Ok(result)
 }
 
 fn expression_source(source: &MutationRoutineSource) -> Result<MutationRoutineSource, Unknown> {
@@ -242,6 +343,7 @@ async fn load_sources(
         } else {
             input.object_type.clone()
         },
+        false,
     )]);
     let mut visited = BTreeSet::new();
     let mut loaded = BTreeSet::from([(
@@ -250,9 +352,10 @@ async fn load_sources(
         root.object_type.clone(),
     )]);
     let mut captured = Vec::new();
+    let mut bodyless_specs = Vec::new();
     let mut bytes = root.source.len();
     let mut rows = input.source_line_count;
-    while let Some((owner, name, kind)) = queue.pop_front() {
+    while let Some((owner, name, kind, dba)) = queue.pop_front() {
         if !visited.insert((owner.clone(), name.clone(), kind.clone())) {
             continue;
         }
@@ -261,17 +364,23 @@ async fn load_sources(
         }
         if kind == "PACKAGE BODY" && loaded.insert((owner.clone(), name.clone(), "PACKAGE".into()))
         {
-            let specification =
-                read_mutation_routine_source(cx, conn, &owner, &name, "PACKAGE", None).await?;
+            let specification = if dba {
+                oraclemcp_db::mutation_closure::read_dba_effect_package_source(
+                    cx, conn, &owner, &name, false,
+                )
+                .await?
+            } else {
+                read_mutation_routine_source(cx, conn, &owner, &name, "PACKAGE", None).await?
+            };
             bytes = bytes.saturating_add(specification.source.len());
             rows = rows.saturating_add(specification.source_line_count);
             if bytes > MAX_MUTATION_SOURCE_BYTES || rows > 16_384 {
                 return Err(Unknown::ClosureCapExhausted);
             }
-            queue.push_back((owner.clone(), name.clone(), "PACKAGE".into()));
+            queue.push_back((owner.clone(), name.clone(), "PACKAGE".into(), dba));
             members.push(specification);
         }
-        let current = dependencies(cx, conn, &owner, &name, &kind).await?;
+        let current = dependencies(cx, conn, &owner, &name, &kind, dba).await?;
         rows = rows.saturating_add(current.len());
         if rows > 16_384 {
             return Err(Unknown::ClosureCapExhausted);
@@ -310,7 +419,7 @@ async fn load_sources(
                     kind.to_owned(),
                 ))
             {
-                let source = read_mutation_routine_source(
+                let visible = read_mutation_routine_source(
                     cx,
                     conn,
                     &dependency.owner,
@@ -318,7 +427,47 @@ async fn load_sources(
                     kind,
                     None,
                 )
-                .await?;
+                .await;
+                let mut dba_source = false;
+                let source = match visible {
+                    Ok(source) => source,
+                    Err(Unknown::SourceUnavailable | Unknown::CatalogIncomplete)
+                        if kind == "PACKAGE BODY" && dependency.object_type == "PACKAGE" =>
+                    {
+                        if let Some(spec) = bodyless_package(
+                            cx,
+                            conn,
+                            &dependency.owner,
+                            &dependency.name,
+                            dependency.object_id,
+                            &dependency.last_ddl_time,
+                        )
+                        .await?
+                        {
+                            rows = rows.saturating_add(spec.source_line_count);
+                            bytes = bytes.saturating_add(spec.source.len());
+                            if bytes > MAX_MUTATION_SOURCE_BYTES
+                                || rows > 16_384
+                                || bodyless_specs.len() >= MAX_MUTATION_SCOPES
+                            {
+                                return Err(Unknown::ClosureCapExhausted);
+                            }
+                            bodyless_specs.push(spec);
+                            captured.push(dependency);
+                            continue;
+                        }
+                        dba_source = true;
+                        oraclemcp_db::mutation_closure::read_dba_effect_package_source(
+                            cx,
+                            conn,
+                            &dependency.owner,
+                            &dependency.name,
+                            true,
+                        )
+                        .await?
+                    }
+                    Err(reason) => return Err(reason),
+                };
                 bytes = bytes.saturating_add(source.source.len());
                 rows = rows.saturating_add(source.source_line_count);
                 if bytes > MAX_MUTATION_SOURCE_BYTES || rows > 16_384 {
@@ -328,6 +477,7 @@ async fn load_sources(
                     dependency.owner.clone(),
                     dependency.name.clone(),
                     kind.to_owned(),
+                    dba_source,
                 ));
                 members.push(source);
             }
@@ -342,10 +492,23 @@ async fn load_sources(
         )
     });
     captured.sort_by_key(encoded);
+    bodyless_specs.sort_by_key(|spec| (spec.owner.clone(), spec.name.clone()));
+    let default_owner = members
+        .iter()
+        .all(|member| member.owner == root.owner)
+        .then_some(root.owner.as_str());
+    let relations = captured
+        .iter()
+        .filter(|dep| matches!(dep.object_type.as_str(), "TABLE" | "VIEW"))
+        .map(|dep| (dep.owner.clone(), dep.name.clone()))
+        .collect();
+    let sql_columns = sql_column_evidence(cx, conn, default_owner, relations).await;
     Ok(Sources {
         root,
         members,
         dependencies: captured,
+        sql_columns,
+        bodyless_specs,
         synthetic,
     })
 }
@@ -637,6 +800,7 @@ fn analyze_for_call_on_stack(
     let run = plsql_engine::analyze_project(plsql_engine::AnalysisRequest {
         project_root: project.path().to_owned(),
         catalog_source: plsql_engine::CatalogSourceConfig::Snapshot(snapshot),
+        sql_columns: sources.sql_columns.clone(),
         cache: plsql_engine::CacheConfig {
             enabled: false,
             ..Default::default()
@@ -844,6 +1008,8 @@ impl EngineMutationEffects {
         let current = load_sources(cx, conn, source).await?;
         if encoded(&sources.members) != encoded(&current.members)
             || sources.dependencies != current.dependencies
+            || sources.sql_columns != current.sql_columns
+            || sources.bodyless_specs != current.bodyless_specs
             || read_closure_database_identity(cx, conn)
                 .await
                 .map_err(|_| Unknown::CatalogUnreadable)?
@@ -851,17 +1017,21 @@ impl EngineMutationEffects {
         {
             return Err(Unknown::EffectSourceMismatch);
         }
-        let fingerprint = digest(&encoded(&(
-            "package-call-engine/v2-output",
-            &identity,
-            source,
-            &sources.members,
-            &sources.dependencies,
-            &effects,
-            &literal_sql,
-            &static_sql,
-            oraclemcp_guard::SYS_EFFECTS_TOML,
-        )));
+        let fingerprint = source_fingerprint(
+            (
+                "package-call-engine/v2-output",
+                &identity,
+                source,
+                &sources.members,
+                &sources.dependencies,
+                &effects,
+                &literal_sql,
+                &static_sql,
+                oraclemcp_guard::SYS_EFFECTS_TOML,
+            ),
+            &sources.sql_columns,
+            &sources.bodyless_specs,
+        );
         Ok(PackageCallEffects {
             fact_key: oraclemcp_db::ClosureFactKey {
                 dbid: identity.dbid,
@@ -1183,8 +1353,9 @@ impl MutationEffectOracle for EngineMutationEffects {
             // the engine must independently have exactly one source unit too.
             reference.overload = None;
         }
-        let effects = crate::plsql_tools::PlsqlSideEffectOracle::from_analysis_run(&run)
-            .routine_effects(&reference);
+        let effects =
+            crate::plsql_tools::PlsqlSideEffectOracle::from_live_source(&run, &sources.sql_columns)
+                .routine_effects(&reference);
         if effects
             .iter()
             .any(|effect| effect == RoutineEffect::Unknown)
@@ -1204,6 +1375,8 @@ impl MutationEffectOracle for EngineMutationEffects {
         let current = load_sources(cx, conn, source).await?;
         if encoded(&sources.members) != encoded(&current.members)
             || sources.dependencies != current.dependencies
+            || sources.sql_columns != current.sql_columns
+            || sources.bodyless_specs != current.bodyless_specs
             || read_closure_database_identity(cx, conn)
                 .await
                 .map_err(|_| Unknown::CatalogUnreadable)?
@@ -1211,16 +1384,20 @@ impl MutationEffectOracle for EngineMutationEffects {
         {
             return Err(Unknown::EffectSourceMismatch);
         }
-        let fingerprint = digest(&encoded(&(
-            "mutation-engine/v1",
-            identity,
-            source,
-            sources.synthetic,
-            &sources.members,
-            &sources.dependencies,
-            &effects,
-            oraclemcp_guard::SYS_EFFECTS_TOML,
-        )));
+        let fingerprint = source_fingerprint(
+            (
+                "mutation-engine/v1",
+                identity,
+                source,
+                sources.synthetic,
+                &sources.members,
+                &sources.dependencies,
+                &effects,
+                oraclemcp_guard::SYS_EFFECTS_TOML,
+            ),
+            &sources.sql_columns,
+            &sources.bodyless_specs,
+        );
         Ok(MutationRoutineProof {
             use_context: source.use_context,
             source_sha256: source.source_sha256.clone(),

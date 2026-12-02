@@ -16536,10 +16536,21 @@ mod source_impact_preview {
         assert_eq!(effects["status"], "computed", "{effects}");
         assert_eq!(
             effect_names(&effects["value"]["before"]),
-            ["ReadDb"],
+            ["ReadDb", "Unknown"],
             "{effects}"
         );
-        assert_eq!(effect_names(&effects["value"]["after"]), ["ReadDb", "Dml"]);
+        assert_eq!(
+            effect_names(&effects["value"]["after"]),
+            ["ReadDb", "Dml", "Unknown"]
+        );
+        for side in ["before", "after"] {
+            assert_eq!(
+                effects["value"]["observations"][side],
+                json!([
+                    {"kind":"unbound_sql_name","routine":"APP.F","identifier":"ID"}
+                ])
+            );
+        }
         assert_eq!(effect_names(&effects["value"]["added"]), ["Dml"]);
         assert!(effects["value"]["engine_version"].is_string());
         assert_eq!(

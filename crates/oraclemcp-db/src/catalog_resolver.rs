@@ -6108,9 +6108,71 @@ mod tests {
     }
 
     #[test]
+    fn hidden_effect_dependency_needs_one_exact_dba_object() {
+        use crate::mutation_closure::complete_effect_dependency_identity;
+        use oraclemcp_guard::mutation_closure::MutationUnavailableReason;
+        let hidden = row(&[
+            ("REFERENCED_OWNER", Some("SYS")),
+            ("REFERENCED_NAME", Some("PKG")),
+            ("REFERENCED_TYPE", Some("PACKAGE")),
+            ("REFERENCED_LINK_NAME", None),
+            ("TARGET_STATUS", None),
+            ("TARGET_LAST_DDL_TIME", None),
+            ("TARGET_OBJECT_ID", None),
+        ]);
+        let object = row(&[
+            ("OWNER", Some("SYS")),
+            ("OBJECT_NAME", Some("PKG")),
+            ("OBJECT_TYPE", Some("PACKAGE")),
+            ("STATUS", Some("VALID")),
+            ("OBJECT_ID", Some("34")),
+            ("LAST_DDL_TIME", Some("2026-01-01T10:00:00")),
+        ]);
+        run_with_cx(|cx| async move {
+            let conn = ScriptedRows::new([vec![object.clone()]]);
+            let mut observed = hidden.clone();
+            assert_eq!(
+                complete_effect_dependency_identity(&cx, &conn, &mut observed).await,
+                Ok(true)
+            );
+            assert_eq!(observed.parse_i64("TARGET_OBJECT_ID"), Some(34));
+            assert_eq!(observed.text("TARGET_STATUS"), Some("VALID"));
+            assert_eq!(
+                observed.text("TARGET_LAST_DDL_TIME"),
+                Some("2026-01-01T10:00:00")
+            );
+            assert_eq!(
+                complete_effect_dependency_identity(&cx, &conn, &mut observed).await,
+                Ok(false)
+            );
+            let queries = conn.queries.lock().unwrap().clone();
+            assert_eq!(
+                queries,
+                [(
+                    CatalogQueryId::EffectDependencyObject.spec().sql.to_owned(),
+                    vec!["SYS".into(), "PKG".into(), "PACKAGE".into()]
+                )]
+            );
+            for response in [
+                Ok(vec![]),
+                Ok(vec![object.clone(), object]),
+                Err(DbError::Internal("DBA_OBJECTS unavailable".into())),
+            ] {
+                let mut missing = hidden.clone();
+                let conn = ScriptedRows::results([response]);
+                assert_eq!(
+                    complete_effect_dependency_identity(&cx, &conn, &mut missing).await,
+                    Err(MutationUnavailableReason::CatalogIncomplete)
+                );
+                assert_eq!(missing, hidden);
+            }
+        });
+    }
+
+    #[test]
     fn catalog_query_sql_is_const_for_every_variant() {
         let specs = CatalogQueryId::ALL.map(CatalogQueryId::spec);
-        assert_eq!(specs.len(), 202);
+        assert_eq!(specs.len(), 209);
         let mut cases = Vec::new();
         for (id, spec) in CatalogQueryId::ALL.into_iter().zip(specs) {
             let _: &'static str = spec.sql;

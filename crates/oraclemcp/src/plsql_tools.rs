@@ -379,6 +379,7 @@ pub fn classifier_from_analysis_run(run: &plsql_engine::AnalysisRun) -> Classifi
 #[derive(Clone)]
 pub struct PlsqlSideEffectOracle {
     graph: Arc<DepGraph>,
+    catalog_reads: HashSet<EdgeId>,
     invocations: Arc<InvocationIndexV1>,
     catalog: Option<Arc<CatalogSnapshot>>,
     catalog_complete: bool,
@@ -391,11 +392,52 @@ impl PlsqlSideEffectOracle {
         let source_trustworthy = run.completeness.posture == CompletenessPosture::Clean;
         Self {
             graph: Arc::new(run.dep_graph.clone()),
+            catalog_reads: HashSet::new(),
             invocations: Arc::new(run.invocation_index.clone()),
             catalog: run.catalog.clone().map(Arc::new),
             catalog_complete: run.catalog.is_some(),
             source_trustworthy,
         }
+    }
+
+    /// Corroborate source-extracted table reads using the same connection's
+    /// compiled dependencies and column evidence. All other edges keep the
+    /// ordinary adapter's High-confidence requirement.
+    pub(crate) fn from_live_source(
+        run: &plsql_engine::AnalysisRun,
+        columns: &plsql_engine::SqlColumnEvidence,
+    ) -> Self {
+        let mut oracle = Self::from_analysis_run(run);
+        let Some(catalog) = &run.catalog else {
+            return oracle;
+        };
+        let graph = &run.dep_graph;
+        for edge in &graph.edges {
+            if edge.kind != EdgeKind::Reads
+                || edge.confidence.level != ConfidenceLevel::Medium
+                || !graph
+                    .evidence
+                    .get(&edge.id)
+                    .is_some_and(|e| e.code == "PLSQL-DEP-003")
+                || !graph.provenance.get(&edge.id).is_some_and(|p| {
+                    matches!(
+                        p.resolution_strategy,
+                        ResolutionStrategy::LocalLexical | ResolutionStrategy::SameSchemaLookup
+                    )
+                })
+            {
+                continue;
+            }
+            let (Some(caller), Some(target)) =
+                (graph.nodes.get(&edge.from), graph.nodes.get(&edge.to))
+            else {
+                continue;
+            };
+            if corroborated_table_read(catalog, columns, caller, target) {
+                oracle.catalog_reads.insert(edge.id);
+            }
+        }
+        oracle
     }
 
     fn routine_purity_by_candidates(&self, candidates: &[String]) -> Purity {
@@ -483,7 +525,7 @@ impl PlsqlSideEffectOracle {
             if self
                 .outgoing_edges(node.id)
                 .iter()
-                .any(|edge| !is_high_confidence(edge))
+                .any(|edge| !is_high_confidence(edge) && !self.catalog_reads.contains(&edge.id))
             {
                 return unknown_effects();
             }
@@ -980,6 +1022,68 @@ fn is_proven_side_effect_edge(kind: EdgeKind) -> bool {
             | EdgeKind::OperatorOnly
             | EdgeKind::ExternalIo
     )
+}
+
+fn corroborated_table_read(
+    catalog: &CatalogSnapshot,
+    columns: &plsql_engine::SqlColumnEvidence,
+    caller: &Node,
+    target: &Node,
+) -> bool {
+    use plsql_catalog::{CatalogDependencyKind, ObjectType};
+    let caller_kind = match caller.identity_kind {
+        NodeIdentityKind::StandaloneFunction => ObjectType::Function,
+        NodeIdentityKind::StandaloneProcedure => ObjectType::Procedure,
+        NodeIdentityKind::Trigger => ObjectType::Trigger,
+        _ => return false,
+    };
+    if !matches!(
+        target.identity_kind,
+        NodeIdentityKind::Table | NodeIdentityKind::Unknown
+    ) {
+        return false;
+    }
+    let Some((owner, routine)) = caller.logical_id.as_str().split_once('.') else {
+        return false;
+    };
+    let target_name = target.logical_id.as_str();
+    let Some((schema, table)) = target_name.split_once('.').or_else(|| {
+        columns
+            .default_owner
+            .as_deref()
+            .filter(|schema| *schema == owner)
+            .map(|schema| (schema, target_name))
+    }) else {
+        return false;
+    };
+    let Some(names) = columns
+        .relations
+        .get(schema)
+        .and_then(|tables| tables.get(table))
+    else {
+        return false;
+    };
+    if names.visible.is_empty() && names.invisible.is_empty() {
+        return false;
+    }
+    let symbols = &catalog.interner;
+    catalog
+        .schemas
+        .values()
+        .flat_map(|schema| &schema.dependencies)
+        .any(|dep| {
+            dep.dependency_kind == CatalogDependencyKind::Hard
+                && dep.via_db_link.is_none()
+                && dep.object_type == caller_kind
+                && dep.referenced_type == Some(ObjectType::Table)
+                && symbols.resolve(dep.owner.symbol()) == Some(owner)
+                && symbols.resolve(dep.name.symbol()) == Some(routine)
+                && dep
+                    .referenced_owner
+                    .and_then(|id| symbols.resolve(id.symbol()))
+                    == Some(schema)
+                && symbols.resolve(dep.referenced_name.symbol()) == Some(table)
+        })
 }
 
 fn is_high_confidence(edge: &Edge) -> bool {
@@ -3123,8 +3227,15 @@ pub(crate) const ENGINE_VERSION: &str = env!("OMCP_BUILD_PLSQL_ENGINE_VERSION");
 pub(crate) struct SourceImpactAnalysis {
     pub effects: RoutineEffectsV1,
     pub unknown_reasons: Vec<String>,
+    pub observations: Vec<SourceImpactObservation>,
     /// SAST refuses source with syntax errors; effects are still reported.
     pub sast: Result<SourceSast, ErrorEnvelope>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum SourceImpactObservation {
+    UnboundSqlName { routine: String, identifier: String },
 }
 
 pub(crate) struct SourceSast {
@@ -3186,6 +3297,7 @@ fn analyze_source_impact_on_stack(source: &str) -> Result<SourceImpactAnalysis, 
     })?;
     let mut effects = RoutineEffectsV1::default();
     let mut unknown_reasons = BTreeSet::new();
+    let mut observations = Vec::new();
     if run.completeness.posture != CompletenessPosture::Clean {
         unknown_reasons.insert(format!(
             "analysis posture is {:?}",
@@ -3210,12 +3322,17 @@ fn analyze_source_impact_on_stack(source: &str) -> Result<SourceImpactAnalysis, 
         if !closure.clean && closure.unknown_reasons.is_empty() {
             unknown_reasons.insert(format!("{id}: invocation closure is not clean"));
         }
-        unknown_reasons.extend(
-            closure
-                .unknown_reasons
-                .iter()
-                .map(|reason| format!("{id}: {reason}")),
-        );
+        for reason in closure.unknown_reasons {
+            if let Some(identifier) =
+                reason.strip_prefix("unresolved SQL value or zero-argument call: ")
+            {
+                observations.push(SourceImpactObservation::UnboundSqlName {
+                    routine: id.clone(),
+                    identifier: identifier.to_owned(),
+                });
+            }
+            unknown_reasons.insert(format!("{id}: {reason}"));
+        }
     }
     if !unknown_reasons.is_empty() {
         effects = effects.union(&unknown_effects());
@@ -3233,6 +3350,7 @@ fn analyze_source_impact_on_stack(source: &str) -> Result<SourceImpactAnalysis, 
     Ok(SourceImpactAnalysis {
         effects,
         unknown_reasons: unknown_reasons.into_iter().collect(),
+        observations,
         sast,
     })
 }
@@ -3880,11 +3998,33 @@ mod tests {
         add_node(&mut graph, 2, "APP.ORDERS", NodeIdentityKind::Table);
         add_edge(&mut graph, 1, 1, 2, EdgeKind::Reads);
         let mut run = analysis_run(graph, Some(empty_catalog()));
-        add_source_unit(
-            &mut run,
-            "APP.LOOKUP",
-            "BEGIN SELECT ID INTO n FROM APP.ORDERS; END;",
-        );
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("lookup.sql"),
+            "CREATE FUNCTION APP.LOOKUP RETURN NUMBER IS n NUMBER; BEGIN SELECT ID INTO n FROM APP.ORDERS; RETURN n; END;"
+        ).unwrap();
+        let mut sql_columns = plsql_engine::SqlColumnEvidence::default();
+        sql_columns
+            .relations
+            .entry("APP".into())
+            .or_default()
+            .insert(
+                "ORDERS".into(),
+                plsql_engine::SqlRelationColumns {
+                    visible: BTreeSet::from(["ID".into()]),
+                    ..Default::default()
+                },
+            );
+        run.invocation_index = analyze_project(AnalysisRequest {
+            project_root: project.path().to_owned(),
+            sql_columns,
+            cache: plsql_engine::CacheConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap()
+        .invocation_index;
         run
     }
 
@@ -4112,6 +4252,20 @@ mod tests {
             effects,
             "graph confidence cannot erase a source-proven refusal"
         );
+    }
+
+    #[test]
+    fn adapter_read_with_no_column_evidence_is_unknown() {
+        let run = adapter_read_run();
+        let mut unbound = analysis_run(run.dep_graph, run.catalog);
+        add_source_unit(
+            &mut unbound,
+            "APP.LOOKUP",
+            "BEGIN SELECT ID INTO n FROM APP.ORDERS; END;",
+        );
+        let effects = PlsqlSideEffectOracle::from_analysis_run(&unbound)
+            .routine_effects(&adapter_reference("LOOKUP"));
+        assert_eq!(effects, unknown_effects());
     }
 
     #[test]

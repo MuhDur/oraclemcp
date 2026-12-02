@@ -434,6 +434,20 @@ pub enum CatalogQueryId {
     ColumnConflict,
     /// One relation's column identity.
     RelationColumn,
+    /// Named columns and wildcard visibility on a compiled routine's relation.
+    EffectRelationColumns,
+    /// Read the definer identity of a compiled dependency.
+    EffectDependencyAuthid,
+    /// Read compiler settings of a compiled dependency.
+    EffectDependencySettings,
+    /// Read complete source lines of a compiled dependency.
+    EffectDependencySource,
+    /// Read local dependencies of a database-wide compiled source.
+    EffectDependencyDependencies,
+    /// Count a package specification and every body in the current edition.
+    EffectPackageParts,
+    /// Exact database-wide identity for an already observed local dependency.
+    EffectDependencyObject,
     /// Exact column type before interpreting a dotted value path.
     ColumnPathType,
     /// JSON constraint or native JSON column visibility for one exact column.
@@ -825,7 +839,7 @@ pub enum ReadQueryProvenance {
 
 impl CatalogQueryId {
     /// Every query ID, used by exhaustive contract tests.
-    pub const ALL: [Self; 202] = [
+    pub const ALL: [Self; 209] = [
         Self::SessionContext,
         Self::SessionRoles,
         Self::PolicyObservationSessionContext,
@@ -842,6 +856,13 @@ impl CatalogQueryId {
         Self::VirtualColumnsForRelations32,
         Self::ColumnConflict,
         Self::RelationColumn,
+        Self::EffectRelationColumns,
+        Self::EffectDependencyAuthid,
+        Self::EffectDependencySettings,
+        Self::EffectDependencySource,
+        Self::EffectDependencyDependencies,
+        Self::EffectPackageParts,
+        Self::EffectDependencyObject,
         Self::ColumnPathType,
         Self::JsonColumn,
         Self::JsonConstraint,
@@ -1250,6 +1271,83 @@ impl CatalogQueryId {
                 RELATION_COLUMN_SQL,
                 TTT,
                 "resolve a relation column",
+                InternalProof,
+                NameResolution,
+            ),
+            Self::EffectRelationColumns => (
+                "SELECT owner, table_name, column_name, column_id FROM SYS.all_tab_columns \
+                 WHERE owner = :1 AND table_name = :2 AND ROWNUM <= :3",
+                TTI,
+                "bind columns of a local relation in a stored source effect proof",
+                InternalProof,
+                NameResolution,
+            ),
+            Self::EffectDependencyAuthid => (
+                "SELECT authid, subprogram_id, overload FROM (SELECT authid, subprogram_id, overload FROM SYS.dba_procedures \
+                   WHERE owner = :1 AND object_name = :2 \
+                     AND ((:3 IS NULL AND procedure_name IS NULL) OR procedure_name = :4) \
+                   ORDER BY subprogram_id) WHERE ROWNUM <= :5",
+                TTNNI,
+                "read the definer identity of a compiled dependency",
+                DictionaryMetadata,
+                Diagnostic,
+            ),
+            Self::EffectDependencySettings => (
+                "SELECT plsql_optimize_level, plsql_code_type, plsql_debug, plsql_warnings, \
+                        plsql_ccflags, nls_length_semantics, plscope_settings \
+                   FROM (SELECT plsql_optimize_level, plsql_code_type, plsql_debug, plsql_warnings, \
+                                plsql_ccflags, nls_length_semantics, plscope_settings \
+                         FROM SYS.dba_plsql_object_settings WHERE owner = :1 AND name = :2 AND type = :3) \
+                  WHERE ROWNUM <= :4",
+                TTTI,
+                "read compiler settings of a compiled dependency",
+                DictionaryMetadata,
+                Diagnostic,
+            ),
+            Self::EffectDependencySource => (
+                "SELECT line, text FROM (SELECT line, text FROM SYS.dba_source \
+                   WHERE owner=:1 AND name=:2 AND type=:3 ORDER BY line) WHERE ROWNUM <= :4",
+                TTTI,
+                "read complete source lines of a compiled dependency",
+                DictionaryMetadata,
+                Diagnostic,
+            ),
+            Self::EffectDependencyDependencies => (
+                "SELECT referenced_owner, referenced_name, referenced_type, referenced_link_name, dependency_type, \
+                        target_object_id, target_last_ddl_time, target_status \
+                   FROM (SELECT d.referenced_owner, d.referenced_name, d.referenced_type, d.referenced_link_name, d.dependency_type, \
+                                o.object_id AS target_object_id, \
+                                TO_CHAR(o.last_ddl_time,'YYYY-MM-DD\"T\"HH24:MI:SS') AS target_last_ddl_time, \
+                                o.status AS target_status \
+                         FROM SYS.dba_dependencies d LEFT JOIN SYS.dba_objects o \
+                           ON o.owner=d.referenced_owner AND o.object_name=d.referenced_name \
+                          AND o.object_type=d.referenced_type \
+                         WHERE d.owner=:1 AND d.name=:2 AND d.type=:3 \
+                         ORDER BY d.referenced_owner,d.referenced_name,d.referenced_type,d.dependency_type) \
+                  WHERE ROWNUM <= :4",
+                TTTI,
+                "read local dependencies of a database-wide compiled source",
+                DictionaryMetadata,
+                Diagnostic,
+            ),
+            Self::EffectPackageParts => (
+                "SELECT COUNT(CASE WHEN object_type='PACKAGE' THEN 1 END) AS spec_count, \
+                        MAX(CASE WHEN object_type='PACKAGE' THEN object_id END) AS spec_id, \
+                        COUNT(CASE WHEN object_type='PACKAGE BODY' THEN 1 END) AS body_count \
+                   FROM SYS.dba_objects WHERE owner=:1 AND object_name=:2 AND subobject_name IS NULL \
+                    AND object_type IN ('PACKAGE','PACKAGE BODY')",
+                TT,
+                "distinguish an authoritative bodyless package from a hidden package body",
+                InternalProof,
+                NameResolution,
+            ),
+            Self::EffectDependencyObject => (
+                "SELECT owner, object_name, object_type, status, object_id, \
+                        TO_CHAR(last_ddl_time,'YYYY-MM-DD\"T\"HH24:MI:SS') AS last_ddl_time \
+                   FROM SYS.dba_objects WHERE owner=:1 AND object_name=:2 AND object_type=:3 \
+                    AND subobject_name IS NULL AND ROWNUM <= 2",
+                TTT,
+                "reconcile one local compiled dependency with its current object identity",
                 InternalProof,
                 NameResolution,
             ),

@@ -1147,6 +1147,69 @@ impl Collector<'_> {
     }
 }
 
+/// Fill an entirely NULL ALL_OBJECTS join for an observed local dependency.
+/// The returned flag identifies rows whose object identity came from DBA_OBJECTS.
+pub async fn complete_effect_dependency_identity(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    dependency: &mut OracleRow,
+) -> Result<bool, MutationUnavailableReason> {
+    use MutationUnavailableReason::{CatalogIncomplete, IdentityMismatch, UnsupportedMechanism};
+    if optional(dependency, "REFERENCED_LINK_NAME")?.is_some() {
+        return Err(UnsupportedMechanism);
+    }
+    let columns = [
+        ("TARGET_STATUS", "STATUS"),
+        ("TARGET_OBJECT_ID", "OBJECT_ID"),
+        ("TARGET_LAST_DDL_TIME", "LAST_DDL_TIME"),
+    ];
+    let mut nulls = 0;
+    for (target, _) in columns {
+        nulls += usize::from(optional(dependency, target)?.is_none());
+    }
+    if nulls == 0 {
+        return Ok(false);
+    }
+    if nulls != columns.len() {
+        return Err(CatalogIncomplete);
+    }
+    let owner = required(dependency, "REFERENCED_OWNER")?;
+    let name = required(dependency, "REFERENCED_NAME")?;
+    let kind = required(dependency, "REFERENCED_TYPE")?;
+    let rows = run_catalog_query(cx, conn, CatalogQueryId::EffectDependencyObject,
+        &[owner.into(), name.into(), kind.into()]).await.map_err(|_| {
+            tracing::warn!("Incomplete dependency identity: SYS.DBA_OBJECTS unavailable; check the documented catalog grant");
+            CatalogIncomplete
+        })?;
+    let [object] = rows.as_slice() else {
+        tracing::warn!(
+            "Incomplete dependency identity: SYS.DBA_OBJECTS did not return one matching row"
+        );
+        return Err(CatalogIncomplete);
+    };
+    if object.text("OWNER") != Some(owner)
+        || object.text("OBJECT_NAME") != Some(name)
+        || object.text("OBJECT_TYPE") != Some(kind)
+    {
+        return Err(IdentityMismatch);
+    }
+    if object.parse_i64("OBJECT_ID").is_none_or(|id| id <= 0) {
+        return Err(CatalogIncomplete);
+    }
+    for (_, from) in columns {
+        required(object, from)?;
+    }
+    for (key, cell) in &mut dependency.columns {
+        if let Some((_, from)) = columns
+            .iter()
+            .find(|(target, _)| key.eq_ignore_ascii_case(target))
+        {
+            *cell = object.cell(from).ok_or(CatalogIncomplete)?.clone();
+        }
+    }
+    Ok(true)
+}
+
 /// Read one complete, valid, definer-rights source object with bounded physical
 /// lines and compiler settings. This supplies source data, never effect authority.
 pub async fn read_mutation_routine_source(
@@ -1171,6 +1234,41 @@ pub async fn read_pinned_mutation_routine_source(
     member: Option<&str>,
     subprogram_id: Option<u32>,
 ) -> Result<MutationRoutineSource, MutationUnavailableReason> {
+    read_effect_source(
+        cx,
+        conn,
+        owner,
+        name,
+        object_type,
+        (member, subprogram_id),
+        false,
+    )
+    .await
+}
+
+/// Read a transitive package unit already identified by a compiled dependency.
+/// Uses the same source, settings, AUTHID and identity checks as a visible unit.
+pub async fn read_dba_effect_package_source(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    owner: &str,
+    name: &str,
+    body: bool,
+) -> Result<MutationRoutineSource, MutationUnavailableReason> {
+    let kind = if body { "PACKAGE BODY" } else { "PACKAGE" };
+    read_effect_source(cx, conn, owner, name, kind, (None, None), true).await
+}
+
+async fn read_effect_source(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    owner: &str,
+    name: &str,
+    object_type: &str,
+    selected_member: (Option<&str>, Option<u32>),
+    dba: bool,
+) -> Result<MutationRoutineSource, MutationUnavailableReason> {
+    let (member, subprogram_id) = selected_member;
     if !matches!(
         object_type,
         "TRIGGER" | "FUNCTION" | "PROCEDURE" | "PACKAGE" | "PACKAGE BODY" | "TYPE BODY"
@@ -1178,17 +1276,34 @@ pub async fn read_pinned_mutation_routine_source(
     {
         return Err(MutationUnavailableReason::UnsupportedMechanism);
     }
-    let object_rows = run_catalog_query(
-        cx,
-        conn,
-        CatalogQueryId::ClosureMemberObject,
-        &[owner.into(), name.into(), object_type.into(), 2_i64.into()],
-    )
-    .await
+    let object_rows = if dba {
+        run_catalog_query(
+            cx,
+            conn,
+            CatalogQueryId::EffectDependencyObject,
+            &[owner.into(), name.into(), object_type.into()],
+        )
+        .await
+    } else {
+        run_catalog_query(
+            cx,
+            conn,
+            CatalogQueryId::ClosureMemberObject,
+            &[owner.into(), name.into(), object_type.into(), 2_i64.into()],
+        )
+        .await
+    }
     .map_err(|_| MutationUnavailableReason::SourceUnavailable)?;
     let [object] = object_rows.as_slice() else {
         return Err(MutationUnavailableReason::SourceUnavailable);
     };
+    if dba
+        && (object.text("OWNER") != Some(owner)
+            || object.text("OBJECT_NAME") != Some(name)
+            || object.text("OBJECT_TYPE") != Some(object_type))
+    {
+        return Err(MutationUnavailableReason::IdentityMismatch);
+    }
     if required(object, "STATUS")? != "VALID" {
         return Err(MutationUnavailableReason::SourceUnavailable);
     }
@@ -1198,11 +1313,17 @@ pub async fn read_pinned_mutation_routine_source(
         .filter(|id| *id != 0)
         .ok_or(MutationUnavailableReason::CatalogIncomplete)?;
     let last_ddl_time = required(object, "LAST_DDL_TIME")?.to_owned();
-    let subprogram_id = if matches!(object_type, "FUNCTION" | "PROCEDURE" | "PACKAGE BODY") {
+    let subprogram_id = if matches!(object_type, "FUNCTION" | "PROCEDURE" | "PACKAGE BODY")
+        || (dba && object_type == "PACKAGE")
+    {
         let rows = run_catalog_query(
             cx,
             conn,
-            CatalogQueryId::ClosureRoutineAuthid,
+            if dba {
+                CatalogQueryId::EffectDependencyAuthid
+            } else {
+                CatalogQueryId::ClosureRoutineAuthid
+            },
             &[
                 owner.into(),
                 name.into(),
@@ -1233,7 +1354,7 @@ pub async fn read_pinned_mutation_routine_source(
             .and_then(|id| u32::try_from(id).ok())
             .ok_or(MutationUnavailableReason::CatalogIncomplete)?;
         if id == 0 {
-            if object_type != "PACKAGE BODY" || member.is_some() {
+            if !matches!(object_type, "PACKAGE" | "PACKAGE BODY") || member.is_some() {
                 return Err(MutationUnavailableReason::CatalogIncomplete);
             }
             None
@@ -1265,7 +1386,11 @@ pub async fn read_pinned_mutation_routine_source(
     let settings = run_catalog_query(
         cx,
         conn,
-        CatalogQueryId::ClosureCompilerSettings,
+        if dba {
+            CatalogQueryId::EffectDependencySettings
+        } else {
+            CatalogQueryId::ClosureCompilerSettings
+        },
         &[owner.into(), name.into(), object_type.into(), 2_i64.into()],
     )
     .await
@@ -1299,7 +1424,11 @@ pub async fn read_pinned_mutation_routine_source(
     let source_rows = run_catalog_query(
         cx,
         conn,
-        CatalogQueryId::ClosureSource,
+        if dba {
+            CatalogQueryId::EffectDependencySource
+        } else {
+            CatalogQueryId::ClosureSource
+        },
         &[
             owner.into(),
             name.into(),
@@ -1308,8 +1437,18 @@ pub async fn read_pinned_mutation_routine_source(
         ],
     )
     .await
-    .map_err(|_| MutationUnavailableReason::SourceUnavailable)?;
+    .map_err(|_| {
+        if dba {
+            tracing::warn!("Incomplete package dependency: SYS.DBA_SOURCE unavailable; check the documented catalog grant");
+        }
+        MutationUnavailableReason::SourceUnavailable
+    })?;
     if source_rows.is_empty() || source_rows.len() >= 16_385 {
+        if dba {
+            tracing::warn!(
+                "Incomplete package dependency: SYS.DBA_SOURCE did not return the bounded source"
+            );
+        }
         return Err(MutationUnavailableReason::SourceUnavailable);
     }
     let mut source = String::new();

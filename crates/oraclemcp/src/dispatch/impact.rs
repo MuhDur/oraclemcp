@@ -762,6 +762,7 @@ pub(super) fn compute_effects_impact(change: &SourceChange<'_>) -> FieldStatus<V
             }
         };
         let after_set: BTreeSet<_> = after.effects.iter().collect();
+        let mut before_observations = Value::Null;
         let unknown_diff = || {
             (
                 Value::Null,
@@ -779,16 +780,20 @@ pub(super) fn compute_effects_impact(change: &SourceChange<'_>) -> FieldStatus<V
             )
         };
         let (before, before_status, before_unknown, added, removed) = match change.before {
-            StoredSource::Absent => (
-                Value::Null,
-                "no_stored_source",
-                Value::Array(Vec::new()),
-                names(&after_set),
-                Value::Array(Vec::new()),
-            ),
+            StoredSource::Absent => {
+                before_observations = json!([]);
+                (
+                    Value::Null,
+                    "no_stored_source",
+                    Value::Array(Vec::new()),
+                    names(&after_set),
+                    Value::Array(Vec::new()),
+                )
+            }
             StoredSource::Text(source) => match analyze_source_impact(source) {
                 Ok(before) => {
                     let before_set: BTreeSet<_> = before.effects.iter().collect();
+                    before_observations = json!(before.observations);
                     (
                         names(&before_set),
                         "computed",
@@ -812,6 +817,7 @@ pub(super) fn compute_effects_impact(change: &SourceChange<'_>) -> FieldStatus<V
                 "added": added,
                 "removed": removed,
                 "unknown_reasons": {"before": before_unknown, "after": after.unknown_reasons},
+                "observations": {"before": before_observations, "after": after.observations},
                 "engine_version": crate::plsql_tools::ENGINE_VERSION,
                 "ruleset_digest": hex_digest(&crate::plsql_tools::sast_ruleset_digest()),
             }),
@@ -2402,11 +2408,32 @@ mod tests {
         #[test]
         fn impact_effects_before_after_dml_added() {
             let value = effects(StoredSource::Text(READ_ONLY_FN), Some(DML_FN));
-            assert_eq!(names(&value["before"]), ["ReadDb"], "{value}");
-            assert_eq!(names(&value["after"]), ["ReadDb", "Dml"], "{value}");
+            assert_eq!(names(&value["before"]), ["ReadDb", "Unknown"], "{value}");
+            assert_eq!(
+                names(&value["after"]),
+                ["ReadDb", "Dml", "Unknown"],
+                "{value}"
+            );
+            for side in ["before", "after"] {
+                assert_eq!(value["observations"][side], unbound_id());
+            }
             assert_eq!(names(&value["added"]), ["Dml"], "{value}");
             assert!(names(&value["removed"]).is_empty(), "{value}");
             assert_eq!(value["before_status"], "computed");
+        }
+
+        fn unbound_id() -> Value {
+            json!([{"kind": "unbound_sql_name", "routine": "APP.F", "identifier": "ID"}])
+        }
+
+        #[test]
+        fn candidate_bound_local_has_no_sql_name_uncertainty() {
+            let source = "CREATE FUNCTION APP.F(p NUMBER) RETURN NUMBER IS n NUMBER; BEGIN SELECT p INTO n FROM APP.T; RETURN n; END;";
+            let report = effects(StoredSource::Text(READ_ONLY_FN), Some(source));
+            assert_eq!(report["observations"]["before"], unbound_id());
+            assert_eq!(report["observations"]["after"], json!([]));
+            assert_eq!(names(&report["after"]), ["ReadDb"]);
+            assert_eq!(names(&report["removed"]), ["Unknown"]);
         }
 
         #[test]
@@ -2424,10 +2451,9 @@ mod tests {
                 names(&value["after"]).iter().any(|e| e == "Unknown"),
                 "{value}"
             );
-            assert!(
-                names(&value["added"]).iter().any(|e| e == "Unknown"),
-                "{value}"
-            );
+            assert_eq!(names(&value["added"]), ["DynamicSql"]);
+            assert_eq!(value["observations"]["before"], unbound_id());
+            assert_eq!(value["observations"]["after"], json!([]));
             assert!(
                 !value["unknown_reasons"]["after"]
                     .as_array()
@@ -2452,7 +2478,11 @@ mod tests {
                 "{value}"
             );
             let new = effects(StoredSource::Absent, Some(DML_FN));
-            assert_eq!(names(&new["added"]), ["ReadDb", "Dml"], "{new}");
+            assert!(value["observations"]["before"].is_null());
+            assert_eq!(value["observations"]["after"], unbound_id());
+            assert_eq!(new["observations"]["before"], json!([]));
+            assert_eq!(new["observations"]["after"], unbound_id());
+            assert_eq!(names(&new["added"]), ["ReadDb", "Dml", "Unknown"], "{new}");
         }
 
         #[test]

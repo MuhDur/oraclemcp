@@ -205,6 +205,10 @@ impl Default for RoutineReadPolicy {
 pub(super) struct ClosureBinding {
     closure: RoutineClosure,
     key: ClosureFactKey,
+    #[cfg(feature = "plsql-intelligence")]
+    sql_columns: plsql_engine::SqlColumnEvidence,
+    #[cfg(feature = "plsql-intelligence")]
+    package_specs: Vec<oraclemcp_db::mutation_closure::MutationRoutineSource>,
     calls: Vec<CallResolution>,
 }
 
@@ -358,8 +362,30 @@ impl PreparedClassifier {
             let keys: Vec<_> = self.bindings.iter().map(|binding| &binding.key).collect();
             let bytes = serde_json::to_vec(&(&self.profile, self.generation, keys))
                 .expect("closure keys serialize");
+            let mut hash = Sha256::new();
+            hash.update(bytes);
+            #[cfg(feature = "plsql-intelligence")]
+            if self
+                .bindings
+                .iter()
+                .any(|binding| !binding.sql_columns.relations.is_empty())
+            {
+                let columns: Vec<_> = self
+                    .bindings
+                    .iter()
+                    .map(|binding| &binding.sql_columns)
+                    .collect();
+                hash.update(b"\0sql-columns/v1\0");
+                hash.update(serde_json::to_vec(&columns).expect("bound column facts serialize"));
+            }
+            #[cfg(feature = "plsql-intelligence")]
+            if self.bindings.iter().any(|b| !b.package_specs.is_empty()) {
+                let specs: Vec<_> = self.bindings.iter().map(|b| &b.package_specs).collect();
+                hash.update(b"\0bodyless-packages/v1\0");
+                hash.update(serde_json::to_vec(&specs).expect("package source facts serialize"));
+            }
             material.push_str(";engine-closure/v1:");
-            for byte in Sha256::digest(bytes) {
+            for byte in hash.finalize() {
                 use std::fmt::Write;
                 write!(material, "{byte:02x}").expect("String formatting");
             }
@@ -411,9 +437,19 @@ impl PreparedClassifier {
                 return Err(stale());
             }
             #[cfg(feature = "plsql-intelligence")]
-            engine::prove_read_dependencies(cx, conn, &cache, &current, &self.read_policy)
-                .await
-                .map_err(|_| stale())?;
+            {
+                if engine::source_columns(cx, conn, &current).await != binding.sql_columns {
+                    return Err(stale());
+                }
+                for spec in &binding.package_specs {
+                    crate::mutation_closure::revalidate_bodyless_package(cx, conn, spec)
+                        .await
+                        .map_err(|_| stale())?;
+                }
+                engine::prove_read_dependencies(cx, conn, &cache, &current, &self.read_policy)
+                    .await
+                    .map_err(|_| stale())?;
+            }
         }
         self.require_current_generation()
     }
@@ -670,11 +706,15 @@ mod engine {
             let root = root.ok_or("routine_identity_unresolved")?;
             let (closure, facts, sources) =
                 load_closure(cx, conn, cache, root.clone(), policy).await?;
-            let effects = analyze(&facts, &sources, &root)?;
+            let sql_columns = source_columns(cx, conn, &facts).await;
+            let package_specs = package_specs(cx, conn, &facts).await?;
+            let effects = analyze(&facts, &sources, &root, sql_columns.clone())?;
             oracle.effects.insert(key, effects);
             bindings.push(ClosureBinding {
                 closure,
                 key: facts.key,
+                sql_columns,
+                package_specs,
                 calls: resolutions,
             });
         }
@@ -807,10 +847,8 @@ mod engine {
                         });
                     }
                     "TABLE" | "VIEW" | "SEQUENCE" => {}
-                    "PACKAGE"
-                        if dependency.owner == "SYS"
-                            && matches!(dependency.name.as_str(), "STANDARD" | "DBMS_STANDARD") => {
-                    }
+                    // Checked against the actual source and body status below.
+                    "PACKAGE" => {}
                     _ => return Err("dependency_kind_unproven"),
                 }
             }
@@ -1006,10 +1044,81 @@ mod engine {
         builder.finish().map_err(|_| "catalog_normalization_failed")
     }
 
+    pub(super) async fn package_specs(
+        cx: &Cx,
+        conn: &dyn OracleConnection,
+        facts: &ClosureFacts,
+    ) -> Result<Vec<oraclemcp_db::mutation_closure::MutationRoutineSource>, &'static str> {
+        let mut specs = BTreeMap::new();
+        let mut bytes = 0;
+        for dep in &facts.dependencies {
+            if dep.object_type != "PACKAGE"
+                || (dep.owner == "SYS" && matches!(dep.name.as_str(), "STANDARD" | "DBMS_STANDARD"))
+            {
+                continue;
+            }
+            let key = (&dep.owner, &dep.name, dep.object_id, &dep.last_ddl_time);
+            if specs.contains_key(&key) {
+                continue;
+            }
+            let spec = crate::mutation_closure::bodyless_package(
+                cx,
+                conn,
+                &dep.owner,
+                &dep.name,
+                u64::try_from(dep.object_id).map_err(|_| "dependency_identity_unproven")?,
+                &dep.last_ddl_time,
+            )
+            .await
+            .map_err(|_| "dependency_package_source_unproven")?
+            .ok_or("dependency_kind_unproven")?;
+            bytes += spec.source.len();
+            if bytes > oraclemcp_db::mutation_closure::MAX_MUTATION_SOURCE_BYTES {
+                return Err("engine_source_limit");
+            }
+            specs.insert(key, spec);
+        }
+        Ok(specs.into_values().collect())
+    }
+
+    fn definer_owner(members: &[MemberFact]) -> Option<&str> {
+        members
+            .first()
+            .and_then(|member| name(&member.routine).ok())
+            .map(|(owner, _)| owner)
+            .filter(|owner| {
+                members.iter().all(|member| {
+                    name(&member.routine).is_ok_and(|(schema, _)| schema == *owner)
+                        && member.authid == "DEFINER"
+                })
+            })
+    }
+
+    pub(super) async fn source_columns(
+        cx: &Cx,
+        conn: &dyn OracleConnection,
+        facts: &ClosureFacts,
+    ) -> plsql_engine::SqlColumnEvidence {
+        let relations = facts
+            .dependencies
+            .iter()
+            .filter(|dep| matches!(dep.object_type.as_str(), "TABLE" | "VIEW"))
+            .map(|dep| (dep.owner.clone(), dep.name.clone()))
+            .collect();
+        crate::mutation_closure::sql_column_evidence(
+            cx,
+            conn,
+            definer_owner(&facts.members),
+            relations,
+        )
+        .await
+    }
+
     fn analyze(
         facts: &ClosureFacts,
         sources: &[(MemberFact, String)],
         root: &RoutineRef,
+        sql_columns: plsql_engine::SqlColumnEvidence,
     ) -> Result<oraclemcp_guard::RoutineEffectsV1, &'static str> {
         let project = tempfile::tempdir().map_err(|_| "engine_init_failed")?;
         for (index, (member, source)) in sources.iter().enumerate() {
@@ -1023,13 +1132,14 @@ mod engine {
         let run = plsql_engine::analyze_project(plsql_engine::AnalysisRequest {
             project_root: project.path().to_owned(),
             catalog_source: plsql_engine::CatalogSourceConfig::Snapshot(catalog_path),
+            sql_columns: sql_columns.clone(),
             cache: plsql_engine::CacheConfig {
                 enabled: false,
                 ..Default::default()
             },
             ..Default::default()
         });
-        effects_from_engine_result(run, facts, root)
+        effects_from_engine_result(run, facts, root, &sql_columns)
     }
 
     /// Proves one trusted VPD policy function for a read on the executing
@@ -1139,6 +1249,7 @@ mod engine {
         run: Result<plsql_engine::AnalysisRun, plsql_engine::EngineError>,
         facts: &ClosureFacts,
         root: &RoutineRef,
+        sql_columns: &plsql_engine::SqlColumnEvidence,
     ) -> Result<oraclemcp_guard::RoutineEffectsV1, &'static str> {
         let run = run.map_err(|_| "engine_init_failed")?;
         if run.completeness.posture != CompletenessPosture::Clean {
@@ -1177,7 +1288,7 @@ mod engine {
         if run.catalog.is_none() || !run.completeness.catalog_available {
             return Err("engine_catalog_missing");
         }
-        let oracle = crate::plsql_tools::PlsqlSideEffectOracle::from_analysis_run(&run);
+        let oracle = crate::plsql_tools::PlsqlSideEffectOracle::from_live_source(&run, sql_columns);
         let effects = oracle.routine_effects(root);
         if effects
             .iter()
@@ -1226,6 +1337,85 @@ mod engine {
             }
         }
 
+        #[test]
+        fn unqualified_relations_require_a_single_definer_schema() {
+            let definer = member();
+            let mut other = definer.clone();
+            assert_eq!(
+                definer_owner(&[definer.clone(), other.clone()]),
+                Some("APP")
+            );
+            other.authid = "CURRENT_USER".into();
+            assert_eq!(definer_owner(std::slice::from_ref(&other)), None);
+            assert_eq!(definer_owner(&[definer.clone(), other.clone()]), None);
+            other.authid = "DEFINER".into();
+            other.routine.schema = Some(RoutineIdentifier::new("SECOND_OWNER", true));
+            assert_eq!(definer_owner(&[definer, other]), None);
+        }
+
+        #[test]
+        fn source_effects_bind_only_catalog_columns_of_the_read_relation() {
+            let member = member();
+            let mut facts = facts(&member);
+            facts.dependencies.push(oraclemcp_db::DependencyFact {
+                member: member.routine.clone(),
+                owner: "APP".into(),
+                name: "T".into(),
+                object_type: "TABLE".into(),
+                dependency_type: "HARD".into(),
+                object_id: 2,
+                last_ddl_time: "unit fixture".into(),
+                status: "VALID".into(),
+            });
+            let mut columns = plsql_engine::SqlColumnEvidence::default();
+            columns.relations.entry("APP".into()).or_default().insert(
+                "T".into(),
+                plsql_engine::SqlRelationColumns {
+                    visible: std::collections::BTreeSet::from(["N".into()]),
+                    ..Default::default()
+                },
+            );
+            for (expression, expect_column) in [("N", true), ("LOOKUP_VALUE", false)] {
+                let source = format!(
+                    "FUNCTION FX RETURN NUMBER IS v NUMBER; BEGIN SELECT {expression} INTO v FROM APP.T; RETURN v; END;"
+                );
+                let proof = analyze(
+                    &facts,
+                    &[(member.clone(), source)],
+                    &member.routine,
+                    columns.clone(),
+                );
+                if expect_column {
+                    assert_eq!(
+                        proof,
+                        Ok(oraclemcp_guard::RoutineEffectsV1::new([
+                            RoutineEffect::ReadDb
+                        ]))
+                    );
+                } else {
+                    assert_eq!(proof, Err("engine_closure_catalog_mismatch"));
+                }
+            }
+            let source = [(member.clone(),
+                "FUNCTION FX RETURN NUMBER IS v NUMBER; BEGIN SELECT N INTO v FROM APP.T; RETURN v; END;".to_owned())];
+            assert!(analyze(&facts, &source, &member.routine, Default::default()).is_err());
+            for change in ["caller", "target", "dependency_kind", "object_kind"] {
+                let mut changed = facts.clone();
+                let dep = &mut changed.dependencies[0];
+                match change {
+                    "caller" => dep.member.member = RoutineIdentifier::new("SECOND_ROUTINE", true),
+                    "target" => dep.name = "SECOND_TABLE".into(),
+                    "dependency_kind" => dep.dependency_type = "REF".into(),
+                    _ => dep.object_type = "VIEW".into(),
+                }
+                assert_eq!(
+                    analyze(&changed, &source, &member.routine, columns.clone()),
+                    Err("engine_closure_unknown"),
+                    "{change}"
+                );
+            }
+        }
+
         fn classifier_for(
             source: &str,
             restriction: Option<OperatorPureFunctionAllowlist>,
@@ -1236,6 +1426,7 @@ mod engine {
                 &facts(&member),
                 &[(member.clone(), source.into())],
                 &member.routine,
+                Default::default(),
             ) {
                 effects.insert("APP.FX".into(), proven);
             }
@@ -1260,6 +1451,7 @@ mod engine {
                 &facts(&member),
                 &[(member.clone(), source.into())],
                 &member.routine,
+                Default::default(),
             ) {
                 effects.insert("APP.FX".into(), proven);
             }
@@ -1552,7 +1744,8 @@ mod engine {
                         member.clone(),
                         "FUNCTION FX(n NUMBER) RETURN NUMBER IS BEGIN RETURN n; END;".into()
                     )],
-                    &member.routine
+                    &member.routine,
+                    Default::default(),
                 )
                 .is_err()
             );
@@ -1601,7 +1794,12 @@ mod engine {
                 ..Default::default()
             });
             assert_eq!(
-                effects_from_engine_result(run, &facts(&member), &member.routine),
+                effects_from_engine_result(
+                    run,
+                    &facts(&member),
+                    &member.routine,
+                    &Default::default()
+                ),
                 Err("engine_init_failed")
             );
             let fallback = PreparedClassifier::unknown(Some("synthetic".into()), 1);
@@ -1644,7 +1842,12 @@ mod engine {
                 run.diagnostics
             );
             assert_eq!(
-                effects_from_engine_result(Ok(run), &facts(&member), &member.routine),
+                effects_from_engine_result(
+                    Ok(run),
+                    &facts(&member),
+                    &member.routine,
+                    &Default::default()
+                ),
                 Err("engine_run_not_clean")
             );
         }
@@ -1954,14 +2157,20 @@ mod generation_tests {
                 }],
                 dml_targets: Vec::new(),
             };
-            let key = extract_closure_facts(&cx, &conn, &closure, Some(cache.generation().0))
+            let facts = extract_closure_facts(&cx, &conn, &closure, Some(cache.generation().0))
                 .await
-                .unwrap()
-                .key;
+                .unwrap();
+            #[cfg(feature = "plsql-intelligence")]
+            let sql_columns = engine::source_columns(&cx, &conn, &facts).await;
+            let key = facts.key;
             let mut proof = PreparedClassifier::unknown(Some("dev".into()), 0);
             proof.bindings.push(ClosureBinding {
                 closure: closure.clone(),
                 key: key.clone(),
+                #[cfg(feature = "plsql-intelligence")]
+                sql_columns,
+                #[cfg(feature = "plsql-intelligence")]
+                package_specs: Vec::new(),
                 calls: vec![CallResolution {
                     candidate: candidate.clone(),
                     arguments: Vec::new(),
