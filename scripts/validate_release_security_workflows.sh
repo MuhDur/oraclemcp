@@ -443,7 +443,7 @@ if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid.Value)
 if (-not $acl.AreAccessRulesProtected) { throw "inherited DACL at $Path" }
 if ($rules.Count -ne 1) { throw "DACL is not owner-only at $Path" }
 $rule.FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl -or
-if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch" -and $env:ORACLEMCP_WINDOWS_ACL_NEGATIVE -eq "true") {
+if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch" -and $env:CI_WINDOWS_ACL_NEGATIVE -eq "true") {
 $acl.AddAccessRule($broad)
 Set-Acl -LiteralPath $auditDirectory -AclObject $acl
 Assert-PrivateWindowsPath $auditDirectory
@@ -454,6 +454,9 @@ Assert-PrivateWindowsPath $proposals
 Assert-PrivateWindowsPath $proposalFiles[0].FullName
 WINDOWS_RELEASE_COMMANDS
 require "$RELEASE_WORKFLOW" 'windows_acl_negative_rehearsal:'
-require_exact "$RELEASE_WORKFLOW" "          ORACLEMCP_WINDOWS_ACL_NEGATIVE: \${{ github.event_name == 'workflow_dispatch' && inputs.windows_acl_negative_rehearsal }}"
+require_exact "$RELEASE_WORKFLOW" "          CI_WINDOWS_ACL_NEGATIVE: \${{ github.event_name == 'workflow_dispatch' && inputs.windows_acl_negative_rehearsal }}"
+
+# The service treats every ORACLEMCP_ variable as product configuration.
+forbid "$RELEASE_WORKFLOW" 'ORACLEMCP_WINDOWS_ACL_NEGATIVE'
 
 echo "release-security-workflows: OK dashboard, MCP, image, artifact, and recovery contracts"

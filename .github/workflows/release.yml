@@ -620,7 +620,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          ORACLEMCP_WINDOWS_ACL_NEGATIVE: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_acl_negative_rehearsal }}
+          CI_WINDOWS_ACL_NEGATIVE: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_acl_negative_rehearsal }}
         run: |
           $ErrorActionPreference = "Stop"
           $target = "${{ matrix.target }}"
@@ -750,7 +750,7 @@ jobs:
                 $rule.PropagationFlags -ne [Security.AccessControl.PropagationFlags]::None) { throw "unexpected DACL at $Path" }
           }
           $auditDirectory = Split-Path -Parent $audit
-          if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch" -and $env:ORACLEMCP_WINDOWS_ACL_NEGATIVE -eq "true") {
+          if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch" -and $env:CI_WINDOWS_ACL_NEGATIVE -eq "true") {
             $acl = Get-Acl -LiteralPath $auditDirectory
             $world = [Security.Principal.SecurityIdentifier]::new("S-1-1-0")
             $broad = [Security.AccessControl.FileSystemAccessRule]::new($world, [Security.AccessControl.FileSystemRights]::ReadAndExecute, [Security.AccessControl.InheritanceFlags]"ContainerInherit, ObjectInherit", [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow)
