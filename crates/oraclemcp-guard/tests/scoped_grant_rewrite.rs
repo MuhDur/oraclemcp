@@ -151,9 +151,10 @@ fn parse_one(sql: &str) -> Statement {
     statements.remove(0)
 }
 
-fn number(expr: &Expr, binds: &BTreeMap<String, i64>) -> i64 {
+fn number(expr: &Expr, row: &BTreeMap<&str, i64>, binds: &BTreeMap<String, i64>) -> i64 {
     match expr {
-        Expr::Nested(inner) => number(inner, binds),
+        Expr::Nested(inner) => number(inner, row, binds),
+        Expr::Identifier(identifier) => row[identifier.value.as_str()],
         Expr::Value(value) => match &value.value {
             Value::Number(text, _) => text.parse().unwrap(),
             Value::Placeholder(name) => binds[name.trim_start_matches(':')],
@@ -171,20 +172,11 @@ fn evaluate(expr: &Expr, row: &BTreeMap<&str, i64>, binds: &BTreeMap<String, i64
             op: BinaryOperator::And,
             right,
         } => evaluate(left, row, binds) && evaluate(right, row, binds),
-        Expr::BinaryOp { left, op, right } => {
-            let Expr::Identifier(identifier) = left.as_ref() else {
-                if let Expr::Identifier(identifier) = right.as_ref() {
-                    let value = number(left, binds);
-                    return compare(value, op.clone(), row[identifier.value.as_str()]);
-                }
-                panic!("expected row identifier in comparison")
-            };
-            compare(
-                row[identifier.value.as_str()],
-                op.clone(),
-                number(right, binds),
-            )
-        }
+        Expr::BinaryOp { left, op, right } => compare(
+            number(left, row, binds),
+            op.clone(),
+            number(right, row, binds),
+        ),
         _ => panic!("unsupported property expression: {expr}"),
     }
 }
@@ -317,6 +309,85 @@ fn grant_precount_and_reserved_cap_share_the_verified_predicate() {
             plan.reserved_execution_sql(&other),
             Err(DmlPlanError::GrantMismatch)
         ));
+    }
+}
+
+#[test]
+fn reserved_delete_selects_the_counted_rows_through_the_breach_detection_row() {
+    let grant = grant_for("DELETE", predicate("TENANT_ID", "7"));
+    let binding = grant.binding().clone();
+    let policy = Parser::new(&OracleDialect {})
+        .try_with_sql("ID <= 15")
+        .unwrap()
+        .parse_expr()
+        .unwrap();
+    let plan = plan(
+        "DELETE FROM APP.ORDERS WHERE ID >= 10",
+        &grant,
+        Some(policy),
+        5,
+    )
+    .unwrap();
+    let store = oraclemcp_guard::ScopedGrantStore::new();
+    let id = store.issue(grant).unwrap();
+    let count = plan.grant_precount().unwrap();
+    let Statement::Query(query) = parse_one(&count.positional_sql().unwrap()) else {
+        panic!("expected the guarded COUNT query");
+    };
+    let sqlparser::ast::SetExpr::Select(select) = *query.body else {
+        panic!("expected one COUNT query block");
+    };
+    let count_predicate = select.selection.unwrap();
+    let count_binds = BTreeMap::from([("1".to_owned(), 7)]);
+    let delete_binds = BTreeMap::from([(plan.grant_binds()[0].name().to_owned(), 7)]);
+    let rows = [
+        (9, 7),
+        (10, 7),
+        (11, 8),
+        (11, 7),
+        (16, 7),
+        (12, 7),
+        (13, 7),
+        (14, 7),
+        (15, 7),
+    ];
+    let mut counted = Vec::new();
+    for (id, tenant) in rows {
+        let row = BTreeMap::from([("ID", id), ("TENANT_ID", tenant)]);
+        if evaluate(&count_predicate, &row, &count_binds) {
+            counted.push((id, tenant));
+        }
+    }
+    assert_eq!(
+        counted,
+        [(10, 7), (11, 7), (12, 7), (13, 7), (14, 7), (15, 7)]
+    );
+
+    for reserved in [0, 2, 5] {
+        let reservation = store.reserve(&id, &binding, reserved).unwrap();
+        let Statement::Delete(delete) =
+            parse_one(&plan.reserved_execution_sql(&reservation).unwrap())
+        else {
+            panic!("expected the reserved DELETE sent to Oracle");
+        };
+        let delete_predicate = delete.selection.unwrap();
+        let mut selected = Vec::new();
+        for (id, tenant) in rows {
+            // Oracle assigns the next ROWNUM to a qualifying row.
+            let row = BTreeMap::from([
+                ("ID", id),
+                ("TENANT_ID", tenant),
+                ("ROWNUM", selected.len() as i64 + 1),
+            ]);
+            if evaluate(&delete_predicate, &row, &delete_binds) {
+                selected.push((id, tenant));
+            }
+        }
+        assert_eq!(
+            selected,
+            counted[..reserved as usize + 1],
+            "reservation of {reserved} rows"
+        );
     }
 }
 
