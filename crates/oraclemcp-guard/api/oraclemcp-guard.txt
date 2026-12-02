@@ -3033,6 +3033,7 @@ pub oraclemcp_guard::impact_binding::UnavailableReason::Busy
 pub oraclemcp_guard::impact_binding::UnavailableReason::CatalogUnavailable
 pub oraclemcp_guard::impact_binding::UnavailableReason::ChallengeRequired
 pub oraclemcp_guard::impact_binding::UnavailableReason::ConnectionFailed
+pub oraclemcp_guard::impact_binding::UnavailableReason::CustomToolQuarantined
 pub oraclemcp_guard::impact_binding::UnavailableReason::EngineFailed
 pub oraclemcp_guard::impact_binding::UnavailableReason::EngineNotWired
 pub oraclemcp_guard::impact_binding::UnavailableReason::FlashbackCapabilityUnavailable
@@ -18449,6 +18450,7 @@ pub oraclemcp_guard::UnavailableReason::Busy
 pub oraclemcp_guard::UnavailableReason::CatalogUnavailable
 pub oraclemcp_guard::UnavailableReason::ChallengeRequired
 pub oraclemcp_guard::UnavailableReason::ConnectionFailed
+pub oraclemcp_guard::UnavailableReason::CustomToolQuarantined
 pub oraclemcp_guard::UnavailableReason::EngineFailed
 pub oraclemcp_guard::UnavailableReason::EngineNotWired
 pub oraclemcp_guard::UnavailableReason::FlashbackCapabilityUnavailable

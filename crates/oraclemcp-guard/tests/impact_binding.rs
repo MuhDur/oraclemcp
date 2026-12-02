@@ -1379,6 +1379,13 @@ fn status_encoding_changes_decisive_digest() {
 
 #[test]
 fn every_known_error_class_keeps_a_distinct_unavailable_reason() {
+    assert_eq!(
+        serde_json::to_value(UnavailableReason::from_error_class(
+            oraclemcp_error::ErrorClass::CustomToolQuarantined
+        ))
+        .unwrap(),
+        "custom_tool_quarantined"
+    );
     let mut reasons = std::collections::BTreeSet::new();
     let mut digests = std::collections::BTreeSet::new();
     for class in oraclemcp_error::ErrorClass::ALL {

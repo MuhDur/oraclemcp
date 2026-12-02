@@ -63,6 +63,8 @@ pub enum UnavailableReason {
     NotCollected,
     /// A completed count probe did not return one unsigned Oracle NUMBER.
     ProbeValueUnparseable,
+    /// The signed custom tool was quarantined after its execution proof changed or failed.
+    CustomToolQuarantined,
 }
 
 impl UnavailableReason {
@@ -80,6 +82,7 @@ impl UnavailableReason {
             ErrorClass::RuntimeStateRequired => Self::RuntimeStateRequired,
             ErrorClass::ChallengeRequired => Self::ChallengeRequired,
             ErrorClass::RepreviewRequired => Self::RepreviewRequired,
+            ErrorClass::CustomToolQuarantined => Self::CustomToolQuarantined,
             ErrorClass::ImpactDecisiveUnavailable => Self::ImpactDecisiveUnavailable,
             ErrorClass::ImpactDecisiveTruncated => Self::ImpactDecisiveTruncated,
             ErrorClass::LeaseRequired => Self::LeaseRequired,
@@ -143,6 +146,7 @@ impl UnavailableReason {
             Self::ImpactDecisiveTruncated => 38,
             Self::NotCollected => 39,
             Self::ProbeValueUnparseable => 40,
+            Self::CustomToolQuarantined => 41,
         }
     }
 }
