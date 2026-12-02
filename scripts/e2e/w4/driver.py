@@ -1854,7 +1854,7 @@ def active_cancel_marker_count(connection, marker, blocked_on_row=False):
            "ON Q.SQL_ID = S.SQL_ID AND Q.CHILD_NUMBER = S.SQL_CHILD_NUMBER "
            "WHERE S.STATUS = 'ACTIVE' AND INSTR(Q.SQL_TEXT, :marker) > 0")
     if blocked_on_row:
-        sql += " AND S.EVENT = 'enq: TX - row lock contention'"
+        sql += " AND S.STATE = 'WAITING' AND S.EVENT = 'enq: TX - row lock contention'"
     return connection.cursor().execute(sql, {"marker": marker}).fetchone()[0]
 
 
@@ -5893,7 +5893,24 @@ def alias_and_refusal_verifiers_selftest():
     print(compact({"selftest": "alias_state_audit_and_all_typed_refusal_next_steps", "verdict": "pass"}))
 
 
+def current_row_lock_wait_selftest():
+    import sqlite3
+    with contextlib.closing(sqlite3.connect(":memory:")) as observer:
+        observer.execute("CREATE TABLE V$SQL (SQL_ID, CHILD_NUMBER, SQL_TEXT)")
+        observer.execute("CREATE TABLE V$SESSION (SQL_ID, SQL_CHILD_NUMBER, STATUS, STATE, EVENT)")
+        observer.execute("INSERT INTO V$SQL VALUES ('holder', 0, 'UPDATE /* W4MARK_TX */ t SET n = 1')")
+        observer.execute("INSERT INTO V$SESSION VALUES ('holder', 0, 'ACTIVE', NULL, "
+                         "'enq: TX - row lock contention')")
+        for state, expected in [("WAITING", 1), ("WAITED KNOWN TIME", 0), ("WAITED SHORT TIME", 0)]:
+            observer.execute("UPDATE V$SESSION SET STATE = ?", (state,))
+            count = active_cancel_marker_count(observer, "W4MARK_TX", blocked_on_row=True)
+            require(count == expected, f"row-lock barrier counted {count} sessions in state {state}")
+            require(active_cancel_marker_count(observer, "W4MARK_TX") == 1,
+                    "the marked SQL should still be active after its row wait ends")
+
+
 def selftest():
+    current_row_lock_wait_selftest()
     ci_verdict_selftest()
     alias_and_refusal_verifiers_selftest()
     timeout_budget_selftest()
