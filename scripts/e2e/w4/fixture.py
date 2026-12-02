@@ -80,6 +80,15 @@ def cross_name(run_id):
     return "W4X_" + run_id_or_refuse(run_id)
 
 
+def limited_name(run_id):
+    return "W4L_" + run_id_or_refuse(run_id)
+
+
+def run_schemas(run):
+    names = (run["owner"], run["cross"])
+    return (*names, run["limited"]) if run.get("limited") else names
+
+
 def exact_identifier(value):
     if IDENTIFIER.fullmatch(value) is None:
         refuse(f"invalid Oracle identifier: {value!r}")
@@ -237,13 +246,16 @@ def require_registry(connection):
         refuse("W4_RIG ownership marker exists without W4_RUNS")
 
 
-def register_run(connection, run_id, token):
+def register_run(connection, run_id, token, with_limited=False):
     owner, cross = owner_name(run_id), cross_name(run_id)
     inventory = {"owner": owner, "cross": cross,
                  "objects": [{"owner": owner, "type": kind, "name": prefix + run_id} for kind, prefix in OWNER_OBJECTS]
                             + [{"owner": cross, "type": kind, "name": prefix + run_id} for kind, prefix in CROSS_OBJECTS],
                  "policy": "P_SECURE_" + run_id,
                  "masking_column": "SECRET_TEXT"}
+    if with_limited:
+        inventory["limited"] = limited_name(run_id)
+        inventory["objects"].append({"owner": limited_name(run_id), "type": "TABLE", "name": "T_RUN_" + run_id})
     connection.cursor().execute(
         f"INSERT INTO {REGISTRY}(RUN_ID,TOKEN,OWNER_NAME,CROSS_NAME,VERDICT,OBJECTS_JSON) VALUES (:1,:2,:3,:4,'SETTING_UP',:5)",
         (run_id, token, owner, cross, json.dumps(inventory, sort_keys=True)))
@@ -251,12 +263,15 @@ def register_run(connection, run_id, token):
     return inventory
 
 
-def create_fixture_user(admin, name):
+def create_fixture_user(admin, name, reader=False):
     exact_identifier(name)
     password = secrets.token_hex(15)
     cursor = admin.cursor()
     cursor.execute(f'CREATE USER {name} IDENTIFIED BY "{password}"')
-    cursor.execute(f"GRANT CREATE SESSION, CREATE TABLE, CREATE VIEW, CREATE SEQUENCE, CREATE PROCEDURE, CREATE TRIGGER, CREATE TYPE, UNLIMITED TABLESPACE TO {name}")
+    privileges = "CREATE SESSION, CREATE TABLE, UNLIMITED TABLESPACE"
+    if not reader:
+        privileges += ", CREATE VIEW, CREATE SEQUENCE, CREATE PROCEDURE, CREATE TRIGGER, CREATE TYPE"
+    cursor.execute(f"GRANT {privileges} TO {name}")
     return password
 
 
@@ -355,8 +370,12 @@ def recorded_run(connection, run_id):
     token, owner, cross, verdict, inventory = row
     if owner != owner_name(run_id) or cross != cross_name(run_id):
         refuse(f"{run_id}: registry schema names disagree with exact run id")
-    return {"run_id": run_id, "token": token, "owner": owner, "cross": cross,
-            "verdict": verdict, "inventory": json.loads(inventory.read() if hasattr(inventory, "read") else inventory)}
+    inventory = json.loads(inventory.read() if hasattr(inventory, "read") else inventory)
+    limited = inventory.get("limited")
+    if "limited" in inventory and limited != limited_name(run_id):
+        refuse(f"{run_id}: registry limited-reader name disagrees with exact run id")
+    return {"run_id": run_id, "token": token, "owner": owner, "cross": cross, "limited": limited,
+            "verdict": verdict, "inventory": inventory}
 
 
 def user_exists(connection, username):
@@ -365,7 +384,7 @@ def user_exists(connection, username):
 
 
 def verify_sentinel(connection, run):
-    for username in (run["owner"], run["cross"]):
+    for username in run_schemas(run):
         if not user_exists(connection, username):
             continue
         table = "T_RUN_" + run["run_id"]
@@ -399,14 +418,14 @@ def filter_run_owned_sessions(rows, run):
     equality against the registry-bound owner/cross names; a name prefix, a
     different run id, or a NULL/system user is never selected.
     """
-    allowed = {run["owner"], run["cross"]}
+    allowed = run_schemas(run)
     return [(row[0], row[1], row[2]) for row in rows if row[2] in allowed]
 
 
 def run_owned_sessions(connection, run):
     rows = connection.cursor().execute(
-        "SELECT SID, SERIAL#, USERNAME FROM V$SESSION WHERE USERNAME IN (:1,:2)",
-        (run["owner"], run["cross"])).fetchall()
+        "SELECT SID, SERIAL#, USERNAME FROM V$SESSION WHERE USERNAME IN (:1,:2,:3)",
+        (run["owner"], run["cross"], run.get("limited"))).fetchall()
     return filter_run_owned_sessions(rows, run)
 
 
@@ -424,7 +443,7 @@ def session_still_run_owned(connection, run, sid, serial):
     row = connection.cursor().execute(
         "SELECT USERNAME FROM V$SESSION WHERE SID=:1 AND SERIAL#=:2",
         (sid, serial)).fetchone()
-    return row is not None and row[0] in {run["owner"], run["cross"]}
+    return row is not None and row[0] in run_schemas(run)
 
 
 def wait_for_run_sessions(connection, run, seconds):
@@ -469,8 +488,8 @@ def quiesce_run_sessions(connection, run):
 def inventory_status(connection, run, version):
     cursor = connection.cursor()
     actual = set(cursor.execute(
-        "SELECT OWNER,OBJECT_TYPE,OBJECT_NAME FROM DBA_OBJECTS WHERE OWNER IN (:1,:2)",
-        (run["owner"], run["cross"])).fetchall())
+        "SELECT OWNER,OBJECT_TYPE,OBJECT_NAME FROM DBA_OBJECTS WHERE OWNER IN (:1,:2,:3)",
+        (run["owner"], run["cross"], run.get("limited"))).fetchall())
     expected = {(item["owner"], item["type"], item["name"])
                 for item in run["inventory"]["objects"]}
     missing = sorted(expected - actual)
@@ -507,12 +526,18 @@ def inventory_status(connection, run, version):
         (run["cross"], "T_CROSS_" + run["run_id"], run["owner"])).fetchone()[0]
     if grant != 1:
         missing.append((run["cross"], "GRANT", "cross-owner SELECT"))
+    if run.get("limited"):
+        grantees = cursor.execute(
+            "SELECT GRANTEE FROM DBA_SYS_PRIVS WHERE PRIVILEGE='SELECT ANY DICTIONARY' AND GRANTEE IN (:1,:2)",
+            (run["cross"], run["limited"])).fetchall()
+        if grantees != [(run["cross"],)]:
+            missing.append((run["cross"], "GRANT", "only the supported cross reader has SELECT ANY DICTIONARY"))
     return {"expected": len(expected) + 1, "present": len(expected & actual) + count,
             "missing": missing, "objects": sorted(expected & actual)}
 
 
 def setup(lane, settings, requested_id=None, owner_password_sink=None,
-          cross_password_sink=None):
+          cross_password_sink=None, limited_password_sink=None):
     run_id = run_id_or_refuse(requested_id or new_run_id())
     admin, version = connect_admin(lane, settings)
     owner = cross = None
@@ -520,7 +545,7 @@ def setup(lane, settings, requested_id=None, owner_password_sink=None,
     try:
         ensure_registry(admin)
         token = secrets.token_hex(16).upper()
-        register_run(admin, run_id, token)
+        register_run(admin, run_id, token, with_limited=limited_password_sink is not None)
         registered = True
         owner_password = create_fixture_user(admin, owner_name(run_id))
         if owner_password_sink is not None:
@@ -543,6 +568,18 @@ def setup(lane, settings, requested_id=None, owner_password_sink=None,
         seed_fixture(owner, cross, run_id, version)
         owner.cursor().execute(f"GRANT SELECT ON T_RUN_{run_id} TO {cross_name(run_id)}")
         owner.cursor().execute(f"GRANT SELECT ON T_TYPES_{run_id} TO {cross_name(run_id)}")
+        if limited_password_sink is not None:
+            limited = limited_name(run_id)
+            limited_password = create_fixture_user(admin, limited, reader=True)
+            with oracledb.connect(user=limited, password=limited_password, dsn=settings["dsn"]) as reader:
+                create_sentinel(reader, run_id, token)
+            limited_password_sink(limited_password)
+            owner.cursor().execute(f"GRANT SELECT ON T_RUN_{run_id} TO {limited}")
+            owner.cursor().execute(f"GRANT SELECT ON T_TYPES_{run_id} TO {limited}")
+            cross.cursor().execute(f"GRANT SELECT ON T_CROSS_{run_id} TO {limited}")
+            # Revoking this privilege invalidates the grantee's stored PL/SQL.
+            # Keep it for the lifetime of the supported identity.
+            admin.cursor().execute(f"GRANT SELECT ANY DICTIONARY TO {cross_name(run_id)}")
         cross.commit()
         prove_fga_handler_canary(owner, run_id)
         run = recorded_run(admin, run_id)
@@ -568,7 +605,7 @@ def setup(lane, settings, requested_id=None, owner_password_sink=None,
 
 def exact_drop_sql(username, run_id):
     run_id_or_refuse(run_id)
-    if username not in {owner_name(run_id), cross_name(run_id)}:
+    if username not in {owner_name(run_id), cross_name(run_id), limited_name(run_id)}:
         refuse("DROP USER target is not an exact schema name for this run")
     return f"DROP USER {exact_identifier(username)} CASCADE"
 
@@ -606,7 +643,7 @@ def teardown_one(connection, lane, run_id):
     dropped, dropped_objects, errors = [], [], []
     sessions_remaining = []
     try:
-        # Verify both identities before any destructive statement. A name
+        # Verify every registered identity before any destructive statement. A name
         # alone is never proof that a schema still belongs to this run.
         verify_sentinel(connection, run)
         drop_policy_if_present(connection, run)
@@ -617,7 +654,7 @@ def teardown_one(connection, lane, run_id):
         if sessions_remaining:
             for sid, serial, username in sessions_remaining:
                 errors.append(f"{username}: session {sid},{serial} still present after bounded reap")
-        for username in (run["owner"], run["cross"]):
+        for username in run_schemas(run):
             if not user_exists(connection, username):
                 continue
             objects = connection.cursor().execute(
@@ -632,7 +669,7 @@ def teardown_one(connection, lane, run_id):
     except Exception as exc:
         errors.append(f"{type(exc).__name__}: {exc}")
         event(run_id, "teardown", "refuse_or_fail", False, time.monotonic(), type(exc).__name__)
-    leftovers = [name for name in (run["owner"], run["cross"]) if user_exists(connection, name)]
+    leftovers = [name for name in run_schemas(run) if user_exists(connection, name)]
     verdict = "PASS" if not errors and not leftovers else "FAIL"
     connection.cursor().execute(
         f"UPDATE {REGISTRY} SET FINISHED_AT=SYSTIMESTAMP, VERDICT=:1 WHERE RUN_ID=:2", (verdict, run_id))
@@ -680,7 +717,7 @@ def janitor_one_connection(connection, lane, hours):
     for (run_id,) in rows:
         try:
             run = recorded_run(connection, run_id)
-            if not any(user_exists(connection, name) for name in (run["owner"], run["cross"])):
+            if not any(user_exists(connection, name) for name in run_schemas(run)):
                 already_clean.append(run_id)
                 continue
             teardown_one(connection, lane, run_id)
@@ -720,8 +757,7 @@ def describe(lane, settings, run_id):
 
 
 def lint_drop_path(statement, run_id):
-    allowed = {exact_drop_sql(owner_name(run_id), run_id),
-               exact_drop_sql(cross_name(run_id), run_id)}
+    allowed = {exact_drop_sql(name(run_id), run_id) for name in (owner_name, cross_name, limited_name)}
     if statement not in allowed:
         refuse("DROP path is not an exact registered run schema")
 
@@ -752,7 +788,7 @@ def selftest():
         elif "J_VAL CLOB CONSTRAINT" not in types or "VEC_VAL" in types:
             refuse(f"XE {version} JSON/VECTOR guard failed")
         print(json.dumps({"version": version, "case": "render_version_guards", "verdict": "pass"}))
-    for name in (owner_name(run_id), cross_name(run_id)):
+    for name in (owner_name(run_id), cross_name(run_id), limited_name(run_id)):
         lint_drop_path(exact_drop_sql(name, run_id), run_id)
     for planted in ("DROP USER W4O_% CASCADE", "DROP USER W4O_W41234ABCDEF CASCADE WHERE NAME LIKE 'W4%'",
                     "DROP USER W4O_OTHER CASCADE"):
@@ -770,7 +806,7 @@ def selftest():
         refuse("selftest accepted a non-lab lane")
     # Connected-user teardown selection: only the exact run's schemas may ever
     # be reaped; a foreign run, SYSTEM, or a NULL username must be excluded.
-    run = {"owner": owner_name(run_id), "cross": cross_name(run_id)}
+    run = {"owner": owner_name(run_id), "cross": cross_name(run_id), "limited": limited_name(run_id)}
     foreign_run = "W45678FEDCBA"
     session_rows = [
         (101, 1001, run["owner"]),
@@ -779,14 +815,16 @@ def selftest():
         (104, 1004, cross_name(foreign_run)),
         (105, 1005, "SYSTEM"),
         (106, 1006, None),
+        (107, 1007, run["limited"]),
+        (108, 1008, limited_name(foreign_run)),
     ]
     selected = filter_run_owned_sessions(session_rows, run)
-    expected_sessions = [(101, 1001, run["owner"]), (102, 1002, run["cross"])]
+    expected_sessions = [(101, 1001, run["owner"]), (102, 1002, run["cross"]), (107, 1007, run["limited"])]
     if selected != expected_sessions:
         refuse(f"session selection was not bound to the exact run: {selected}")
     print(json.dumps({"case": "exact_run_owned_session_selection",
                       "selected": [row[2] for row in selected],
-                      "foreign_excluded": [owner_name(foreign_run), cross_name(foreign_run)],
+                      "foreign_excluded": [owner_name(foreign_run), cross_name(foreign_run), limited_name(foreign_run)],
                       "verdict": "pass"}))
     if kill_session_sql(101, 1001) != "ALTER SYSTEM KILL SESSION '101,1001' IMMEDIATE":
         refuse("kill_session_sql did not render the exact integer target")

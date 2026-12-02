@@ -164,7 +164,7 @@
       "json_subset": {
         "owner": "${owner}",
         "detail_level": "names",
-        "count": 14,
+        "count": 15,
         "results": [
           {
             "object_name": "<masked>",
@@ -241,6 +241,13 @@
             "object_type": "TABLE",
             "owner": "${owner}",
             "profile": "${lane}_cross_rw",
+            "status": "VALID"
+          },
+          {
+            "object_name": "T_RUN_${run_id}",
+            "object_type": "TABLE",
+            "owner": "${owner}",
+            "profile": "${lane}_cross_rw_no_dictionary",
             "status": "VALID"
           },
           {
