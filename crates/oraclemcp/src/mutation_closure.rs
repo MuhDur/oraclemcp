@@ -311,7 +311,16 @@ async fn load_sources(
         return Err(Unknown::EffectSourceMismatch);
     }
     let synthetic = input.object_type == "EXPRESSION";
-    let root = if synthetic {
+    let mut table_dependencies = if synthetic && stored_expression::table_scalar(input).is_some() {
+        Some(dependencies(cx, conn, &input.owner, &input.name, "TABLE", false).await?)
+    } else {
+        None
+    };
+    let root = if table_dependencies.as_ref().is_some_and(Vec::is_empty) {
+        // These SQL expressions are bound against the stored table columns
+        // below. Unrelated JSON or VECTOR columns need no PL/SQL parameters.
+        input.clone()
+    } else if synthetic {
         expression_source(input)?
     } else {
         let mut fresh = read_pinned_mutation_routine_source(
@@ -380,7 +389,11 @@ async fn load_sources(
             queue.push_back((owner.clone(), name.clone(), "PACKAGE".into(), dba));
             members.push(specification);
         }
-        let current = dependencies(cx, conn, &owner, &name, &kind, dba).await?;
+        // The first queued object is the table already checked for a scalar binding.
+        let current = match table_dependencies.take() {
+            Some(dependencies) => dependencies,
+            None => dependencies(cx, conn, &owner, &name, &kind, dba).await?,
+        };
         rows = rows.saturating_add(current.len());
         if rows > 16_384 {
             return Err(Unknown::ClosureCapExhausted);

@@ -9,6 +9,9 @@ use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 pub(super) enum Binding {
     TextBuiltin,
     StatisticsGroup(Vec<String>),
+    VirtualScalar,
+    ColumnDefault,
+    InMemoryJson,
 }
 
 fn tokens(sql: &str) -> Option<Vec<Token>> {
@@ -45,6 +48,226 @@ fn column(token: &Token) -> Option<&str> {
     };
     (word.quote_style == Some('"') && !word.value.is_empty() && word.value.len() <= 128)
         .then_some(word.value.as_str())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ScalarType {
+    Number,
+    Text,
+    Date,
+    Timestamp,
+    Raw,
+    Null,
+}
+
+fn scalar_type(
+    expr: &sqlparser::ast::Expr,
+    source: &MutationRoutineSource,
+    depth: u8,
+) -> Option<ScalarType> {
+    use ScalarType::{Date, Null, Number, Raw, Text, Timestamp};
+    use sqlparser::ast::{
+        BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, UnaryOperator, Value,
+    };
+    let remaining = depth.checked_sub(1)?;
+    let default = source.use_context == MutationRoutineUse::ColumnDefault;
+    match expr {
+        Expr::Value(value) => match &value.value {
+            Value::Number(_, false) => Some(Number),
+            Value::SingleQuotedString(_) | Value::NationalStringLiteral(_) => Some(Text),
+            Value::Null => Some(Null),
+            _ => None,
+        },
+        Expr::Identifier(id) if !default && id.quote_style == Some('"') => {
+            match source.expression_columns.get(&id.value)?.as_str() {
+                "NUMBER" | "FLOAT" | "BINARY_FLOAT" | "BINARY_DOUBLE" => Some(Number),
+                "CHAR" | "NCHAR" | "VARCHAR2" | "NVARCHAR2" | "CLOB" | "NCLOB" => Some(Text),
+                "DATE" => Some(Date),
+                "RAW" => Some(Raw),
+                kind if kind.starts_with("TIMESTAMP") => Some(Timestamp),
+                _ => None,
+            }
+        }
+        Expr::Identifier(id) if default && id.quote_style.is_none() => {
+            match id.value.to_ascii_uppercase().as_str() {
+                "SYSTIMESTAMP" | "CURRENT_TIMESTAMP" => Some(Timestamp),
+                "SYSDATE" => Some(Date),
+                "USER" => Some(Text),
+                _ => None,
+            }
+        }
+        Expr::Function(f)
+            if !f.uses_odbc_syntax
+                && f.parameters == FunctionArguments::None
+                && f.within_group.is_empty()
+                && f.filter.is_none()
+                && f.null_treatment.is_none()
+                && f.over.is_none() =>
+        {
+            let [part] = f.name.0.as_slice() else {
+                return None;
+            };
+            let name = part.as_ident()?;
+            if name.quote_style.is_some() {
+                return None;
+            }
+            let name = name.value.to_ascii_uppercase();
+            let args = match &f.args {
+                FunctionArguments::None if default && name == "CURRENT_TIMESTAMP" => {
+                    return Some(Timestamp);
+                }
+                FunctionArguments::List(args)
+                    if args.clauses.is_empty()
+                        && args.duplicate_treatment.is_none()
+                        && args.args.len() <= 3 =>
+                {
+                    &args.args
+                }
+                _ => return None,
+            };
+            match (name.as_str(), args.as_slice()) {
+                ("SYS_GUID", []) if default => Some(Raw),
+                ("UPPER" | "LOWER", [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))])
+                    if !default && scalar_type(arg, source, remaining)? == Text =>
+                {
+                    Some(Text)
+                }
+                _ => None,
+            }
+        }
+        Expr::Substring {
+            expr,
+            substring_from: Some(start),
+            substring_for,
+            shorthand: true,
+            special: true,
+        } if !default
+            && scalar_type(expr, source, remaining)? == Text
+            && scalar_type(start, source, remaining)? == Number
+            && substring_for
+                .as_ref()
+                .is_none_or(|length| scalar_type(length, source, remaining) == Some(Number)) =>
+        {
+            Some(Text)
+        }
+        Expr::Nested(inner) => scalar_type(inner, source, remaining),
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus | UnaryOperator::Minus,
+            expr,
+        } => (scalar_type(expr, source, remaining)? == Number).then_some(Number),
+        Expr::BinaryOp { left, op, right } => {
+            match (
+                scalar_type(left, source, remaining)?,
+                op,
+                scalar_type(right, source, remaining)?,
+            ) {
+                (
+                    Number,
+                    BinaryOperator::Plus
+                    | BinaryOperator::Minus
+                    | BinaryOperator::Multiply
+                    | BinaryOperator::Divide,
+                    Number,
+                ) => Some(Number),
+                (Date, BinaryOperator::Plus | BinaryOperator::Minus, Number) => Some(Date),
+                (Text, BinaryOperator::StringConcat, Text) => Some(Text),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn table_scalar(source: &MutationRoutineSource) -> Option<Binding> {
+    use sqlparser::parser::Parser;
+    if source.object_type != "EXPRESSION"
+        || source.expression_storage_type.as_deref() != Some("TABLE")
+        || source.source.len() >= 4000
+    {
+        return None;
+    }
+    let member = source.member.as_deref()?;
+    if source.use_context == MutationRoutineUse::ColumnExpression
+        && let Some(suffix) = member.strip_prefix("SYS_IME_OSON_")
+        && suffix.len() == 32
+        && suffix.bytes().all(|c| c.is_ascii_hexdigit())
+        && source.expression_columns.get(member).map(String::as_str) == Some("RAW")
+    {
+        // Oracle's in-memory JSON column encodes an existing JSON value into binary OSON.
+        // https://docs.oracle.com/en/database/oracle/oracle-database/21/inmem/optimizing-in-memory-expressions.html
+        let tokens = tokens(&source.source)?;
+        if matches!(tokens.first(), Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("OSON"))
+            && oraclemcp_guard::builtin_only_virtual_column_expression(member, &source.source)
+            && source
+                .expression_columns
+                .get(column(tokens.get(2)?)?)
+                .map(String::as_str)
+                == Some("JSON")
+        {
+            return Some(Binding::InMemoryJson);
+        }
+    }
+    let mut parser = Parser::new(&OracleDialect {})
+        .try_with_sql(&source.source)
+        .ok()?;
+    let expr = parser.parse_expr().ok()?;
+    if parser.peek_token().token != Token::EOF {
+        return None;
+    }
+    scalar_type(&expr, source, 64)?;
+    match source.use_context {
+        MutationRoutineUse::ColumnExpression => Some(Binding::VirtualScalar),
+        MutationRoutineUse::ColumnDefault => Some(Binding::ColumnDefault),
+        _ => None,
+    }
+}
+
+fn verify_scalar_column(
+    source: &MutationRoutineSource,
+    binding: &Binding,
+    rows: &[OracleRow],
+) -> Result<(), Unknown> {
+    use oraclemcp_db::mutation_closure::MAX_MUTATION_CATALOG_ROWS;
+    if rows.len() > MAX_MUTATION_CATALOG_ROWS {
+        return Err(Unknown::RowCapExhausted);
+    }
+    let member = source.member.as_deref().ok_or(Unknown::InvalidInput)?;
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        let name = required(row, "COLUMN_NAME")?;
+        if required(row, "OWNER")? != source.owner
+            || required(row, "TABLE_NAME")? != source.name
+            || !seen.insert(name)
+            || source.expression_columns.get(name).map(String::as_str)
+                != Some(required(row, "DATA_TYPE")?)
+            || row
+                .cell("DATA_TYPE_OWNER")
+                .ok_or(Unknown::CatalogIncomplete)?
+                .value
+                .is_some()
+        {
+            return Err(Unknown::EffectSourceMismatch);
+        }
+        if name == member
+            && (required(row, "DATA_DEFAULT")? != source.source
+                || row.parse_i64("DEFAULT_LENGTH") != i64::try_from(source.source.len()).ok()
+                || required(row, "VIRTUAL_COLUMN")?
+                    != if *binding == Binding::ColumnDefault {
+                        "NO"
+                    } else {
+                        "YES"
+                    }
+                || (*binding == Binding::InMemoryJson
+                    && (required(row, "HIDDEN_COLUMN")? != "YES"
+                        || required(row, "USER_GENERATED")? != "NO")))
+        {
+            return Err(Unknown::EffectSourceMismatch);
+        }
+    }
+    if !seen.contains(member) || seen.len() != source.expression_columns.len() {
+        return Err(Unknown::CatalogIncomplete);
+    }
+    Ok(())
 }
 
 fn stored_call(source: &MutationRoutineSource) -> Option<Binding> {
@@ -110,6 +333,27 @@ pub(super) async fn binding(
     source: &MutationRoutineSource,
     sources: &Sources,
 ) -> Result<Option<Binding>, Unknown> {
+    if sources.synthetic && sources.root.object_type == "EXPRESSION" {
+        let binding = table_scalar(source).ok_or(Unknown::EffectProofUnavailable)?;
+        if !sources.dependencies.is_empty() {
+            return Err(Unknown::EffectProofUnavailable);
+        }
+        let cap = oraclemcp_db::mutation_closure::MAX_MUTATION_CATALOG_ROWS as i64 + 1;
+        let rows = run_catalog_query(
+            cx,
+            conn,
+            CatalogQueryId::MutationColumns,
+            &[
+                source.owner.as_str().into(),
+                source.name.as_str().into(),
+                cap.into(),
+            ],
+        )
+        .await
+        .map_err(|_| Unknown::CatalogUnreadable)?;
+        verify_scalar_column(source, &binding, &rows)?;
+        return Ok(Some(binding));
+    }
     if !sources.synthetic
         || !sources.dependencies.is_empty()
         || source.use_context != MutationRoutineUse::ColumnExpression
@@ -216,6 +460,84 @@ mod tests {
             source_sha256: digest(sql.as_bytes()),
             source_line_count: 0,
         }
+    }
+
+    #[test]
+    fn table_defaults_accept_native_values_with_typed_operands() {
+        for sql in [
+            "SYSTIMESTAMP",
+            "SYSDATE + 1",
+            "CURRENT_TIMESTAMP",
+            "USER || ' updated'",
+            "SYS_GUID()",
+            "1.25",
+            "'pending'",
+            "NULL",
+        ] {
+            let mut input = expression(sql);
+            input.use_context = MutationRoutineUse::ColumnDefault;
+            assert_eq!(table_scalar(&input), Some(Binding::ColumnDefault), "{sql}");
+        }
+        for sql in [
+            "APP.CLOCK()",
+            "SYS_GUID(1)",
+            "USER + 1",
+            r#""ID""#,
+            "SYSTIMESTAMP;",
+        ] {
+            let mut input = expression(sql);
+            input.use_context = MutationRoutineUse::ColumnDefault;
+            assert_eq!(table_scalar(&input), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn virtual_arithmetic_requires_numeric_references_on_the_bound_table() {
+        assert_eq!(
+            table_scalar(&expression(r#"("ID"+1)*2"#)),
+            Some(Binding::VirtualScalar)
+        );
+        assert_eq!(
+            table_scalar(&expression(r#"UPPER(SUBSTR("LABEL", "ID"+1, 2))"#)),
+            Some(Binding::VirtualScalar)
+        );
+        for sql in [
+            r#""LABEL"+1"#,
+            r#""UNKNOWN"+1"#,
+            r#"OTHER."ID"+1"#,
+            "APP.F(1)",
+        ] {
+            assert_eq!(table_scalar(&expression(sql)), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn in_memory_json_binds_the_generated_form_and_local_json_column() {
+        let sql = r#"OSON("J" FORMAT OSON , 'ime' RETURNING RAW(2000) NULL ON ERROR)"#;
+        let mut input = expression(sql);
+        let member = "SYS_IME_OSON_AABBCCDDEEFF00112233445566778899";
+        input.member = Some(member.into());
+        input.expression_columns.insert(member.into(), "RAW".into());
+        input.expression_columns.insert("J".into(), "JSON".into());
+        assert_eq!(table_scalar(&input), Some(Binding::InMemoryJson));
+        for altered in [
+            r#"OSON("J")"#.to_owned(),
+            sql.replace("\"J\"", "\"MISSING\""),
+            sql.replace("2000", "16"),
+            sql.replace("'ime'", "'different'"),
+            sql.replace("NULL ON ERROR", "ERROR ON ERROR"),
+        ] {
+            input.source = altered;
+            assert_eq!(table_scalar(&input), None);
+        }
+        input.source = sql.into();
+        input
+            .expression_columns
+            .insert("J".into(), "VARCHAR2".into());
+        assert_eq!(table_scalar(&input), None);
+        input.expression_columns.insert("J".into(), "JSON".into());
+        input.expression_storage_type = Some("INDEX".into());
+        assert_eq!(table_scalar(&input), None);
     }
 
     #[test]

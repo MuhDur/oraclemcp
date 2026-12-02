@@ -19873,6 +19873,103 @@ fn merge_target_binds_its_mutation_closure_and_refuses_an_unreadable_catalog() {
     assert!(executed_statements(&state).is_empty());
 }
 
+#[cfg(feature = "plsql-intelligence")]
+#[test]
+fn mutation_previews_bind_native_table_scalars_and_reject_unproven_expressions() {
+    const OSON: &str = r#"OSON("J_VAL" FORMAT OSON , 'ime' RETURNING RAW(2000) NULL ON ERROR)"#;
+    let column = |name, ty, virtual_, hidden, generated, expr: Option<&str>| {
+        let length = expr.map_or(0, str::len).to_string();
+        semantic_row(&[
+            ("OWNER", Some("APP")),
+            ("TABLE_NAME", Some("T")),
+            ("COLUMN_NAME", Some(name)),
+            ("DATA_TYPE", Some(ty)),
+            ("DATA_TYPE_OWNER", None),
+            ("VIRTUAL_COLUMN", Some(virtual_)),
+            ("HIDDEN_COLUMN", Some(hidden)),
+            ("USER_GENERATED", Some(generated)),
+            ("DATA_DEFAULT", expr),
+            ("DEFAULT_LENGTH", Some(&length)),
+        ])
+    };
+    let state = Arc::new(ExecState::default());
+    *state.impact_count.lock().unwrap() = Some(1);
+    let dispatcher = masked_count_preview(&state);
+    let catalog = |virtual_sql, hidden, generated, default_sql| {
+        let rows = vec![
+            column("ID", "NUMBER", "NO", "NO", "YES", None),
+            column("C", "NUMBER", "NO", "NO", "YES", None),
+            column("J_VAL", "JSON", "NO", "NO", "YES", None),
+            column(
+                "VIRTUAL_VAL",
+                "NUMBER",
+                "YES",
+                "NO",
+                "YES",
+                Some(virtual_sql),
+            ),
+            column(
+                "SYS_IME_OSON_AABBCCDDEEFF00112233445566778899",
+                "RAW",
+                "YES",
+                hidden,
+                generated,
+                Some(OSON),
+            ),
+            column(
+                "CREATED_AT",
+                "TIMESTAMP(6)",
+                "NO",
+                "NO",
+                "YES",
+                Some(default_sql),
+            ),
+        ];
+        let mut reads = state.impact_catalog_reads.lock().unwrap();
+        reads.insert(CatalogQueryId::MutationColumns.spec().sql, Ok(rows));
+        reads.insert(CatalogQueryId::ClosureDependencies.spec().sql, Ok(vec![]));
+    };
+    let insert = "INSERT INTO APP.T (ID,C) VALUES (2,1)";
+    catalog(r#""C"+1"#, "YES", "NO", "SYSTIMESTAMP");
+    for sql in [
+        insert,
+        "UPDATE APP.T SET C=2 WHERE ID=1",
+        "DELETE FROM APP.T WHERE ID=1",
+    ] {
+        let preview = dispatcher
+            .dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}))
+            .unwrap();
+        assert!(
+            preview
+                .pointer("/execute_confirmation/confirm")
+                .is_some_and(Value::is_string)
+        );
+        assert_eq!(
+            preview
+                .pointer("/impact/binding/decisive/action_fields/mutation_effect_closure/status"),
+            Some(&json!("computed"))
+        );
+    }
+    for (virtual_sql, hidden, generated, default_sql) in [
+        ("APP.UNPROVEN(C)", "YES", "NO", "SYSTIMESTAMP"),
+        (r#""C"+1"#, "YES", "NO", "APP.UNPROVEN()"),
+        (r#""C"+1"#, "NO", "NO", "SYSTIMESTAMP"),
+        (r#""C"+1"#, "YES", "YES", "SYSTIMESTAMP"),
+    ] {
+        catalog(virtual_sql, hidden, generated, default_sql);
+        let error = dispatcher
+            .dispatch("oracle_preview_sql", json!({"sql":insert,"commit":true}))
+            .unwrap_err();
+        assert_eq!(error.error_class, ErrorClass::ImpactDecisiveUnavailable);
+        assert_eq!(
+            error.impact_decisive.unwrap().field,
+            "mutation_effect_closure"
+        );
+        assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+    }
+    assert!(executed_statements(&state).is_empty());
+}
+
 #[test]
 fn impact_count_probe_refuses_nonnumeric_number_with_distinct_reason() {
     let state = Arc::new(ExecState::default());
