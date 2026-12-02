@@ -54,6 +54,172 @@ fn envelope_matching_sql_and_binds_executes() {
 }
 
 #[test]
+fn execute_refuses_invalid_confirmation_before_any_database_read() {
+    let (dispatcher, state) = dispatcher();
+    let (auditor, sink) = qa85_terminal_boundaries::auditor_with_sink();
+    let dispatcher = dispatcher.with_auditor(auditor);
+    let args = json!({"sql": UPDATE, "binds": ["Ada", 7], "commit": true});
+    let counts = || {
+        (
+            state.queried.lock().unwrap().len(),
+            state.describe_calls.load(Ordering::SeqCst),
+            state.executed.lock().unwrap().len(),
+            state.commits.load(Ordering::SeqCst),
+            state.rollbacks.load(Ordering::SeqCst),
+        )
+    };
+    let refused_in = |tool: &str, request, class, context| {
+        let before = counts();
+        let offset = sink.records().len();
+        let error = dispatcher
+            .dispatch_with_context(tool, request, context)
+            .expect_err("local refusal");
+        assert_eq!(error.error_class, class, "{error:?}");
+        assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+        assert_eq!(counts(), before, "refusal touched the database");
+        assert!(
+            sink.records()[offset..]
+                .iter()
+                .all(|record| record.tool != "impact_probe"
+                    && record.decision != oraclemcp_audit::AuditDecision::Allowed
+                    && record.outcome != oraclemcp_audit::AuditOutcome::Succeeded)
+        );
+    };
+    let refused =
+        |tool: &str, request, class| refused_in(tool, request, class, DispatchContext::default());
+    refused(
+        "oracle_execute",
+        args.clone(),
+        ErrorClass::ChallengeRequired,
+    );
+    let mut request = args.clone();
+    request["confirm"] = json!("invalid-unit-confirmation");
+    refused(
+        "oracle_execute",
+        request.clone(),
+        ErrorClass::ChallengeRequired,
+    );
+    let token = confirm(&dispatcher, args.clone());
+    let mut invalid_signature = token.clone();
+    let last = invalid_signature.pop().unwrap();
+    invalid_signature.push(if last == 'a' { 'b' } else { 'a' });
+    request["confirm"] = json!(invalid_signature);
+    refused(
+        "oracle_execute",
+        request.clone(),
+        ErrorClass::ChallengeRequired,
+    );
+    request["confirm"] = json!(token);
+    refused_in(
+        "oracle_execute",
+        request.clone(),
+        ErrorClass::ChallengeRequired,
+        DispatchContext::default().with_http_session_id("other-session"),
+    );
+    let mut changed = request.clone();
+    changed["binds"] = json!(["Ada", 8]);
+    refused("oracle_execute", changed, ErrorClass::RepreviewRequired);
+    let mut different_statement = request.clone();
+    different_statement["sql"] = json!(format!("{UPDATE} "));
+    refused(
+        "oracle_execute",
+        different_statement,
+        ErrorClass::RepreviewRequired,
+    );
+    let probes = || {
+        state
+            .queried
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sql| {
+                sql.contains("tool=impact_probe")
+                    && sql.to_ascii_uppercase().contains("SELECT COUNT(*)")
+            })
+            .count()
+    };
+    assert_eq!(probes(), 1, "preview must count once");
+    let applied = dispatcher
+        .dispatch("oracle_execute", request.clone())
+        .unwrap();
+    assert_eq!(applied["committed"], true);
+    assert_eq!(probes(), 2, "valid apply must recollect the count");
+    refused("oracle_execute", request, ErrorClass::ChallengeRequired);
+    refused(
+        "execute_approved",
+        json!({"token":token, "binds":["Ada",7], "commit":true}),
+        ErrorClass::ChallengeRequired,
+    );
+}
+
+#[test]
+fn wrapper_rollback_default_authenticates_the_original_envelope_before_reads() {
+    let (dispatcher, state) = dispatcher();
+    let preview = |commit| {
+        confirm(
+            &dispatcher,
+            json!({"sql":UPDATE, "binds":["Ada",7], "commit":commit}),
+        )
+    };
+    let counts = || {
+        (
+            state.queried.lock().unwrap().len(),
+            state.describe_calls.load(Ordering::SeqCst),
+            state.executed.lock().unwrap().len(),
+            state.commits.load(Ordering::SeqCst),
+        )
+    };
+    let token = preview(true);
+    let args = json!({"token":token, "binds":["Ada",7]});
+    let before = counts();
+    {
+        let locked = dispatcher.state.try_lock().unwrap();
+        let checked = dispatcher
+            .checked_execute_args(
+                &locked,
+                DispatchContext::default(),
+                "execute_approved",
+                &args,
+                &std::cell::Cell::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(checked.rollback_from_commit_preview && !checked.commit);
+    }
+    assert_eq!(counts(), before);
+    let mut different = args.clone();
+    different["binds"] = json!(["different", 7]);
+    let error = dispatcher
+        .dispatch("execute_approved", different)
+        .unwrap_err();
+    assert_eq!(error.error_class, ErrorClass::RepreviewRequired);
+    assert_eq!(counts(), before);
+    let out = dispatcher.dispatch("execute_approved", args).unwrap();
+    assert_eq!(
+        (out["rolled_back"].as_bool(), out["committed"].as_bool()),
+        (Some(true), Some(false))
+    );
+    let before = counts();
+    let replay = dispatcher
+        .dispatch(
+            "oracle_execute",
+            json!({"sql":UPDATE,"commit":true,"confirm":token,"binds":["Ada",7]}),
+        )
+        .unwrap_err();
+    assert_eq!(replay.error_class, ErrorClass::ChallengeRequired);
+    assert_eq!(counts(), before);
+    let rollback = preview(false);
+    let before = counts();
+    let escalation = dispatcher
+        .dispatch(
+            "execute_approved",
+            json!({"token":rollback,"commit":true,"binds":["Ada",7]}),
+        )
+        .unwrap_err();
+    assert_eq!(escalation.error_class, ErrorClass::RepreviewRequired);
+    assert_eq!(counts(), before);
+}
+#[test]
 fn envelope_commit_flip_repreview_required() {
     let (dispatcher, state) = dispatcher();
     let token = confirm(&dispatcher, json!({"sql": UPDATE, "binds": ["Ada", 7]}));
@@ -414,7 +580,7 @@ mod qa85_terminal_boundaries {
         }
     }
 
-    fn auditor_with_sink() -> (Arc<Auditor>, Arc<MemoryAuditSink>) {
+    pub(super) fn auditor_with_sink() -> (Arc<Auditor>, Arc<MemoryAuditSink>) {
         let sink = Arc::new(MemoryAuditSink::new());
         let auditor = Arc::new(Auditor::new(
             Box::new(SharedSink(Arc::clone(&sink))),

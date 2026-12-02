@@ -503,7 +503,7 @@ def impact_probe_audit_selftest():
     # Each tuple identifies one RPC's phase and start within the complete case.
     for name, phases in {
         "w4_execute_update_confirmed_commit": [("only", 0), ("before_write", 2)],
-        "w4_execute_token_replay_refused": [("only", 0), ("before_write", 2), ("only", 6)],
+        "w4_execute_token_replay_refused": [("only", 0), ("before_write", 2)],
         "w4_backstop_elevated_write_succeeds": [("only", 2), ("before_write", 4)],
         "w4_preview_dml_row_estimate_matches_reread": [("before_write", 0)],
         "w4_checkpoint_then_undo_to_restores_rows": [("only", 2), ("before_write", 4)],

@@ -1447,6 +1447,7 @@ pub(super) fn custom_tool_execute_args(
     let binds = oraclemcp_core::bind_params(&tool.def, &Value::Object(args))?;
     let ordered_binds = ordered_custom_tool_binds(sql, binds)?;
     Ok(ExecuteArgs {
+        rollback_from_commit_preview: false,
         sql: sql.to_owned(),
         binds: ordered_binds,
         commit,

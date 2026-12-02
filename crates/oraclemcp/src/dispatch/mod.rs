@@ -5275,6 +5275,23 @@ fn action_envelope_material(input: ActionEnvelopeInput<'_>) -> String {
     material
 }
 
+impl PreviewSqlArgs {
+    fn execution_material(&self, binds: &[OracleBind], kind: ActionKind) -> String {
+        action_envelope_material(ActionEnvelopeInput {
+            sql: &self.sql,
+            binds,
+            kind,
+            commit: self.commit,
+            hold: self.hold,
+            capture_dbms_output: self.capture_dbms_output,
+            max_lines: self.dbms_output_max_lines,
+            max_chars: self.dbms_output_max_chars,
+            timeout_seconds: self.timeout_seconds,
+            scoped_grant: self.scoped_grant.as_deref(),
+        })
+    }
+}
+
 fn action_kind_for_tool(
     tool: &str,
     required_level: OperatingLevel,
@@ -7431,17 +7448,7 @@ fn consume_execute_confirmation(
     confirm: Option<&str>,
     non_transactional_effect: bool,
 ) -> Result<ConsumedApproval, ErrorEnvelope> {
-    let (challenge_message, next_step) = if non_transactional_effect {
-        (
-            "the statement has a non-transactional effect that persists even when rollback is requested; execution requires the single-use grant from oracle_preview_sql",
-            "call oracle_preview_sql with the exact sql, then pass execute_confirmation.confirm; commit=false still rolls back any surrounding transactional work",
-        )
-    } else {
-        (
-            "commit or hold requires the execution grant from oracle_preview_sql for this exact statement and execution envelope, lane, principal, and active profile",
-            "call oracle_preview_sql with the exact sql, binds, commit/hold and output options, then pass execute_confirmation.confirm as confirm",
-        )
-    };
+    let (challenge_message, next_step) = execute_challenge(non_transactional_effect);
     consume_confirmation_grant(ConfirmationGrantRequest {
         approval,
         required_level,
@@ -7453,6 +7460,20 @@ fn consume_execute_confirmation(
         suggested_tool: "oracle_preview_sql",
         next_step,
     })
+}
+
+fn execute_challenge(non_transactional_effect: bool) -> (&'static str, &'static str) {
+    if non_transactional_effect {
+        (
+            "the statement has a non-transactional effect that persists even when rollback is requested; execution requires the single-use grant from oracle_preview_sql",
+            "call oracle_preview_sql with the exact sql, then pass execute_confirmation.confirm; commit=false still rolls back any surrounding transactional work",
+        )
+    } else {
+        (
+            "commit or hold requires the execution grant from oracle_preview_sql for this exact statement and execution envelope, lane, principal, and active profile",
+            "call oracle_preview_sql with the exact sql, binds, commit/hold and output options, then pass execute_confirmation.confirm as confirm",
+        )
+    }
 }
 
 fn dbms_output_limits(args: &ExecuteArgs) -> (usize, usize, u32) {
@@ -7566,7 +7587,7 @@ fn remember_execute_approved_token(state: &mut DispatcherState, sql: &str, previ
 }
 
 fn execute_approved_args(
-    state: &mut DispatcherState,
+    state: &DispatcherState,
     session: &SessionLevelState,
     args: ExecuteApprovedArgs,
 ) -> Result<ExecuteArgs, ErrorEnvelope> {
@@ -7592,6 +7613,7 @@ fn execute_approved_args(
                 .with_suggested_tool("preview_sql"));
         }
         return Ok(ExecuteArgs {
+            rollback_from_commit_preview: false,
             sql,
             binds: args.binds,
             commit,
@@ -7611,8 +7633,11 @@ fn execute_approved_args(
         invalid_args("execute_approved requires token from preview_sql when sql is omitted")
             .with_suggested_tool("preview_sql")
     })?;
-    prune_execute_approved_tokens(state);
-    let Some(grant) = state.execute_approved_tokens.remove(&token) else {
+    let Some(grant) = state
+        .execute_approved_tokens
+        .get(&token)
+        .filter(|grant| grant.expires_at > Instant::now())
+    else {
         return Err(ErrorEnvelope::new(
             ErrorClass::ChallengeRequired,
             "execute_approved token is unknown or expired in this server process",
@@ -7643,7 +7668,8 @@ fn execute_approved_args(
     }
 
     Ok(ExecuteArgs {
-        sql: grant.sql,
+        rollback_from_commit_preview: false,
+        sql: grant.sql.clone(),
         binds: args.binds,
         commit,
         hold: false,
@@ -7654,6 +7680,80 @@ fn execute_approved_args(
         dbms_output_max_chars: args.dbms_output_max_chars,
         timeout_seconds,
     })
+}
+
+impl OracleDispatcher {
+    fn checked_execute_args(
+        &self,
+        state: &DispatcherState,
+        context: DispatchContext<'_>,
+        name: &str,
+        args: &Value,
+        refusal_recorded: &std::cell::Cell<bool>,
+    ) -> Result<Option<ExecuteArgs>, ErrorEnvelope> {
+        let tool = canonical_tool_name(name);
+        let session = scoped_session_level(&state.level, context);
+        let mut request = if tool == "oracle_execute" {
+            parse_args::<ExecuteArgs>(name, args.clone()).map_err(write_not_started)?
+        } else if tool == "execute_approved" {
+            let wrapper: ExecuteApprovedArgs =
+                parse_args(name, args.clone()).map_err(write_not_started)?;
+            let refusal_sql = wrapper
+                .sql
+                .as_ref()
+                .is_none_or(|sql| sql.trim().is_empty())
+                .then(|| {
+                    wrapper
+                        .token
+                        .as_ref()
+                        .and_then(|token| state.execute_approved_tokens.get(token))
+                })
+                .flatten();
+            execute_approved_args(state, &session, wrapper).map_err(|error| {
+                if let Some(grant) = refusal_sql
+                    && matches!(
+                        error.error_class,
+                        ErrorClass::ForbiddenStatement | ErrorClass::OperatingLevelTooLow
+                    )
+                {
+                    refusal_recorded.set(true);
+                    self.append_guard_refusal_from_result(
+                        context,
+                        name,
+                        &json!({"sql":grant.sql}),
+                        &Err(error.clone()),
+                    );
+                }
+                write_not_started(error)
+            })?
+        } else if let Some(loaded) = state.custom_catalog.catalog.get(tool)
+            && loaded.required_level > OperatingLevel::ReadOnly
+            && loaded.def.routine.is_none()
+        {
+            custom_tool_execute_args(tool, loaded, args)?
+        } else {
+            return Ok(None);
+        };
+        if let Some(profile) = state.active_profile.as_deref() {
+            let lease = state
+                .profile_generation
+                .as_ref()
+                .ok_or_else(|| profile_generation_inactive_error(profile))?;
+            if lease.is_draining() {
+                return Err(profile_draining_error(profile));
+            }
+        }
+        preflight_execute_confirmation(
+            state,
+            context,
+            &session,
+            &mut request,
+            self.sql_policy()?.as_ref(),
+            tool == "execute_approved" && args.get("commit").is_none(),
+        )
+        .map_err(write_not_started)?;
+        Ok(Some(request))
+    }
 }
 
 /// An RFC-3339-ish UTC timestamp for audit records (display/forensics only; the
@@ -9784,6 +9884,151 @@ async fn execute_sql(
     .await
 }
 
+fn authorize_execute_level(
+    args: &ExecuteArgs,
+    decision: &GuardDecision,
+    statement_level: OperatingLevel,
+    policy_level_floor: OperatingLevel,
+    session: &SessionLevelState,
+    lookup: impl FnOnce(&str) -> Result<Arc<oraclemcp_guard::ScopedGrant>, WriteAuthRefusal>,
+) -> Result<(), ErrorEnvelope> {
+    if args
+        .confirm
+        .as_deref()
+        .is_some_and(|s| s.starts_with("sgr1."))
+    {
+        return Err(write_auth_error(WriteAuthRefusal::GrantTokenKindMismatch));
+    }
+    // Supplying a reference irrevocably selects the scoped path. Resolve it
+    // before considering session authority, including when already elevated.
+    if args.scoped_grant.is_some() {
+        if session.is_protected() || session.effective_ceiling() < OperatingLevel::ReadWrite {
+            return Err(write_auth_error(WriteAuthRefusal::GrantAboveCeiling));
+        }
+        if session.effective_level() < policy_level_floor {
+            return Err(write_auth_error(WriteAuthRefusal::GrantPolicyFloorUnmet));
+        }
+        if statement_level != OperatingLevel::ReadWrite {
+            return Err(write_auth_error(WriteAuthRefusal::GrantLevelNotGrantable));
+        }
+    }
+    let scoped_grant = args
+        .scoped_grant
+        .as_deref()
+        .map(lookup)
+        .transpose()
+        .map_err(write_auth_error)?;
+    let authorization = authorize_level(
+        statement_level,
+        policy_level_floor,
+        session,
+        session.effective_ceiling(),
+        scoped_grant.as_deref(),
+    )
+    .map_err(|refusal| match refusal {
+        WriteAuthRefusal::SessionGate(gate) => {
+            write_not_started(execute_gate_error(decision, gate, session))
+        }
+        other => write_auth_error(other),
+    })?;
+    if matches!(authorization, WriteAuthorization::ScopedGrant(_)) {
+        // T13.5 replaces this terminal seam with matching, bounded rewrite,
+        // reservation and the real guarded execute path.
+        return Err(write_auth_error(
+            WriteAuthRefusal::GrantEnforcementUnavailable,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_execute_intent(
+    args: &ExecuteArgs,
+    decision: &GuardDecision,
+    statement_level: OperatingLevel,
+    checkpoints: &CheckpointWorkspace,
+) -> Result<(), ErrorEnvelope> {
+    if statement_level <= OperatingLevel::ReadOnly {
+        return Err(invalid_args(
+            "oracle_execute is for non-read statements; use oracle_query for SELECT/WITH",
+        )
+        .with_suggested_tool("oracle_query")
+        .with_statement_outcome(StatementOutcome::NotStarted));
+    }
+    if decision.query_effect_requires_fetch {
+        return Err(invalid_args(
+            "query-shaped sequence NEXTVAL is refused: oracle_execute does not fetch query rows and therefore cannot prove that the permanent sequence effect occurred",
+        )
+        .with_next_step(
+            "use NEXTVAL inside a governed DML or PL/SQL statement, then preview and confirm that exact statement",
+        )
+        .with_statement_outcome(StatementOutcome::NotStarted));
+    }
+    // Arc I: hold = "leave this effect pending inside the reversible workspace".
+    // It only means something with a checkpoint to undo to, it can never apply
+    // to a statement Oracle commits implicitly, and it is the opposite of a
+    // commit — each of those is a refusal, before any grant is consumed.
+    if args.hold {
+        if args.commit {
+            return Err(invalid_args(
+                "hold and commit are mutually exclusive: hold leaves the statement pending in the reversible workspace, commit makes it durable",
+            )
+            .with_statement_outcome(StatementOutcome::NotStarted));
+        }
+        if statement_level >= OperatingLevel::Ddl {
+            return Err(invalid_args(
+                "DDL/Admin statements cannot be held: Oracle commits them implicitly, so no checkpoint could undo them",
+            )
+            .with_next_step(
+                "hold is for reversible DML; run DDL with commit=true on a closed workspace",
+            )
+            .with_statement_outcome(StatementOutcome::NotStarted));
+        }
+        if decision.non_transactional_effect {
+            return Err(invalid_args(
+                "this statement cannot be held: its effect escapes rollback (for example a sequence NEXTVAL), so no checkpoint could undo it",
+            )
+            .with_next_step(
+                "the reversible workspace only holds fully undoable DML; run this statement with commit=true and its confirmation on a closed workspace",
+            )
+            .with_statement_outcome(StatementOutcome::NotStarted));
+        }
+        if !checkpoints.is_open() {
+            return Err(invalid_args(
+                "hold requires an open reversible workspace: without a checkpoint there is nothing to undo the held statement back to",
+            )
+            .with_suggested_tool("oracle_checkpoint")
+            .with_next_step("call oracle_checkpoint to establish a checkpoint, then retry with hold=true")
+            .with_statement_outcome(StatementOutcome::NotStarted));
+        }
+    }
+    if statement_level >= OperatingLevel::Ddl && !args.commit {
+        return Err(ErrorEnvelope::new(
+            ErrorClass::ChallengeRequired,
+            "DDL/Admin statements cannot be rollback-previewed by Oracle; commit=true and confirm are required",
+        )
+        .with_suggested_tool("oracle_preview_sql")
+        .with_next_step("call oracle_preview_sql and pass execute_confirmation.confirm to oracle_execute with commit=true")
+        .with_statement_outcome(StatementOutcome::NotStarted));
+    }
+    // A COMMIT is transaction-wide, and Oracle commits DDL/Admin implicitly:
+    // either would durably persist every statement held in an open workspace,
+    // none of which passed the single-use grant. Refuse before the grant is
+    // consumed so a refusal never burns the agent's confirmation.
+    if args.commit || statement_level >= OperatingLevel::Ddl {
+        ensure_workspace_closed(
+            checkpoints,
+            if args.commit {
+                "committing this statement"
+            } else {
+                "this DDL/Admin statement (Oracle commits it implicitly)"
+            },
+        )
+        .map_err(write_not_started)?;
+    }
+
+    Ok(())
+}
+
 async fn execute_sql_inner(
     ctx: DbToolCtx<'_>,
     audit_tool: &str,
@@ -9856,52 +10101,14 @@ async fn execute_sql_inner(
     let required_level = statement_level.max(policy.required_level);
     let policy_level_floor =
         sql_policy_level_floor(ctx.sql_policy, &policy).map_err(write_not_started)?;
-    if args
-        .confirm
-        .as_deref()
-        .is_some_and(|s| s.starts_with("sgr1."))
-    {
-        return Err(write_auth_error(WriteAuthRefusal::GrantTokenKindMismatch));
-    }
-    // Supplying a reference irrevocably selects the scoped path. Resolve it
-    // before considering session authority, including when already elevated.
-    if args.scoped_grant.is_some() {
-        if session.is_protected() || session.effective_ceiling() < OperatingLevel::ReadWrite {
-            return Err(write_auth_error(WriteAuthRefusal::GrantAboveCeiling));
-        }
-        if session.effective_level() < policy_level_floor {
-            return Err(write_auth_error(WriteAuthRefusal::GrantPolicyFloorUnmet));
-        }
-        if statement_level != OperatingLevel::ReadWrite {
-            return Err(write_auth_error(WriteAuthRefusal::GrantLevelNotGrantable));
-        }
-    }
-    let scoped_grant = args
-        .scoped_grant
-        .as_deref()
-        .map(|material| resolve_scoped_grant(&ctx, material))
-        .transpose()
-        .map_err(write_auth_error)?;
-    let authorization = authorize_level(
+    authorize_execute_level(
+        &args,
+        &decision,
         statement_level,
         policy_level_floor,
         session,
-        session.effective_ceiling(),
-        scoped_grant.as_deref(),
-    )
-    .map_err(|refusal| match refusal {
-        WriteAuthRefusal::SessionGate(gate) => {
-            write_not_started(execute_gate_error(&decision, gate, session))
-        }
-        other => write_auth_error(other),
-    })?;
-    if matches!(authorization, WriteAuthorization::ScopedGrant(_)) {
-        // T13.5 replaces this terminal seam with matching, bounded rewrite,
-        // reservation and the real guarded execute path.
-        return Err(write_auth_error(
-            WriteAuthRefusal::GrantEnforcementUnavailable,
-        ));
-    }
+        |material| resolve_scoped_grant(&ctx, material),
+    )?;
     let composed_gate = session.evaluate(Some(required_level));
     if !matches!(composed_gate, LevelDecision::Allow) {
         return Err(write_not_started(execute_gate_error(
@@ -9910,84 +10117,7 @@ async fn execute_sql_inner(
             session,
         )));
     }
-    if statement_level <= OperatingLevel::ReadOnly {
-        return Err(invalid_args(
-            "oracle_execute is for non-read statements; use oracle_query for SELECT/WITH",
-        )
-        .with_suggested_tool("oracle_query")
-        .with_statement_outcome(StatementOutcome::NotStarted));
-    }
-    if decision.query_effect_requires_fetch {
-        return Err(invalid_args(
-            "query-shaped sequence NEXTVAL is refused: oracle_execute does not fetch query rows and therefore cannot prove that the permanent sequence effect occurred",
-        )
-        .with_next_step(
-            "use NEXTVAL inside a governed DML or PL/SQL statement, then preview and confirm that exact statement",
-        )
-        .with_statement_outcome(StatementOutcome::NotStarted));
-    }
-    // Arc I: hold = "leave this effect pending inside the reversible workspace".
-    // It only means something with a checkpoint to undo to, it can never apply
-    // to a statement Oracle commits implicitly, and it is the opposite of a
-    // commit — each of those is a refusal, before any grant is consumed.
-    if args.hold {
-        if args.commit {
-            return Err(invalid_args(
-                "hold and commit are mutually exclusive: hold leaves the statement pending in the reversible workspace, commit makes it durable",
-            )
-            .with_statement_outcome(StatementOutcome::NotStarted));
-        }
-        if statement_level >= OperatingLevel::Ddl {
-            return Err(invalid_args(
-                "DDL/Admin statements cannot be held: Oracle commits them implicitly, so no checkpoint could undo them",
-            )
-            .with_next_step(
-                "hold is for reversible DML; run DDL with commit=true on a closed workspace",
-            )
-            .with_statement_outcome(StatementOutcome::NotStarted));
-        }
-        if decision.non_transactional_effect {
-            return Err(invalid_args(
-                "this statement cannot be held: its effect escapes rollback (for example a sequence NEXTVAL), so no checkpoint could undo it",
-            )
-            .with_next_step(
-                "the reversible workspace only holds fully undoable DML; run this statement with commit=true and its confirmation on a closed workspace",
-            )
-            .with_statement_outcome(StatementOutcome::NotStarted));
-        }
-        if !ctx.checkpoints.is_open() {
-            return Err(invalid_args(
-                "hold requires an open reversible workspace: without a checkpoint there is nothing to undo the held statement back to",
-            )
-            .with_suggested_tool("oracle_checkpoint")
-            .with_next_step("call oracle_checkpoint to establish a checkpoint, then retry with hold=true")
-            .with_statement_outcome(StatementOutcome::NotStarted));
-        }
-    }
-    if statement_level >= OperatingLevel::Ddl && !args.commit {
-        return Err(ErrorEnvelope::new(
-            ErrorClass::ChallengeRequired,
-            "DDL/Admin statements cannot be rollback-previewed by Oracle; commit=true and confirm are required",
-        )
-        .with_suggested_tool("oracle_preview_sql")
-        .with_next_step("call oracle_preview_sql and pass execute_confirmation.confirm to oracle_execute with commit=true")
-        .with_statement_outcome(StatementOutcome::NotStarted));
-    }
-    // A COMMIT is transaction-wide, and Oracle commits DDL/Admin implicitly:
-    // either would durably persist every statement held in an open workspace,
-    // none of which passed the single-use grant. Refuse before the grant is
-    // consumed so a refusal never burns the agent's confirmation.
-    if args.commit || statement_level >= OperatingLevel::Ddl {
-        ensure_workspace_closed(
-            ctx.checkpoints,
-            if args.commit {
-                "committing this statement"
-            } else {
-                "this DDL/Admin statement (Oracle commits it implicitly)"
-            },
-        )
-        .map_err(write_not_started)?;
-    }
+    validate_execute_intent(&args, &decision, statement_level, ctx.checkpoints)?;
 
     // D2: CREATE EDITION has a database-enforced one-child constraint
     // (ORA-38807). This preflight follows classification, policy composition,
@@ -10022,27 +10152,30 @@ async fn execute_sql_inner(
         .map(json_to_bind)
         .collect::<Result<Vec<_>, _>>()
         .map_err(write_not_started)?;
-    let action_material = proof.bind_material(action_envelope_material(ActionEnvelopeInput {
-        sql: &args.sql,
-        binds: &binds,
-        kind: ctx
-            .registered_action
-            .ok_or_else(|| {
-                oraclemcp_guard::impact_binding::DecisiveRefusal {
-                    field: DecisiveField::Envelope,
-                    reason: oraclemcp_guard::impact_binding::DecisiveRefusalReason::Missing,
-                }
-                .into_envelope()
-            })?
-            .resolve(statement_level, 0),
-        commit: args.commit,
-        hold: args.hold,
-        capture_dbms_output: args.capture_dbms_output,
-        max_lines: args.dbms_output_max_lines,
-        max_chars: args.dbms_output_max_chars,
-        timeout_seconds: args.timeout_seconds,
-        scoped_grant: args.scoped_grant.as_deref(),
-    }));
+    let kind = ctx
+        .registered_action
+        .ok_or_else(|| {
+            oraclemcp_guard::impact_binding::DecisiveRefusal {
+                field: DecisiveField::Envelope,
+                reason: oraclemcp_guard::impact_binding::DecisiveRefusalReason::Missing,
+            }
+            .into_envelope()
+        })?
+        .resolve(statement_level, 0);
+    let mut preview_args = PreviewSqlArgs::from(&args);
+    if args.rollback_from_commit_preview {
+        if args.commit
+            || args.hold
+            || decision.non_transactional_effect
+            || kind != ActionKind::ExecuteDml
+        {
+            return Err(write_not_started(repreview_required()));
+        }
+        // Revalidate the original approval. Actual execution still uses the
+        // wrapper's rollback default for transaction completion.
+        preview_args.commit = true;
+    }
+    let action_material = proof.bind_material(preview_args.execution_material(&binds, kind));
     let bound_impact = BoundImpact::capture(
         ctx.fact_probe(),
         &args.sql,
@@ -10068,7 +10201,7 @@ async fn execute_sql_inner(
                 .resolve(statement_level, 0),
             ctx.dml_impact,
             impact_grants::ApprovalMode {
-                commit: args.commit,
+                commit: preview_args.commit,
                 hold: args.hold,
                 non_transactional: decision.non_transactional_effect,
             },
@@ -10077,7 +10210,7 @@ async fn execute_sql_inner(
     .await?;
     let approval = bound_impact.approval()?;
     let confirmation_required = args.commit || args.hold || decision.non_transactional_effect;
-    let confirmation_idempotency_key = if confirmation_required {
+    let confirmation_idempotency_key = if confirmation_required || args.confirm.is_some() {
         let consumed = consume_execute_confirmation(
             &approval,
             required_level,
@@ -10089,7 +10222,7 @@ async fn execute_sql_inner(
         )
         .map_err(write_not_started)?;
         bound_impact.material = consumed.material;
-        Some(consumed.confirmation)
+        confirmation_required.then_some(consumed.confirmation)
     } else {
         None
     };
@@ -12552,6 +12685,7 @@ async fn create_or_replace_inner(
         // to that action; deploy_ddl's generic DDL branch remains separate.
         "oracle_create_or_replace",
         ExecuteArgs {
+            rollback_from_commit_preview: false,
             sql: source.clone(),
             binds: Vec::new(),
             commit: true,
@@ -12764,6 +12898,7 @@ async fn deploy_ddl_inner(ctx: DbToolCtx<'_>, args: DeployDdlArgs) -> Result<Val
         ctx,
         "deploy_ddl",
         ExecuteArgs {
+            rollback_from_commit_preview: false,
             sql: ddl,
             binds: Vec::new(),
             commit: true,
@@ -12899,22 +13034,14 @@ async fn preview_sql(
                 None
             } else {
                 grants.purge_expired();
-                let material = proof.bind_material(action_envelope_material(ActionEnvelopeInput {
-                    sql,
-                    binds: &typed_binds,
-                    kind: action_kind_for_tool(
-                        "oracle_preview_sql",
-                        decision.required_level.unwrap_or(level),
-                        0,
-                    )?,
-                    commit: args.commit,
-                    hold: args.hold,
-                    capture_dbms_output: args.capture_dbms_output,
-                    max_lines: args.dbms_output_max_lines,
-                    max_chars: args.dbms_output_max_chars,
-                    timeout_seconds: args.timeout_seconds,
-                    scoped_grant: args.scoped_grant.as_deref(),
-                }));
+                let kind = action_kind_for_tool(
+                    "oracle_preview_sql",
+                    decision.required_level.unwrap_or(level),
+                    0,
+                )?;
+                let envelope = args.execution_material(&typed_binds, kind.clone());
+                let request_digest = ActionEnvelopeV1::statement_digest(&envelope);
+                let material = proof.bind_material(envelope);
                 let captured = BoundImpact::capture(
                     fact_context,
                     sql,
@@ -12925,14 +13052,10 @@ async fn preview_sql(
                     proof.compile_parse_digest(),
                 )
                 .await?;
-                let captured = Box::pin(captured.prepare_action(
+                let mut captured = Box::pin(captured.prepare_action(
                     fact_context,
                     sql,
-                    action_kind_for_tool(
-                        "oracle_preview_sql",
-                        decision.required_level.unwrap_or(level),
-                        0,
-                    )?,
+                    kind.clone(),
                     dml_impact,
                     impact_grants::ApprovalMode {
                         commit: args.commit,
@@ -12941,6 +13064,7 @@ async fn preview_sql(
                     },
                 ))
                 .await?;
+                captured.material.execute_envelope = Some((kind, request_digest));
                 let approval = captured.approval()?;
                 let confirm =
                     issue_confirmation_grant(grants, binding, active_profile, &approval, level);
@@ -14255,6 +14379,13 @@ impl OracleDispatcher {
             return Ok(response);
         }
 
+        if self.connection_quarantine()?.is_some() {
+            // A refused confirmation must not reconnect just to be rejected.
+            let state = self.state.lock(cx).await.map_err(|_| {
+                ErrorEnvelope::new(ErrorClass::Internal, "connection mutex lock failed")
+            })?;
+            self.checked_execute_args(&state, context, name, &args, refusal_recorded)?;
+        }
         self.recycle_pinned_session_if_needed(cx, &request_budget)
             .await?;
         if let Some(quarantine) = self.connection_quarantine()? {
@@ -14296,6 +14427,8 @@ impl OracleDispatcher {
         if let Some(Err(error)) = state.custom_catalog.package_plans.get(tool) {
             return Err(error.clone());
         }
+        let mut pending_execute_args =
+            self.checked_execute_args(&state, context, name, &args, refusal_recorded)?;
         let scoped_level = scoped_session_level(&state.level, context);
         let _metadata_scope =
             GuardedReadExecutor::new(self).metadata_scope(cx, &state, &scoped_level)?;
@@ -14505,36 +14638,17 @@ impl OracleDispatcher {
             return Ok(preview);
         }
         if tool == "execute_approved" {
-            let a: ExecuteApprovedArgs = parse_args(name, args).map_err(write_not_started)?;
-            // A token-only request still submits the previously previewed SQL.
-            // Keep its fingerprint available if the level gate refuses it;
-            // tokens and bind values never enter the audit record.
-            let refusal_sql = if a.sql.as_ref().is_none_or(|sql| sql.trim().is_empty()) {
-                a.token
-                    .as_ref()
-                    .and_then(|token| state.execute_approved_tokens.get(token))
-                    .map(|grant| grant.sql.clone())
-            } else {
-                None
-            };
-            let execute_args =
-                execute_approved_args(&mut state, &scoped_level, a).map_err(|error| {
-                    if let Some(sql) = &refusal_sql
-                        && matches!(
-                            error.error_class,
-                            ErrorClass::ForbiddenStatement | ErrorClass::OperatingLevelTooLow
-                        )
-                    {
-                        refusal_recorded.set(true);
-                        self.append_guard_refusal_from_result(
-                            context,
-                            name,
-                            &json!({"sql": sql}),
-                            &Err(error.clone()),
-                        );
-                    }
-                    write_not_started(error)
-                })?;
+            let execute_args = pending_execute_args
+                .take()
+                .expect("wrapper validated before fact reads");
+            if args
+                .get("sql")
+                .and_then(Value::as_str)
+                .is_none_or(|sql| sql.trim().is_empty())
+                && let Some(token) = &execute_args.confirm
+            {
+                state.execute_approved_tokens.remove(token);
+            }
             let count_args = PreviewSqlArgs::from(&execute_args);
             let binding = grant_binding_for_context(&state, context);
             let dml_impact = if count_args.scoped_grant.is_none()
@@ -14900,16 +15014,6 @@ impl OracleDispatcher {
             )
             .await?;
         }
-        let mut pending_execute_args = if tool == "oracle_execute" {
-            Some(parse_args::<ExecuteArgs>(name, args.clone()).map_err(write_not_started)?)
-        } else if let Some(loaded) = state.custom_catalog.catalog.get(tool)
-            && loaded.required_level > OperatingLevel::ReadOnly
-            && loaded.def.routine.is_none()
-        {
-            Some(custom_tool_execute_args(tool, loaded, &args)?)
-        } else {
-            None
-        };
         let mut pending_sandbox_args = if tool == "oracle_preview_dml" {
             Some(parse_args::<PreviewDmlArgs>(name, args.clone())?)
         } else {

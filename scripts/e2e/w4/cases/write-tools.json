@@ -1974,7 +1974,6 @@
       }
     ],
     "call": {
-      "impact_probe_audit": "only",
       "arguments": {
         "sql": "UPDATE ${owner}.T_CHILD_AUD_${run_id} SET CHILD_ID = CHILD_ID + 1 WHERE CHILD_ID >= 404 AND CHILD_ID < 410",
         "commit": true,
@@ -2031,11 +2030,7 @@
         "decision": "ALLOWED",
         "outcome": "SUCCEEDED",
         "rows_affected": 1
-      },
-      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING",
-       "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
-      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED",
-       "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}}
+      }
     ],
     "on_unsupported": {
       "error_class": "INVALID_ARGUMENTS"

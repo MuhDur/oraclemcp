@@ -88,6 +88,26 @@ pub(super) struct VerifiedGrantReference {
     pub(super) decisive_digest: [u8; 32],
 }
 
+impl VerifiedGrantReference {
+    fn approved_material(
+        &self,
+        grants: &ExecGrantStore,
+        binding: &ExecGrantBinding,
+        level: OperatingLevel,
+        statement_digest: &[u8; 32],
+    ) -> Result<GrantMaterial, ExecGrantError> {
+        let approved = grants.material_for_revalidation(&self.raw_id, binding, level)?;
+        // Different dispatcher stores can issue the same raw counter. Match
+        // both signed commitments to the entry, and the SQL to the request.
+        if self.sql_digest != approved.sql_digest || *statement_digest != approved.sql_digest {
+            return Err(ExecGrantError::DigestMismatch);
+        }
+        if self.decisive_digest != approved.decisive_digest {
+            return Err(ExecGrantError::DecisiveMismatch);
+        }
+        Ok(approved)
+    }
+}
 pub(super) fn verify_execute_grant_reference(
     token: &str,
     binding: &ExecGrantBinding,
@@ -164,6 +184,120 @@ pub(super) struct ConsumedApproval {
     pub(super) material: GrantMaterial,
 }
 
+/// Authenticate the immutable request before reconnect, catalog or count I/O.
+/// The normal apply path still recollects decisive facts and consumes atomically.
+pub(super) fn preflight_execute_confirmation(
+    state: &DispatcherState,
+    context: DispatchContext<'_>,
+    session: &SessionLevelState,
+    args: &mut ExecuteArgs,
+    policy: Option<&SqlPolicyConfig>,
+    wrapper_rollback_default: bool,
+) -> Result<(), ErrorEnvelope> {
+    let binding = grant_binding_for_context(state, context);
+    let profile = state.active_profile.as_deref();
+    if args
+        .confirm
+        .as_deref()
+        .is_some_and(|s| s.starts_with("sgr1."))
+    {
+        return Err(write_auth_error(WriteAuthRefusal::GrantTokenKindMismatch));
+    }
+    let decision = READ_PRECHECK_CLASSIFIER.classify(&args.sql);
+    if decision.danger == DangerLevel::Forbidden {
+        return Err(execute_gate_error(
+            &decision,
+            decision.gate(session),
+            session,
+        ));
+    }
+    if args.scoped_grant.is_some() {
+        let admission = apply_sql_policy(
+            policy,
+            state.current_schema.as_deref(),
+            Some(&binding.subject_id),
+            &READ_PRECHECK_CLASSIFIER,
+            &decision,
+            &args.sql,
+        )?;
+        return authorize_execute_level(
+            args,
+            &admission.effective_decision,
+            admission
+                .effective_decision
+                .required_level
+                .ok_or_else(|| execute_gate_error(&decision, decision.gate(session), session))?,
+            sql_policy_level_floor(policy, &admission)?,
+            session,
+            |reference| {
+                resolve_scoped_grant_reference(&state.scoped_grants, &binding, profile, reference)
+            },
+        );
+    }
+    if args.confirm.is_none() && !(args.commit || args.hold || decision.non_transactional_effect) {
+        return Ok(());
+    }
+    if let Some(required) = decision.required_level {
+        let gate = session.evaluate(Some(required));
+        if gate != LevelDecision::Allow {
+            return Err(execute_gate_error(&decision, gate, session));
+        }
+        validate_execute_intent(args, &decision, required, &state.checkpoints)?;
+    }
+    let (message, next) = execute_challenge(decision.non_transactional_effect && !args.commit);
+    let challenge = |message| {
+        ErrorEnvelope::new(ErrorClass::ChallengeRequired, message)
+            .with_suggested_tool("oracle_preview_sql")
+            .with_next_step(next)
+    };
+    let token = args.confirm.as_deref().ok_or_else(|| challenge(message))?;
+    // The preview may have raised the SQL's level through policy. The signed
+    // reference already binds this level. Verify it without schema discovery.
+    let (level, reference) = [OperatingLevel::ReadWrite, OperatingLevel::Ddl, OperatingLevel::Admin]
+        .into_iter().find_map(|level| verify_execute_grant_reference(token, &binding, profile, level)
+            .map(|r| (level, r))).ok_or_else(|| challenge(
+                "confirmation grant is invalid for this statement, lane, principal, generation, or active profile"))?;
+    let gate = session.evaluate(Some(level));
+    if gate != LevelDecision::Allow {
+        return Err(execute_gate_error(&decision, gate, session));
+    }
+    let mismatch =
+        || confirmation_grant_error(ExecGrantError::DigestMismatch, "oracle_preview_sql", next);
+    let approved = reference
+        .approved_material(
+            &state.execute_grants,
+            &binding,
+            level,
+            &ActionEnvelopeV1::statement_digest(&args.sql),
+        )
+        .map_err(|e| confirmation_grant_error(e, "oracle_preview_sql", next))?;
+    let (kind, expected) = approved.execute_envelope.ok_or_else(mismatch)?;
+    let binds = args
+        .binds
+        .iter()
+        .map(json_to_bind)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut preview = PreviewSqlArgs::from(&*args);
+    let material = preview.execution_material(&binds, kind.clone());
+    if ActionEnvelopeV1::statement_digest(&material) != expected {
+        if !wrapper_rollback_default
+            || kind != ActionKind::ExecuteDml
+            || decision.non_transactional_effect
+        {
+            return Err(mismatch());
+        }
+        // The compatibility wrapper defaults reversible DML to rollback. It
+        // may narrow a commit preview only with all other inputs identical.
+        preview.commit = true;
+        if ActionEnvelopeV1::statement_digest(&preview.execution_material(&binds, kind)) != expected
+        {
+            return Err(mismatch());
+        }
+        args.rollback_from_commit_preview = true;
+    }
+    Ok(())
+}
+
 impl std::fmt::Debug for ConsumedApproval {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -202,30 +336,16 @@ pub(super) fn consume_confirmation_grant(
         .with_suggested_tool(request.suggested_tool)
         .with_next_step(request.next_step)
     })?;
-    let approved = request
-        .grants
-        .material_for_revalidation(&reference.raw_id, request.binding, request.required_level)
+    let approved = reference
+        .approved_material(
+            request.grants,
+            request.binding,
+            request.required_level,
+            &material.sql_digest,
+        )
         .map_err(|error| {
             confirmation_grant_error(error, request.suggested_tool, request.next_step)
         })?;
-    // Two independent stores may share a raw counter. The authenticated full
-    // reference must match the actual store entry before any selective check.
-    if reference.sql_digest != approved.sql_digest
-        || reference.decisive_digest != approved.decisive_digest
-        || material.sql_digest != approved.sql_digest
-    {
-        return Err(confirmation_grant_error(
-            if reference.sql_digest != approved.sql_digest
-                || material.sql_digest != approved.sql_digest
-            {
-                ExecGrantError::DigestMismatch
-            } else {
-                ExecGrantError::DecisiveMismatch
-            },
-            request.suggested_tool,
-            request.next_step,
-        ));
-    }
     approved
         .revalidate(request.approval.binding, request.approval.required)
         .map_err(oraclemcp_guard::impact_binding::DecisiveRevalidationRefusal::into_envelope)?;

@@ -580,6 +580,9 @@ where
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ExecuteArgs {
+    /// Set only after authenticating the wrapper's omitted-commit downgrade.
+    #[serde(skip)]
+    pub(super) rollback_from_commit_preview: bool,
     pub(super) sql: String,
     #[serde(default)]
     pub(super) binds: Vec<Value>,

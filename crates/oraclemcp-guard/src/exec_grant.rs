@@ -38,6 +38,9 @@ pub struct GrantMaterial {
     pub sql_digest: [u8; 32],
     /// Canonical decisive facts of the impact shown at approval.
     pub decisive_digest: [u8; 32],
+    /// For an execute preview, the action kind and digest of the caller's
+    /// envelope before live routine facts are bound. Checked before any I/O.
+    pub execute_envelope: Option<(crate::ActionKind, [u8; 32])>,
     // At most the closed DecisiveField set: no source, binds or unbounded
     // object vectors are retained in the approval store.
     fields: std::collections::BTreeMap<crate::impact_binding::DecisiveField, [u8; 32]>,
@@ -52,6 +55,7 @@ impl GrantMaterial {
         impact: &crate::ImpactBindingV1,
     ) -> Result<Self, crate::ImpactVersionError> {
         Ok(Self {
+            execute_envelope: None,
             sql_digest: crate::ActionEnvelopeV1::statement_digest(statement),
             decisive_digest: impact.decisive_digest()?,
             fields: crate::impact_binding::field_fingerprints(impact),
@@ -67,6 +71,7 @@ impl GrantMaterial {
         impact: &crate::ImpactBindingV1,
     ) -> Result<Self, crate::ImpactVersionError> {
         Ok(Self {
+            execute_envelope: self.execute_envelope.clone(),
             sql_digest: self.sql_digest,
             decisive_digest: impact.decisive_digest()?,
             fields: crate::impact_binding::field_fingerprints(impact),

@@ -2497,6 +2497,7 @@ impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::exec_grant::ExecGrant
 pub fn oraclemcp_guard::exec_grant::ExecGrantStore::vzip(self) -> V
 pub struct oraclemcp_guard::exec_grant::GrantMaterial
 pub oraclemcp_guard::exec_grant::GrantMaterial::decisive_digest: [u8; 32]
+pub oraclemcp_guard::exec_grant::GrantMaterial::execute_envelope: core::option::Option<(oraclemcp_guard::action_envelope::ActionKind, [u8; 32])>
 pub oraclemcp_guard::exec_grant::GrantMaterial::sql_digest: [u8; 32]
 impl oraclemcp_guard::exec_grant::GrantMaterial
 pub fn oraclemcp_guard::exec_grant::GrantMaterial::digest(&self) -> [u8; 32]
@@ -20263,6 +20264,7 @@ impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::scoped_grant::GrantLi
 pub fn oraclemcp_guard::scoped_grant::GrantLimits::vzip(self) -> V
 pub struct oraclemcp_guard::GrantMaterial
 pub oraclemcp_guard::GrantMaterial::decisive_digest: [u8; 32]
+pub oraclemcp_guard::GrantMaterial::execute_envelope: core::option::Option<(oraclemcp_guard::action_envelope::ActionKind, [u8; 32])>
 pub oraclemcp_guard::GrantMaterial::sql_digest: [u8; 32]
 impl oraclemcp_guard::exec_grant::GrantMaterial
 pub fn oraclemcp_guard::exec_grant::GrantMaterial::digest(&self) -> [u8; 32]
