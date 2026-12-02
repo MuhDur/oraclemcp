@@ -25,6 +25,11 @@ type DashboardSession = {
   action_tickets: DashboardActionTicket[];
 };
 
+type ActiveLane = {
+  lane_id: string;
+  generation: number;
+};
+
 type JsonFetchResult = {
   status: number;
   headers: Record<string, string>;
@@ -184,13 +189,77 @@ async function dashboardSession(page: Page): Promise<DashboardSession> {
   return result.body as DashboardSession;
 }
 
+async function mcpResult(response: Response, id: number): Promise<unknown> {
+  expect(response.status).toBe(200);
+  expect(response.headers.get("content-type")).toContain("text/event-stream");
+  for (const line of (await response.text()).split(/\r?\n/)) {
+    if (!line.startsWith("data:")) continue;
+    const data = line.slice("data:".length).trim();
+    if (!data) continue;
+    const message = JSON.parse(data);
+    if (message?.id === id) {
+      expect(message.error, `MCP request ${id} should succeed`).toBeUndefined();
+      return message.result;
+    }
+  }
+  throw new Error(`missing JSON-RPC response for MCP request ${id}`);
+}
+
+async function openMcpLane(): Promise<void> {
+  const protocolVersion = "2025-11-25";
+  const headers = new Headers({ accept: "application/json, text/event-stream", "content-type": "application/json" });
+  const post = (message: { method: string; id?: number; params?: object }) => fetch(`${baseUrl}/mcp`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ jsonrpc: "2.0", ...message })
+  });
+  const initialized = await post({
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion, clientInfo: { name: "live-serve-browser", version: "1.0" }, capabilities: {} }
+  });
+  expect(await mcpResult(initialized, 1)).toMatchObject({ protocolVersion });
+  const sessionId = initialized.headers.get("mcp-session-id");
+  if (!sessionId) throw new Error("initialize did not establish a stateful MCP session");
+  headers.set("mcp-session-id", sessionId);
+  headers.set("mcp-protocol-version", protocolVersion);
+  const ready = await post({ method: "notifications/initialized" });
+  expect(ready.status).toBe(202);
+
+  // Lane allocation happens when the client first requests its tool surface.
+  const tools = await post({ id: 2, method: "tools/list" });
+  expect(await mcpResult(tools, 2)).toMatchObject({
+    tools: expect.arrayContaining([expect.objectContaining({ name: "oracle_capabilities" })])
+  });
+}
+
+async function activeBrowserLane(page: Page): Promise<ActiveLane> {
+  const result = await page.evaluate(async () => {
+    const response = await fetch("/operator/v1/active-lanes", {
+      headers: { accept: "application/json" },
+      credentials: "same-origin"
+    });
+    return { status: response.status, body: await response.json() };
+  });
+  expect(result.status, "the paired browser should see the initialized lane").toBe(200);
+  expect(result.body.data?.stateful).toBe(true);
+  const lanes = result.body.data?.lanes as ActiveLane[];
+  expect(lanes).toHaveLength(1);
+  const [lane] = lanes;
+  expect(lane.lane_id).toEqual(expect.any(String));
+  expect(lane.lane_id.length).toBeGreaterThan(0);
+  expect(Number.isSafeInteger(lane.generation) && lane.generation > 0).toBe(true);
+  return lane;
+}
+
 async function executeCapabilities(page: Page, session: DashboardSession): Promise<JsonFetchResult> {
+  const lane = await activeBrowserLane(page);
   const ticket = session.action_tickets.find(
     (candidate) => candidate.method === "POST" && candidate.path === "/operator/v1/actions/execute"
   );
   expect(ticket, "dashboard session should include an execute action ticket").toBeTruthy();
   return page.evaluate(
-    async ({ csrfHeader, csrfToken, ticketHeader, actionTicket }) => {
+    async ({ csrfHeader, csrfToken, ticketHeader, actionTicket, laneId, generation }) => {
       const res = await fetch("/operator/v1/actions/execute", {
         method: "POST",
         headers: {
@@ -202,6 +271,8 @@ async function executeCapabilities(page: Page, session: DashboardSession): Promi
         credentials: "same-origin",
         body: JSON.stringify({
           idempotency_key: `browser-lane-${crypto.randomUUID()}`,
+          lane_id: laneId,
+          lane_generation: generation,
           tool: "oracle_capabilities",
           arguments: { detail_level: "compact" }
         })
@@ -216,7 +287,9 @@ async function executeCapabilities(page: Page, session: DashboardSession): Promi
       csrfHeader: session.csrf_header,
       csrfToken: session.csrf_token,
       ticketHeader: session.action_ticket_header,
-      actionTicket: ticket?.ticket ?? ""
+      actionTicket: ticket?.ticket ?? "",
+      laneId: lane.lane_id,
+      generation: lane.generation
     }
   );
 }
@@ -274,6 +347,7 @@ test.beforeAll(async () => {
   writeConfig();
   startServer();
   await waitReady();
+  await openMcpLane();
 });
 
 test.afterAll(() => {
