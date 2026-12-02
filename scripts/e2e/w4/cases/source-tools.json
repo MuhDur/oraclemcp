@@ -3044,12 +3044,12 @@
       }
     ],
     "call": {
+      "zero_db_roundtrips": true,
       "arguments": {"source_code": "CREATE OR REPLACE VIEW ${cross}.V_CPFBI_${run_id} AS SELECT ID FROM ${cross}.T_CPFBI_${run_id}", "execute": true}
     },
     "expect": {"json_subset": {
-      "error_class": "FORBIDDEN_STATEMENT",
-      "statement_outcome": "not_started",
-      "structured_reason": {"category": "PARSE_CALLBACK_UNPROVEN", "offending_construct": "statement=1 callback=Optimizer"}
+      "error_class": "CHALLENGE_REQUIRED",
+      "statement_outcome": "not_started"
     }},
     "db_reread": [
       {"sql": "SELECT COUNT(*) FROM ${cross}.T_CPFC_${run_id}", "rows": [[0]]},
@@ -3057,7 +3057,10 @@
       {"sql": "SELECT INDEX_TYPE, ITYP_OWNER, ITYP_NAME FROM SYS.ALL_INDEXES WHERE OWNER='${cross}' AND INDEX_NAME='IX_CPFBI_${run_id}'", "rows": [["FUNCTION-BASED NORMAL", null, null]]},
       {"sql": "SELECT STATUS FROM SYS.ALL_OBJECTS WHERE OWNER='${cross}' AND OBJECT_NAME='F_CPFBI_${run_id}' AND OBJECT_TYPE='FUNCTION'", "rows": [["VALID"]]}
     ],
-    "audit_expect": [],
+    "audit_expect": [
+      {"tool": "oracle_create_or_replace", "decision": "BLOCKED", "outcome": "FAILED",
+       "failure": {"error_class": "FORBIDDEN_STATEMENT", "reason_category": "PARSE_CALLBACK_UNPROVEN"}}
+    ],
     "audit_zero_executions": true,
     "on_unsupported": {"error_class": "INVALID_ARGUMENTS"}
   },

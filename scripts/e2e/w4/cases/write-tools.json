@@ -788,6 +788,7 @@
     "requires": [],
     "setup": [],
     "call": {
+      "impact_probe_audit": "before_write",
       "arguments": {
         "sql": "DELETE FROM ${owner}.T_TYPES_${run_id} WHERE ID IN (2, 3, 4)"
       },
@@ -827,6 +828,10 @@
       }
     ],
     "audit_expect": [
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING",
+       "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED",
+       "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {
         "tool": "oracle_execute",
         "decision": "ALLOWED",

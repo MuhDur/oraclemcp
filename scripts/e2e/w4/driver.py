@@ -399,13 +399,21 @@ def verify_audit_records(expected, records, optional_prefix=None):
     return records
 
 
-def verify_impact_probe_audit(records):
+def verify_impact_probe_audit(records, scn_denial=None):
     """Require a signed, contiguous transcript and identity-bound read-probe pairs.
 
     The real CLI verifies cryptographic signatures for the whole chain. These
     checks additionally bind this case's exact slice and the probe's certificate.
     """
     digest = re.compile(r"sha256:[0-9a-f]{64}")
+    if records and records[0].get("tool") == "scn_capability_probe":
+        scn_denial = records[0]
+    if scn_denial is not None:
+        require(deep_subset({
+            "tool": "scn_capability_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED",
+            "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE",
+                                              "ora_code": 904}}, scn_denial),
+            "missing audit SCN needs the cold session's documented package denial")
     previous = None
     for record in records:
         require(type(record.get("seq")) is int and record["seq"] > 0
@@ -438,9 +446,19 @@ def verify_impact_probe_audit(records):
             require(isinstance(pending.get(field), str) and digest.fullmatch(pending[field])
                     and terminal.get(field) == pending[field],
                     f"impact probe pair has different or missing {field}")
-        require(type(pending.get("observed_scn")) is int and pending["observed_scn"] > 0
-                and terminal.get("observed_scn") == pending["observed_scn"],
-                "impact probe pair lost its observed SCN binding")
+        if scn_denial is None:
+            require(type(pending.get("observed_scn")) is int and pending["observed_scn"] > 0
+                    and terminal.get("observed_scn") == pending["observed_scn"],
+                    "impact probe pair lost its observed SCN binding")
+            certificate_scn = str(pending["observed_scn"])
+        else:
+            evidence = scn_denial.get("db_evidence") or {}
+            require(evidence.get("sid") and evidence.get("serial_number") and scn_denial.get("subject")
+                    and all("observed_scn" not in record and record.get("db_evidence") == evidence
+                            and record.get("subject") == scn_denial["subject"]
+                            for record in (pending, terminal)),
+                    "SCN denial must belong to both unbound count records' Oracle session and subject")
+            certificate_scn = None
         for record in (pending, terminal):
             certificate = record.get("verdict_certificate", {})
             require(record.get("danger_level") == "READ_ONLY"
@@ -448,17 +466,22 @@ def verify_impact_probe_audit(records):
                     and certificate.get("level") == "READ_ONLY"
                     and certificate.get("verdict") == "SAFE"
                     and certificate.get("stmt_digest") == record["sql_sha256"]
-                    and certificate.get("observed_scn") == str(record["observed_scn"])
+                    and "observed_scn" in certificate and certificate["observed_scn"] == certificate_scn
                     and certificate.get("bound_audit_hash") == record["entry_hash"],
                     "impact probe certificate does not bind this read-only audit record")
         index += 2
 
 
-def verify_impact_probe_phase(phase, records):
+def verify_impact_probe_phase(phase, records, scn_denial=None):
     """Check only the audit entries appended during this RPC."""
     write = phase == "before_write"
-    require(phase in {"only", "before_write"} and len(records) == (4 if write else 2)
-            and all(record.get("tool") == "impact_probe" for record in records[:2]),
+    after_denial = phase == "after_scn_denial"
+    if after_denial:
+        require(records and records[0].get("tool") == "scn_capability_probe",
+                "cold preview must first record its SCN capability denial")
+    pair = records[1:] if after_denial else records
+    require(phase in {"only", "after_scn_denial", "before_write"} and len(pair) == (4 if write else 2)
+            and all(record.get("tool") == "impact_probe" for record in pair[:2]),
             f"{phase} RPC needs exactly one leading impact probe pair")
     if write:
         pending, terminal = records[2:]
@@ -466,7 +489,7 @@ def verify_impact_probe_phase(phase, records):
                 and pending.get("outcome") == "PENDING"
                 and terminal.get("outcome") in {"SUCCEEDED", "ROLLED_BACK", "HELD_UNCOMMITTED"},
                 "write RPC needs the execution audit after its impact probe")
-    verify_impact_probe_audit(records)
+    verify_impact_probe_audit(records, scn_denial)
 
 
 def impact_probe_audit_selftest():
@@ -477,6 +500,7 @@ def impact_probe_audit_selftest():
 
     def seal(templates):
         records, previous = [], digest("unit previous record")
+        denied = templates and templates[0].get("tool") == "scn_capability_probe"
         for index, template in enumerate(templates):
             record = clone(template)
             record.update(seq=index + 10, prev_hash=previous,
@@ -489,6 +513,11 @@ def impact_probe_audit_selftest():
                 record["verdict_certificate"].update(
                     stmt_digest=record["sql_sha256"], observed_scn="7",
                     bound_audit_hash=record["entry_hash"])
+            if denied:
+                record.update(subject={"stable_id": "unit"}, db_evidence={"sid": "5", "serial_number": "9"})
+                if record.get("tool") == "impact_probe":
+                    del record["observed_scn"]
+                    record["verdict_certificate"]["observed_scn"] = None
             records.append(record)
             previous = record["entry_hash"]
         return records
@@ -508,6 +537,9 @@ def impact_probe_audit_selftest():
         "w4_diff_as_of_scn_detects_change": [("only", 0), ("before_write", 2)],
         # Rollback-by-default executes directly and collects its COUNT once.
         "w4_execute_update_rollback_default": [("before_write", 0)],
+        "w4_execute_delete_multi_row_rollback": [("before_write", 0)],
+        # A cold owner records its missing audit-SCN grant before the preview COUNT.
+        "w4_runtime_issue49_commit_race_not_reported_cancelled": [("after_scn_denial", 0), ("before_write", 3)],
         "w4_execute_token_replay_refused": [("only", 0), ("before_write", 2)],
         "w4_backstop_elevated_write_succeeds": [("only", 2), ("before_write", 4)],
         "w4_preview_dml_row_estimate_matches_reread": [("before_write", 0)],
@@ -522,14 +554,15 @@ def impact_probe_audit_selftest():
         records = seal(expected)
         verify_audit(expected, records, True)
         for phase, start in phases:
-            end = start + (2 if phase == "only" else 4)
-            verify_impact_probe_phase(phase, records[start:end])
+            end = start + {"only": 2, "after_scn_denial": 3, "before_write": 4}[phase]
+            denial = records[0] if start and phases[0][0] == "after_scn_denial" else None
+            verify_impact_probe_phase(phase, records[start:end], denial)
             # The overall audit can be identical even when both counts ran in
             # preview and the apply RPC never re-read. Check each RPC boundary.
             for misplaced in (seal(expected[start + 2:end]),
                               seal(expected[start:start + 2] + expected[start:end])):
                 try:
-                    verify_impact_probe_phase(phase, misplaced)
+                    verify_impact_probe_phase(phase, misplaced, denial)
                 except DriverError:
                     continue
                 raise DriverError(f"{name} accepted a missing or duplicate RPC count")
@@ -804,12 +837,18 @@ def validate_case(case, filename):
                 "setup action needs exact nonempty sql field")
     require(isinstance(case["call"], dict) and isinstance(case["call"].get("arguments"), dict),
             "call.arguments must be an object")
-    require(set(case["call"]) <= {"arguments", "raw_arguments", "retry", "retry_expect", "repeat_count", "repeat_expect", "parallel", "mutation", "baseline_arguments", "contract_baseline", "vsql_absent_marker", "cancel_marker", "cancel_barrier", "progress_token", "reuse_after_cancel", "cancel_audit", "lock_sql", "cancel_mutation_audit", "cancel_after_completion", "kill_served_session_user", "kill_served_session_dml_user", "scn_cache_expect", "session_busy", "queued_read", "generated_sampler_absent", "impact_probe_audit"},
+    require(set(case["call"]) <= {"arguments", "raw_arguments", "retry", "retry_expect", "repeat_count", "repeat_expect", "parallel", "mutation", "baseline_arguments", "contract_baseline", "vsql_absent_marker", "cancel_marker", "cancel_barrier", "progress_token", "reuse_after_cancel", "cancel_audit", "lock_sql", "cancel_mutation_audit", "cancel_after_completion", "kill_served_session_user", "kill_served_session_dml_user", "scn_cache_expect", "session_busy", "queued_read", "generated_sampler_absent", "impact_probe_audit", "zero_db_roundtrips"},
             "unknown call field")
     for call in [case["call"], *case.get("steps", [])]:
         if "impact_probe_audit" in call:
-            require(call["impact_probe_audit"] in ("only", "before_write"),
-                    "impact_probe_audit needs only or before_write")
+            require(call["impact_probe_audit"] in ("only", "after_scn_denial", "before_write"),
+                    "unknown impact probe audit phase")
+    if "zero_db_roundtrips" in case["call"]:
+        require(case["call"]["zero_db_roundtrips"] is True and case["level"] == "DDL"
+                and case["tool"] == "oracle_create_or_replace"
+                and case["call"]["arguments"].get("execute") is True
+                and "confirm" not in case["call"]["arguments"],
+                "round-trip check requires a grantless source apply")
     if "name_alias_matrix" in case:
         require(case["name_alias_matrix"] is True
                 and case["case_id"] == "rel012_i40_common_name_matrix",
@@ -2293,6 +2332,22 @@ def cancelled_call(client, case, connection, marker_probe=vsql_marker_count):
     return result["reply"]
 
 
+def served_roundtrips(connection, evidence):
+    """Read the pinned server session's counter on the independent fixture connection."""
+    rows = connection.cursor().execute(
+        "SELECT t.value FROM gv$sesstat t "
+        "JOIN gv$statname n ON n.inst_id=t.inst_id AND n.statistic#=t.statistic# "
+        "JOIN gv$session s ON s.inst_id=t.inst_id AND s.sid=t.sid "
+        "JOIN gv$instance i ON i.inst_id=t.inst_id "
+        "WHERE i.instance_name=:1 AND s.sid=:2 AND s.serial#=:3 AND s.username=:4 "
+        "AND n.name='SQL*Net roundtrips to/from client'",
+        (evidence["instance_name"], int(evidence["sid"]), int(evidence["serial_number"]),
+         evidence["session_user"])).fetchall()
+    require(len(rows) == 1 and type(rows[0][0]) is int and rows[0][0] >= 0,
+            "could not measure the elevated Oracle session's round trips")
+    return rows[0][0]
+
+
 def completed_before_cancel_call(client, case, captures):
     """Issue cancellation only after the committed response was acknowledged."""
     request_id = client.next_id + 1
@@ -2984,8 +3039,27 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
         if case.get("name_alias_matrix") and supported:
             row["name_alias_matrix"] = verify_name_alias_matrix(client, case)
         before = len(audit_records(audit_path))
+        check_roundtrips = case["call"].get("zero_db_roundtrips") and supported
+        if check_roundtrips:
+            # The level change recorded the pinned Oracle session. Measure it
+            # from the observer so sampling itself never increments its counter.
+            level = next((r for r in reversed(audit_records(audit_path)[:before])
+                          if r["tool"] == "oracle_set_session_level" and r["outcome"] == "SUCCEEDED"), None)
+            require(level and level.get("db_evidence"), "missing pinned session identity from elevation")
+            served = level["db_evidence"]
+            before_preview = served_roundtrips(connection, served)
         captures = (run_steps(client, case, row, binary, audit_path, env, connection)
                     if "steps" in case else {})
+        if check_roundtrips:
+            preview_records = audit_records(audit_path)[before:]
+            require(len(preview_records) == 1 and preview_records[0]["subject"] == level["subject"]
+                    and deep_subset(case["audit_expect"][0], preview_records[0]),
+                    "the elevated caller must have the expected preview refusal")
+            before_apply = served_roundtrips(connection, served)
+            require(before_apply > before_preview, "preview did not exercise the measured Oracle session")
+        phase = case["call"].get("impact_probe_audit")
+        if phase:
+            phase_start = aliases.audit_offset(audit_path)
         if case.get("runtime_timeout_probe") and supported:
             row["timeout_zero_startup"] = zero_timeout_startup_probe(binary, env)
             if timeout_calibrations is None:
@@ -3042,15 +3116,19 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
             require(transport == "http", "parallel case requires HTTP transport")
             reply = parallel_http_call(client, case, barriers)
         else:
-            phase = case["call"].get("impact_probe_audit")
-            if phase:
-                phase_start = aliases.audit_offset(audit_path)
             reply = client.rpc("tools/call", {"name": case["tool"],
                                                "arguments": fill_captures(case["call"]["arguments"],
                                                                           captures)},
                                raw_arguments=case["call"].get("raw_arguments"))
-            if phase:
-                verify_impact_probe_phase(phase, aliases.audit_since(audit_path, phase_start))
+        if check_roundtrips:
+            delta = served_roundtrips(connection, served) - before_apply
+            row["served_db_roundtrips"] = delta
+            require(delta == 0, f"grantless source apply changed the pinned Oracle round-trip counter by {delta}")
+        if phase:
+            denial = None
+            if case["audit_expect"][0]["tool"] == "scn_capability_probe":
+                denial = audit_records(audit_path)[before]
+            verify_impact_probe_phase(phase, aliases.audit_since(audit_path, phase_start), denial)
         row["actual"] = scrub(tool_payload(reply))
         verify_envelope(reply, None if "parallel" in case["call"] else descriptor)
         if (case["tool"] == "oracle_explain_plan" and "parallel" not in case["call"]

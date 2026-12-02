@@ -53,6 +53,7 @@
     "steps": [
       {
         "tool": "oracle_preview_sql",
+        "impact_probe_audit": "after_scn_denial",
         "arguments": {"sql": "UPDATE ${owner}.T_PARENT_${run_id} SET LABEL = 'w4-commit-race' WHERE ID = 2", "commit": true},
         "expect": {"json_subset": {"execute_confirmation": {}}},
         "capture": {"token": "/execute_confirmation/confirm"}
@@ -61,6 +62,7 @@
     "call": {
       "arguments": {"sql": "UPDATE ${owner}.T_PARENT_${run_id} SET LABEL = 'w4-commit-race' WHERE ID = 2", "commit": true, "confirm": "${cap:token}"},
       "mutation": true,
+      "impact_probe_audit": "before_write",
       "cancel_after_completion": true
     },
     "expect": {"golden": "issue49-commit-race.${lane}.json"},
@@ -68,6 +70,16 @@
       {"sql": "SELECT ID, LABEL FROM ${owner}.T_PARENT_${run_id} WHERE ID = 2", "rows": [[2, "w4-commit-race"]]}
     ],
     "audit_expect": [
+      {"tool": "scn_capability_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "FAILED",
+       "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE", "ora_code": 904}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING",
+       "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED",
+       "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING",
+       "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED",
+       "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "oracle_execute", "decision": "ALLOWED", "outcome": "PENDING"},
       {"tool": "oracle_execute", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1}
     ],
