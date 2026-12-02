@@ -1106,6 +1106,36 @@ with oracledb.connect(user='sys',password=os.environ['ORACLEMCP_TEST_PASSWORD'],
             error.error_class, error.message, error.structured_reason
         )
     }
+
+    fn clean_view_error(phase: &str, error: ErrorEnvelope) -> String {
+        let detail = error
+            .impact_decisive
+            .as_ref()
+            .map(|d| (&d.field, &d.reason));
+        format!(
+            "oracle_create_or_replace {phase}: {error_class:?}: {message}, structured_reason={reason:?}, impact_decisive={detail:?}",
+            error_class = error.error_class,
+            message = error.message,
+            reason = error.structured_reason
+        )
+    }
+
+    #[test]
+    fn clean_view_failure_identifies_the_step_and_decisive_fact() {
+        let err = ErrorEnvelope::new(
+            ErrorClass::ImpactDecisiveUnavailable,
+            "confirmation refused",
+        )
+        .with_impact_decisive("ddl_effect_closure", "catalog_unreadable");
+        let message = clean_view_error("preview", err);
+        for field in [
+            "oracle_create_or_replace preview",
+            "ddl_effect_closure",
+            "catalog_unreadable",
+        ] {
+            assert!(message.contains(field), "{message}");
+        }
+    }
     fn confirmed(value: &Value) -> Result<String, String> {
         value
             .pointer("/confirmation/confirm")
@@ -1305,10 +1335,10 @@ with oracledb.connect(user='sys',password=os.environ['ORACLEMCP_TEST_PASSWORD'],
                             return Err(envelope(error));
                         }
                     } else {
-                        let preview = call(cx, &dispatcher, "oracle_create_or_replace", args).await.map_err(envelope)?;
+                        let preview = call(cx, &dispatcher, "oracle_create_or_replace", args).await.map_err(|error| clean_view_error("preview", error))?;
                         bound(&preview)?;
                         observed_security(&preview)?;
-                        let applied = call(cx, &dispatcher, "oracle_create_or_replace", json!({"source_code":source,"execute":true,"confirm":confirmed(&preview)?})).await.map_err(envelope)?;
+                        let applied = call(cx, &dispatcher, "oracle_create_or_replace", json!({"source_code":source,"execute":true,"confirm":confirmed(&preview)?})).await.map_err(|error| clean_view_error("apply", error))?;
                         if applied["applied"] != true {return Err(format!("view was not applied: {applied}"));}
                         observed_security(&applied)?;
                         if count(cx, &admin, &format!("SELECT COUNT(*) N FROM {view} WHERE id=1")).await? != 1 {return Err("admitted view is not usable".into());}
