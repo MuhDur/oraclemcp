@@ -8,6 +8,123 @@
 
 use super::*;
 
+#[cfg(feature = "plsql-intelligence")]
+#[test]
+fn package_body_source_impact_compares_both_bodies_with_the_stored_specification() {
+    let state = Arc::new(ExecState::default());
+    let dispatcher = OracleDispatcher::new_with_profile_level(
+        Box::new(ExecRecordingMock::new(state.clone())),
+        Some("dev".to_owned()),
+        SessionLevelState::new(OperatingLevel::Ddl, false),
+    );
+    let body = "CREATE OR REPLACE PACKAGE BODY APP.EMP_API AS PROCEDURE P IS n NUMBER; BEGIN SELECT 1 INTO n FROM SYS.DUAL; END; END;";
+    let preview = dispatcher
+        .dispatch("oracle_create_or_replace", json!({"source_code":body}))
+        .unwrap();
+    let effects = &preview["impact"]["effects"];
+    assert_eq!(effects["status"], "computed", "{effects}");
+    let value = &effects["value"];
+    assert_eq!(value["before_status"], "computed", "{value}");
+    assert_eq!(
+        value["unknown_reasons"],
+        json!({"before":[], "after":[]}),
+        "{value}"
+    );
+    assert_eq!(value["before"], json!([]));
+    assert_eq!(value["after"], json!(["ReadDb"]));
+    assert_eq!(value["added"], json!(["ReadDb"]));
+    assert_eq!(preview["source_preview"]["text"], body);
+    assert_eq!(preview["confirmation"], Value::Null);
+    assert!(state.executed.lock().unwrap().is_empty());
+}
+
+#[cfg(feature = "plsql-intelligence")]
+#[test]
+fn package_specification_drift_rejects_an_unchanged_body_confirmation() {
+    struct PackageCatalog {
+        inner: ExecRecordingMock,
+        spec: Arc<Mutex<String>>,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl OracleConnection for PackageCatalog {
+        fn backend(&self) -> OracleBackend {
+            self.inner.backend()
+        }
+        async fn close(&self, cx: &Cx) -> Result<(), DbError> {
+            self.inner.close(cx).await
+        }
+        async fn ping(&self, cx: &Cx) -> Result<(), DbError> {
+            self.inner.ping(cx).await
+        }
+        async fn describe(&self, cx: &Cx) -> Result<OracleConnectionInfo, DbError> {
+            self.inner.describe(cx).await
+        }
+        async fn query_rows(
+            &self,
+            cx: &Cx,
+            sql: &str,
+            binds: &[OracleBind],
+        ) -> Result<Vec<OracleRow>, DbError> {
+            if sql == CatalogQueryId::GetSource.spec().sql
+                && string_bind(binds, 2) == Some("PACKAGE")
+            {
+                assert_eq!(string_bind(binds, 0), Some("APP"));
+                assert_eq!(string_bind(binds, 1), Some("EMP_API"));
+                return Ok(vec![semantic_row(&[(
+                    "TEXT",
+                    Some(&self.spec.lock().unwrap()),
+                )])]);
+            }
+            self.inner.query_rows(cx, sql, binds).await
+        }
+        async fn execute(&self, _: &Cx, _: &str, _: &[OracleBind]) -> Result<u64, DbError> {
+            panic!("specification drift reached execution")
+        }
+        async fn commit(&self, _: &Cx) -> Result<(), DbError> {
+            panic!("specification drift reached commit")
+        }
+        async fn rollback(&self, cx: &Cx) -> Result<(), DbError> {
+            self.inner.rollback(cx).await
+        }
+    }
+
+    let spec = Arc::new(Mutex::new(
+        "PACKAGE EMP_API AS PROCEDURE P; END;".to_owned(),
+    ));
+    let dispatcher = OracleDispatcher::new_with_profile_level(
+        Box::new(PackageCatalog {
+            inner: ExecRecordingMock::new(Arc::new(ExecState::default())),
+            spec: spec.clone(),
+        }),
+        Some("dev".to_owned()),
+        ddl_level(),
+    );
+    let args = json!({"owner":"APP", "name":"EMP_API", "object_type":"PACKAGE BODY"});
+    let preview = || {
+        dispatcher
+            .dispatch("oracle_compile_object", args.clone())
+            .unwrap()
+    };
+    let before = preview();
+    spec.lock().unwrap().push_str(" /* changed */");
+    let after = preview();
+    assert_eq!(before["impact"]["effects"], after["impact"]["effects"]);
+    let commitment = "/impact/binding/decisive/action_fields/source_effects/value";
+    assert_ne!(
+        before.pointer(commitment).unwrap(),
+        after.pointer(commitment).unwrap()
+    );
+    let mut apply = args;
+    apply["execute"] = json!(true);
+    apply["confirm"] = before["confirmation"]["confirm"].clone();
+    let err = dispatcher
+        .dispatch("oracle_compile_object", apply)
+        .unwrap_err();
+    assert_eq!(err.error_class, ErrorClass::RepreviewRequired);
+    assert_eq!(err.statement_outcome, Some(StatementOutcome::NotStarted));
+}
+
 fn qualify(
     source: &str,
     owner: &str,

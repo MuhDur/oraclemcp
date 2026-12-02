@@ -508,6 +508,7 @@ pub(super) struct BoundImpact {
     scope_reference: Option<String>,
     matrix: Option<(ActionKind, DecisiveMatrixContext)>,
     display: Option<ImpactV1>,
+    package_spec: Option<(DependentObject, FieldStatus<[u8; 32]>)>,
 }
 
 pub(super) struct ApprovalMode {
@@ -1288,17 +1289,18 @@ impl BoundImpact {
                         before: stored.source(),
                         after: (!matches!(action, ActionKind::CompileObject)).then_some(sql),
                     };
-                    display.effects = impact::compute_effects_impact(
-                        &change,
-                        Some(impact::SourceImpactCatalog {
-                            cx: context.cx,
-                            conn: context.conn,
-                            owner: &root.owner,
-                            name: &root.name,
-                            object_type: &root.object_type,
-                        }),
-                    )
-                    .await;
+                    let catalog = impact::SourceImpactCatalog {
+                        cx: context.cx,
+                        conn: context.conn,
+                        owner: &root.owner,
+                        name: &root.name,
+                        object_type: &root.object_type,
+                    };
+                    let spec = catalog.package_spec().await;
+                    self.package_spec = spec.as_ref().map(|spec| (root.clone(), spec.evidence()));
+                    display.effects =
+                        impact::compute_effects_with_spec(&change, Some(catalog), spec.as_ref())
+                            .await;
                     display.sast = impact::compute_sast_impact(change.after);
                     let effects = match &display.effects {
                         FieldStatus::Computed { value }
@@ -1314,11 +1316,11 @@ impl BoundImpact {
                                 impact::StoredSource::Absent
                                 | impact::StoredSource::Unavailable => None,
                             };
-                            computed(digest_json(&(
-                                value,
-                                before,
-                                change.after.map(|source| digest_bytes(source.as_bytes())),
-                            )))
+                            let after = change.after.map(|source| digest_bytes(source.as_bytes()));
+                            computed(match &self.package_spec {
+                                Some((_, spec)) => digest_json(&(value, before, after, spec)),
+                                None => digest_json(&(value, before, after)),
+                            })
                         }
                         FieldStatus::Unavailable { reason } => unavailable(*reason),
                         _ => unavailable(UnavailableReason::EngineFailed),
@@ -1476,6 +1478,7 @@ impl BoundImpact {
             scope_reference: None,
             matrix: None,
             display: None,
+            package_spec: None,
         }
     }
 
@@ -1605,6 +1608,7 @@ impl BoundImpact {
             scope_reference: scope_reference.map(str::to_owned),
             matrix: None,
             display: Some(display),
+            package_spec: None,
         })
     }
 
@@ -1662,6 +1666,20 @@ impl BoundImpact {
             != self.material.decisive_digest
         {
             return Err(repreview_required());
+        }
+        if let Some((root, expected)) = &self.package_spec {
+            let current = impact::read_stored_unit(
+                context.cx,
+                context.conn,
+                &root.owner,
+                &root.name,
+                "PACKAGE",
+                "impact_probe",
+            )
+            .await;
+            if current.evidence() != *expected {
+                return Err(repreview_required());
+            }
         }
         Ok(())
     }

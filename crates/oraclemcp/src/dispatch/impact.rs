@@ -785,7 +785,7 @@ impl SourceImpactCatalog<'_> {
 pub(super) enum StoredUnit {
     Absent,
     Unavailable,
-    Ddl(String),
+    Ddl { text: String, raw_sha256: [u8; 32] },
 }
 
 impl StoredUnit {
@@ -793,7 +793,19 @@ impl StoredUnit {
         match self {
             Self::Absent => StoredSource::Absent,
             Self::Unavailable => StoredSource::Unavailable,
-            Self::Ddl(ddl) => StoredSource::Text(ddl),
+            Self::Ddl { text, .. } => StoredSource::Text(text),
+        }
+    }
+
+    pub(super) fn evidence(&self) -> FieldStatus<[u8; 32]> {
+        match self {
+            Self::Ddl { raw_sha256, .. } => FieldStatus::Computed { value: *raw_sha256 },
+            Self::Absent => FieldStatus::NotApplicable {
+                reason: NotApplicableReason::NoSource,
+            },
+            Self::Unavailable => FieldStatus::Unavailable {
+                reason: UnavailableReason::CatalogUnavailable,
+            },
         }
     }
 }
@@ -817,6 +829,14 @@ pub(super) async fn read_stored_unit(
     object_type: &str,
     tool_name: &str,
 ) -> StoredUnit {
+    // get_source uppercases its binds. A folded namesake cannot describe
+    // the quoted object in the preview.
+    if [owner, name]
+        .iter()
+        .any(|id| id.is_empty() || id.bytes().any(|b| b.is_ascii_lowercase()))
+    {
+        return StoredUnit::Unavailable;
+    }
     match super::fetch_patch_source_document(
         cx,
         conn,
@@ -830,12 +850,38 @@ pub(super) async fn read_stored_unit(
         Ok(document) => {
             super::owner_qualified_patch_ddl(&document.text, owner, name, object_type, tool_name)
                 .and_then(|ddl| super::create_or_replace_source_arg(tool_name, Some(ddl)))
-                .map_or(StoredUnit::Unavailable, StoredUnit::Ddl)
+                .map_or(StoredUnit::Unavailable, |text| StoredUnit::Ddl {
+                    text,
+                    raw_sha256: {
+                        use sha2::{Digest, Sha256};
+                        Sha256::digest(document.text.as_bytes()).into()
+                    },
+                })
         }
         Err(error) if error.error_class == oraclemcp_error::ErrorClass::ObjectNotFound => {
             StoredUnit::Absent
         }
         Err(_) => StoredUnit::Unavailable,
+    }
+}
+
+impl SourceImpactCatalog<'_> {
+    pub(super) async fn package_spec(self) -> Option<StoredUnit> {
+        if cfg!(feature = "plsql-intelligence") && self.object_type == "PACKAGE BODY" {
+            Some(
+                read_stored_unit(
+                    self.cx,
+                    self.conn,
+                    self.owner,
+                    self.name,
+                    "PACKAGE",
+                    "impact_probe",
+                )
+                .await,
+            )
+        } else {
+            None
+        }
     }
 }
 
@@ -918,6 +964,18 @@ pub(super) async fn compute_effects_impact(
     change: &SourceChange<'_>,
     catalog: Option<SourceImpactCatalog<'_>>,
 ) -> FieldStatus<Value> {
+    let spec = match catalog {
+        Some(catalog) => catalog.package_spec().await,
+        None => None,
+    };
+    compute_effects_with_spec(change, catalog, spec.as_ref()).await
+}
+
+pub(super) async fn compute_effects_with_spec(
+    change: &SourceChange<'_>,
+    catalog: Option<SourceImpactCatalog<'_>>,
+    spec: Option<&StoredUnit>,
+) -> FieldStatus<Value> {
     #[cfg(not(feature = "plsql-intelligence"))]
     {
         if let Some(catalog) = catalog {
@@ -930,7 +988,7 @@ pub(super) async fn compute_effects_impact(
             );
         }
         if let StoredSource::Text(source) = change.before {
-            let _ = (source, change.after);
+            let _ = (source, change.after, spec);
         }
         FieldStatus::Unavailable {
             reason: UnavailableReason::EngineNotWired,
@@ -940,14 +998,38 @@ pub(super) async fn compute_effects_impact(
     {
         let analyze = async |source: &str| {
             use crate::plsql_tools::{analyze_source_impact, analyze_source_impact_with_columns};
-            let analysis = analyze_source_impact(source)?;
+            let combined;
+            let engine_input = if let Some(StoredUnit::Ddl { text, .. }) = spec {
+                if text.len() + 3 + source.len() > MAX_IMPACT_SQL_BYTES {
+                    return Err(UnavailableReason::Truncated);
+                }
+                combined = format!("{text}\n/\n{source}");
+                combined.as_str()
+            } else {
+                source
+            };
+            let mut analysis =
+                analyze_source_impact(engine_input).map_err(|e| engine_failure_reason(&e))?;
             if !analysis.observations.is_empty()
                 && let Some(catalog) = catalog
             {
                 let columns = catalog.columns(source).await;
                 if !columns.relations.is_empty() {
-                    return analyze_source_impact_with_columns(source, columns);
+                    analysis = analyze_source_impact_with_columns(engine_input, columns)
+                        .map_err(|e| engine_failure_reason(&e))?;
                 }
+            }
+            let missing = match spec {
+                Some(StoredUnit::Absent) => Some("stored package specification not found"),
+                Some(StoredUnit::Unavailable) => Some("stored package specification unavailable"),
+                _ => None,
+            };
+            if let Some(reason) = missing {
+                use oraclemcp_guard::{RoutineEffect, RoutineEffectsV1};
+                analysis.effects = analysis
+                    .effects
+                    .union(&RoutineEffectsV1::new([RoutineEffect::Unknown]));
+                analysis.unknown_reasons.push(reason.to_owned());
             }
             Ok(analysis)
         };
@@ -963,11 +1045,7 @@ pub(super) async fn compute_effects_impact(
         };
         let after = match analyze(after_source).await {
             Ok(after) => after,
-            Err(error) => {
-                return FieldStatus::Unavailable {
-                    reason: engine_failure_reason(&error),
-                };
-            }
+            Err(reason) => return FieldStatus::Unavailable { reason },
         };
         let after_set: BTreeSet<_> = after.effects.iter().collect();
         let mut before_observations = Value::Null;
@@ -2777,6 +2855,42 @@ mod tests {
                         .map_or_else(|| effect.to_string(), str::to_owned)
                 })
                 .collect()
+        }
+
+        #[test]
+        fn incomplete_package_context_preserves_uncertainty_and_the_engine_input_bound() {
+            let body =
+                "CREATE OR REPLACE PACKAGE BODY APP.PKG AS PROCEDURE P IS BEGIN NULL; END; END;";
+            let change = SourceChange {
+                before: StoredSource::Text(body),
+                after: Some(body),
+            };
+            for (spec, reason) in [
+                (StoredUnit::Absent, "stored package specification not found"),
+                (
+                    StoredUnit::Unavailable,
+                    "stored package specification unavailable",
+                ),
+            ] {
+                let report = run_with_cx(|_| compute_effects_with_spec(&change, None, Some(&spec)));
+                let FieldStatus::Computed { value } = report else {
+                    panic!("{report:?}")
+                };
+                for side in ["before", "after"] {
+                    assert!(names(&value[side]).contains(&"Unknown".to_owned()));
+                    assert!(names(&value["unknown_reasons"][side]).contains(&reason.to_owned()));
+                }
+            }
+            let spec = StoredUnit::Ddl {
+                text: " ".repeat(MAX_IMPACT_SQL_BYTES - body.len()),
+                raw_sha256: [0; 32],
+            };
+            assert_eq!(
+                run_with_cx(|_| compute_effects_with_spec(&change, None, Some(&spec))),
+                FieldStatus::Unavailable {
+                    reason: UnavailableReason::Truncated
+                },
+            );
         }
 
         #[test]
