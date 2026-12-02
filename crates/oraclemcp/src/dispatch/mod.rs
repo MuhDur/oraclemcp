@@ -11329,84 +11329,64 @@ struct SourceObjectHint {
     object_type: String,
 }
 
-fn is_simple_source_name(value: &str) -> bool {
-    let mut parts = value.split('.');
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    let second = parts.next();
-    if parts.next().is_some() {
-        return false;
-    }
-    let valid_part = |part: &str| {
-        !part.is_empty()
-            && part
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '#'))
-    };
-    valid_part(first) && second.is_none_or(valid_part)
-}
-
-fn clean_source_name_token(raw: &str) -> Option<String> {
-    let token = raw
-        .split('(')
-        .next()
-        .unwrap_or(raw)
-        .trim()
-        .trim_end_matches(';')
-        .trim_matches('"');
-    if is_simple_source_name(token) {
-        Some(token.to_owned())
-    } else {
-        None
-    }
-}
-
 async fn detect_create_or_replace_object(
     cx: &Cx,
     conn: &dyn OracleConnection,
     source: &str,
 ) -> Option<SourceObjectHint> {
-    let words: Vec<&str> = source.split_whitespace().collect();
-    if words.len() < 4
-        || !words[0].eq_ignore_ascii_case("CREATE")
-        || !words[1].eq_ignore_ascii_case("OR")
-        || !words[2].eq_ignore_ascii_case("REPLACE")
+    let mut rest = strip_header_keyword(source, "CREATE")?;
+    rest = strip_header_keyword(rest, "OR")?;
+    rest = strip_header_keyword(rest, "REPLACE")?;
+    while let Some(after) = ["EDITIONABLE", "NONEDITIONABLE", "FORCE", "NOFORCE"]
+        .into_iter()
+        .find_map(|keyword| strip_header_keyword(rest, keyword))
+    {
+        rest = after;
+    }
+
+    let (kind, rest) = [
+        "PACKAGE",
+        "PROCEDURE",
+        "FUNCTION",
+        "TRIGGER",
+        "TYPE",
+        "VIEW",
+    ]
+    .into_iter()
+    .find_map(|kind| strip_header_keyword(rest, kind).map(|after| (kind, after)))?;
+    let mut object_type = kind.to_owned();
+    let rest = if matches!(kind, "PACKAGE" | "TYPE")
+        && let Some(after) = strip_header_keyword(rest, "BODY")
+    {
+        object_type.push_str(" BODY");
+        after
+    } else {
+        rest
+    };
+    let (owner, name, tail) = parse_header_qualified_name(rest).ok()?;
+    if tail
+        .chars()
+        .next()
+        .is_some_and(|c| !c.is_whitespace() && !matches!(c, '(' | ';'))
+        || tail.trim_start().starts_with(['.', '@', '"'])
     {
         return None;
     }
-
-    let mut idx = 3;
-    while matches!(
-        words.get(idx).map(|w| w.to_ascii_uppercase()).as_deref(),
-        Some("EDITIONABLE" | "NONEDITIONABLE" | "FORCE" | "NOFORCE")
-    ) {
-        idx += 1;
-    }
-
-    let first = words.get(idx)?.to_ascii_uppercase();
-    let (object_type, name_idx) = match first.as_str() {
-        "PACKAGE"
-            if words
-                .get(idx + 1)
-                .is_some_and(|w| w.eq_ignore_ascii_case("BODY")) =>
-        {
-            ("PACKAGE BODY".to_owned(), idx + 2)
-        }
-        "TYPE"
-            if words
-                .get(idx + 1)
-                .is_some_and(|w| w.eq_ignore_ascii_case("BODY")) =>
-        {
-            ("TYPE BODY".to_owned(), idx + 2)
-        }
-        "PACKAGE" | "PROCEDURE" | "FUNCTION" | "TRIGGER" | "TYPE" | "VIEW" => (first, idx + 1),
-        _ => return None,
+    let owner = match owner {
+        Some(owner) => owner,
+        None => describe_conn(cx, conn).await.ok()?.current_schema?,
     };
-    let name = clean_source_name_token(words.get(name_idx)?)?;
-    let (owner, name) = owner_and_name_arg(cx, conn, None, name, "name")
-        .await
-        .ok()?;
+    // The source and diagnostic catalog helpers fold their binds to upper
+    // case. Only offer a hint when those helpers address this exact object.
+    if owner.is_empty()
+        || [&owner, &name].into_iter().any(|identifier| {
+            identifier
+                .bytes()
+                .any(|byte| byte.is_ascii_lowercase() || byte == 0)
+        })
+    {
+        return None;
+    }
     Some(SourceObjectHint {
         owner,
         name,
@@ -11751,18 +11731,8 @@ fn owner_qualified_patch_ddl(
         })?;
     }
     let keywords = &body[..body.len() - rest.len()];
-    let (first, after_first) = parse_header_identifier(rest.trim_start())
-        .ok_or_else(|| refuse("the stored header has no object name".to_owned()))?;
-    let (stated_owner, stated_name, tail) = match after_first.trim_start().strip_prefix('.') {
-        Some(qualified) => {
-            let (second, after_second) = parse_header_identifier(qualified.trim_start())
-                .ok_or_else(|| {
-                    refuse("the stored header has a malformed qualified name".to_owned())
-                })?;
-            (Some(first), second, after_second)
-        }
-        None => (None, first, after_first),
-    };
+    let (stated_owner, stated_name, tail) =
+        parse_header_qualified_name(rest).map_err(|message| refuse(message.to_owned()))?;
     if let Some(stated_owner) = stated_owner
         && stated_owner != owner
     {
@@ -11807,6 +11777,17 @@ fn parse_header_identifier(text: &str) -> Option<(String, &str)> {
         .map_or(text.len(), |(index, _)| index);
     let name = &text[..end];
     (name.chars().next()?.is_ascii_alphabetic()).then(|| (name.to_ascii_uppercase(), &text[end..]))
+}
+
+fn parse_header_qualified_name(text: &str) -> Result<(Option<String>, String, &str), &'static str> {
+    let (first, tail) =
+        parse_header_identifier(text.trim_start()).ok_or("the stored header has no object name")?;
+    let Some(after_dot) = tail.trim_start().strip_prefix('.') else {
+        return Ok((None, first, tail));
+    };
+    let (second, tail) = parse_header_identifier(after_dot.trim_start())
+        .ok_or("the stored header has a malformed qualified name")?;
+    Ok((Some(first), second, tail))
 }
 
 /// Write a dictionary identifier back into DDL: a plain upper-case name stays

@@ -125,6 +125,99 @@ fn package_specification_drift_rejects_an_unchanged_body_confirmation() {
     assert_eq!(err.statement_outcome, Some(StatementOutcome::NotStarted));
 }
 
+#[cfg(feature = "plsql-intelligence")]
+#[test]
+fn quoted_qualified_create_preview_has_source_impact() {
+    let state = Arc::new(ExecState::default());
+    let dispatcher = OracleDispatcher::new_with_profile_level(
+        Box::new(ExecRecordingMock::new(state.clone())),
+        Some("dev".to_owned()),
+        SessionLevelState::new(OperatingLevel::Ddl, false),
+    );
+    let preview = |target| {
+        let source = format!(
+            "CREATE OR REPLACE PACKAGE BODY {target} AS PROCEDURE P IS BEGIN NULL; END; END;"
+        );
+        let result = dispatcher
+            .dispatch("oracle_create_or_replace", json!({"source_code": source}))
+            .expect("inspectable CREATE preview");
+        assert_eq!(result["source_preview"]["text"], source);
+        assert_eq!(result["preview"], true);
+        assert_eq!(result["applied"], false);
+        assert_eq!(result["confirmation"], Value::Null);
+        result
+    };
+
+    let plain = preview("app.emp_api");
+    assert_eq!(plain["impact"]["effects"]["status"], "computed");
+    assert_eq!(
+        plain["impact"]["effects"]["value"]["before_status"],
+        "computed"
+    );
+    assert_eq!(
+        plain["impact"]["effects"]["value"]["unknown_reasons"],
+        json!({"before": [], "after": []}),
+    );
+    // A package body alone leaves some SAST rules without a package spec.
+    assert_eq!(plain["impact"]["sast"]["status"], "estimated");
+    assert_eq!(plain["impact"]["sast"]["value"]["complete"], false);
+    let identity = json!({"owner":"APP", "name":"EMP_API", "object_type":"PACKAGE BODY"});
+    assert_eq!(plain["detected_object"], identity);
+    assert_eq!(plain["required_level"], "DDL");
+    assert_eq!(plain["gate_decision"], "require_step_up");
+    for target in [
+        r#""APP"."EMP_API""#,
+        r#""APP" . emp_api"#,
+        r#"app."EMP_API""#,
+    ] {
+        let result = preview(target);
+        assert_eq!(result["detected_object"], identity, "{target}");
+        assert_eq!(
+            result["required_level"], plain["required_level"],
+            "{target}"
+        );
+        assert_eq!(result["gate_decision"], plain["gate_decision"], "{target}");
+        assert_eq!(
+            result["impact"]["effects"], plain["impact"]["effects"],
+            "{target}"
+        );
+        assert_eq!(
+            result["impact"]["sast"], plain["impact"]["sast"],
+            "{target}"
+        );
+    }
+
+    let source_reads = || {
+        state
+            .queried
+            .lock()
+            .expect("query mutex")
+            .iter()
+            .filter(|sql| *sql == CatalogQueryId::GetSource.spec().sql)
+            .count()
+    };
+    let reads = source_reads();
+    assert_eq!(reads, 8);
+    for target in [
+        r#""App"."EMP_API""#,
+        r#""APP"."Emp_Api""#,
+        r#""APP"."EMP""API""#,
+    ] {
+        let result = preview(target);
+        assert_eq!(result["detected_object"], Value::Null, "{target}");
+        assert_eq!(
+            result["impact"]["effects"]["status"], "unavailable",
+            "{target}"
+        );
+        assert_eq!(
+            result["impact"]["effects"]["reason"], "not_collected",
+            "{target}"
+        );
+    }
+    assert_eq!(source_reads(), reads);
+    assert!(state.executed.lock().expect("executed SQL").is_empty());
+}
+
 fn qualify(
     source: &str,
     owner: &str,
