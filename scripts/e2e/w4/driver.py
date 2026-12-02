@@ -4176,20 +4176,25 @@ def select_requested_cases(file_cases, generated_cases, requested):
 def probe_expired_retention_scn(connection):
     """Prove unavailable history against the durable W4 registry.
 
-    Prefer a database-derived SCN immediately before its current incarnation.
-    ORA-08181 there proves unavailable SCN history, not physical undo expiry.
-    If no positive earlier boundary is available, retain the undo-age probe,
-    which accepts only a real ORA-01555. Never turn an absent precondition into
-    a passing retention case.
+    Probe the SCN before the current incarnation, then the prior incarnation's
+    recorded start. On fresh databases the first read can predate W4_RUNS
+    (ORA-01466). ORA-08181 at a boundary proves unavailable SCN history.
+    The undo-age fallback requires ORA-01555 to establish physical undo expiry.
     """
     cursor = connection.cursor()
-    current_scn, resetlogs_scn = cursor.execute(
-        "SELECT CURRENT_SCN, RESETLOGS_CHANGE# FROM V$DATABASE").fetchone()
+    current_scn, resetlogs_scn, prior_scn = cursor.execute(
+        "SELECT CURRENT_SCN, RESETLOGS_CHANGE#, PRIOR_RESETLOGS_CHANGE# FROM V$DATABASE").fetchone()
     require(type(current_scn) is int and type(resetlogs_scn) is int
             and 0 < resetlogs_scn <= current_scn,
             "V$DATABASE did not report a valid current incarnation boundary")
+    require(prior_scn is None or (type(prior_scn) is int and 0 <= prior_scn < resetlogs_scn),
+            "V$DATABASE reported an invalid prior incarnation boundary")
+    candidates = []
     if resetlogs_scn > 1:
-        scn = resetlogs_scn - 1
+        candidates.append(("before_current_incarnation", resetlogs_scn - 1))
+    if prior_scn and prior_scn != resetlogs_scn - 1:
+        candidates.append(("prior_incarnation_start", prior_scn))
+    for strategy, scn in candidates:
         try:
             cursor.execute("BEGIN DBMS_FLASHBACK.ENABLE_AT_SYSTEM_CHANGE_NUMBER(:1); END;", (scn,))
             cursor.execute("SELECT COUNT(*) FROM W4_RIG.W4_RUNS").fetchone()
@@ -4198,8 +4203,8 @@ def probe_expired_retention_scn(connection):
             match = re.match(r"ORA-(\d{5}):", message)
             code = int(match.group(1)) if match else None
             if code in {1555, 8180, 8181}:
-                return {"strategy": "before_current_incarnation", "scn_a": scn,
-                        "scn_b": current_scn, "resetlogs_change_scn": resetlogs_scn,
+                return {"strategy": strategy, "scn_a": scn, "scn_b": current_scn,
+                        "resetlogs_change_scn": resetlogs_scn, "prior_resetlogs_change_scn": prior_scn,
                         "ora_code": code, "external_error": message}
             if code != 1466:
                 raise DriverError(f"incarnation history probe failed unexpectedly: {message[:180]}") from exc
@@ -4824,8 +4829,8 @@ def retention_probe_selftest():
             return self
 
         def execute(self, sql, binds=()):
-            if "CURRENT_SCN, RESETLOGS_CHANGE#" in sql:
-                self.row = (10000, 1)
+            if sql == "SELECT CURRENT_SCN, RESETLOGS_CHANGE#, PRIOR_RESETLOGS_CHANGE# FROM V$DATABASE":
+                self.row = (10000, 1, 0)
             elif "MAX(TUNED_UNDORETENTION)" in sql:
                 self.row = (100,)
             elif "CURRENT_SCN FROM V$DATABASE" in sql:
@@ -4853,8 +4858,8 @@ def retention_probe_selftest():
             self.enabled, self.disabled = [], 0
 
         def execute(self, sql, binds=()):
-            if "CURRENT_SCN, RESETLOGS_CHANGE#" in sql:
-                self.row = (10000, 2000)
+            if sql == "SELECT CURRENT_SCN, RESETLOGS_CHANGE#, PRIOR_RESETLOGS_CHANGE# FROM V$DATABASE":
+                self.row = (10000, 2000, 137)
                 return self
             if "ENABLE_AT_SYSTEM_CHANGE_NUMBER" in sql:
                 self.enabled.append(binds[0])
@@ -4874,6 +4879,25 @@ def retention_probe_selftest():
             and boundary.enabled == [1999] and boundary.disabled == 1
             and not boundary.timestamp_seconds,
             "incarnation probe did not prove the exact database-derived boundary")
+
+    class NewRegistryConnection(IncarnationConnection):
+        """The first snapshot predates the table; the older SCN fails at enable."""
+        def execute(self, sql, binds=()):
+            if "ENABLE_AT_SYSTEM_CHANGE_NUMBER" in sql and binds == (1999,):
+                self.enabled.append(binds[0])
+                return self
+            if "SELECT COUNT(*) FROM W4_RIG.W4_RUNS" in sql:
+                raise RuntimeError("ORA-01466: table definition has changed")
+            return super().execute(sql, binds)
+
+    fresh = NewRegistryConnection()
+    older = probe_expired_retention_scn(fresh)
+    require(fresh.enabled == [1999, 137] and fresh.disabled == 2 and not fresh.timestamp_seconds
+            and older["strategy"] == "prior_incarnation_start"
+            and older["scn_a"] == older["prior_resetlogs_change_scn"] == 137
+            and older["scn_b"] == 10000 and older["ora_code"] == 8181
+            and older["external_error"] == "ORA-08181: invalid SCN",
+            "a new registry must use Oracle's actual refusal at the prior incarnation boundary")
     case = next(case for case in load_cases() if case.get("runtime_retention_probe"))
     for broken in (IncarnationConnection("ORA-00942: missing table"),
                    IncarnationConnection(cleanup_error=True)):
