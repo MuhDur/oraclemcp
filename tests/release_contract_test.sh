@@ -496,6 +496,13 @@ assert_fails_with "oraclemcp-verifier $server_version is yanked" run_with_fake_c
   bash "$ROOT/scripts/publish_crates.sh" --verify-published
 assert_fails_with "does not match" run_with_fake_curl wrong-version \
   bash "$ROOT/scripts/publish_crates.sh" --verify-published
+
+# With an empty offline cache, Cargo names the registry and version it actually
+# searched. A caller's default registry must not redirect the verifier install.
+assert_fails_with "could not find \`oraclemcp-verifier\` in registry \`crates-io\` with version \`=$server_version\`" \
+  run_with_fake_curl valid env CARGO_NET_OFFLINE=true \
+    CARGO_HOME="$dev_pin_fixture_root/empty-cargo-home" CARGO_REGISTRY_DEFAULT=unused-registry \
+    bash "$ROOT/scripts/publish_crates.sh" --verify-published
 assert_fails_with "unknown argument" bash "$ROOT/scripts/publish_crates.sh" --verify-publish
 
 echo "release-contract-test: OK (manifest, publish order, strict registry JSON, bounded curl, verifier package list, verify-published)"

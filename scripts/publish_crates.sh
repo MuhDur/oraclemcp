@@ -156,7 +156,7 @@ if [ "$mode" = "--verify-published" ]; then
   install_root="${CARGO_TARGET_DIR:-$ROOT/target}/verify-published/$version"
   mkdir -p "$install_root"
   timeout "$install_timeout" cargo install --locked --force --quiet oraclemcp-verifier \
-    --version "=$version" --root "$install_root" ||
+    --registry crates-io --version "=$version" --root "$install_root" ||
     fail "cargo install --locked oraclemcp-verifier --version =$version failed or timed out"
   installed="$(cargo install --list --root "$install_root" |
     sed -n 's/^oraclemcp-verifier v\([^:]*\):$/\1/p')"
