@@ -6172,7 +6172,23 @@ mod tests {
     #[test]
     fn catalog_query_sql_is_const_for_every_variant() {
         let specs = CatalogQueryId::ALL.map(CatalogQueryId::spec);
-        assert_eq!(specs.len(), 211);
+        assert_eq!(specs.len(), 212);
+        let drop_identity = CatalogQueryId::DdlDropTriggerIdentity.spec();
+        assert!(
+            drop_identity.sql.contains(
+                "FROM SYS.DBA_OBJECTS o LEFT JOIN SYS.ALL_USERS u ON u.username = o.owner"
+            )
+        );
+        assert!(
+            drop_identity
+                .sql
+                .contains("o.owner = :1 AND o.object_name = :2 AND o.object_type = 'TRIGGER'")
+        );
+        assert!(
+            drop_identity
+                .sql
+                .contains("o.subobject_name IS NULL AND ROWNUM <= 2")
+        );
         let rows_scn = CatalogQueryId::DmlRowsCurrentScn.spec();
         assert_eq!(
             rows_scn.sql,

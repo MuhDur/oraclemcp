@@ -511,6 +511,7 @@ pub(super) struct BoundImpact {
     matrix: Option<(ActionKind, DecisiveMatrixContext)>,
     display: Option<ImpactV1>,
     package_spec: Option<(DependentObject, FieldStatus<[u8; 32]>)>,
+    governed_drop: Option<(oraclemcp_guard::ddl_closure::DdlObject, String)>,
 }
 
 pub(super) struct ApprovalMode {
@@ -1408,19 +1409,38 @@ impl BoundImpact {
                                 .ok();
                         match info.map(|info| info.container) {
                             Some(container) => {
-                                let closure =
+                                let object = DdlObject {
+                                    owner: root.owner,
+                                    name: root.name,
+                                    object_type: root.object_type,
+                                };
+                                let platform_drop = event == DdlEvent::Drop
+                                    && action == ActionKind::ExecuteDdlAdmin
+                                    && !context.require_impact;
+                                let closure = if platform_drop {
+                                    self.governed_drop = Some((object.clone(), container.clone()));
+                                    Box::pin(crate::ddl_closure::collect_governed_drop(
+                                        context.cx,
+                                        context.conn,
+                                        object,
+                                        &container,
+                                    ))
+                                    .await
+                                } else {
                                     Box::pin(crate::ddl_closure::collect_ddl_effect_closure(
                                         context.cx,
                                         context.conn,
                                         event,
-                                        DdlObject {
-                                            owner: root.owner,
-                                            name: root.name,
-                                            object_type: root.object_type,
-                                        },
+                                        object,
                                         &container,
                                     ))
-                                    .await;
+                                    .await
+                                };
+                                let admission = if platform_drop {
+                                    closure.admit_governed_drop()
+                                } else {
+                                    closure.admit()
+                                };
                                 if !closure.is_complete() {
                                     // Context succeeded but the initial DBA_TRIGGERS
                                     // snapshot failed. A visible but unproven trigger
@@ -1432,7 +1452,7 @@ impl BoundImpact {
                                                 &MutationUnavailableReason::CatalogUnreadable,
                                             );
                                     unknown()
-                                } else if closure.admit().is_err() {
+                                } else if admission.is_err() {
                                     return Err(ErrorEnvelope::new(ErrorClass::ForbiddenStatement,
                                         "DDL trigger effects are not admitted; statement refused before execution")
                                         .with_statement_outcome(StatementOutcome::NotStarted));
@@ -1531,6 +1551,7 @@ impl BoundImpact {
             matrix: None,
             display: None,
             package_spec: None,
+            governed_drop: None,
         }
     }
 
@@ -1661,6 +1682,7 @@ impl BoundImpact {
             matrix: None,
             display: Some(display),
             package_spec: None,
+            governed_drop: None,
         })
     }
 
@@ -1676,6 +1698,26 @@ impl BoundImpact {
         current.decisive.compiler_facts = unknown();
         current.decisive.objects = unknown();
         Box::pin(self.probe.collect(context, &mut current.decisive, None)).await?;
+        if let Some((object, container)) = &self.governed_drop {
+            if context.require_impact {
+                return Err(repreview_required());
+            }
+            let closure = Box::pin(crate::ddl_closure::collect_governed_drop(
+                context.cx,
+                context.conn,
+                object.clone(),
+                container,
+            ))
+            .await;
+            closure
+                .admit_governed_drop()
+                .map_err(|_| repreview_required())?;
+            let digest = parse_digest(&closure.fingerprint()).ok_or_else(repreview_required)?;
+            current
+                .decisive
+                .action_fields
+                .insert(DecisiveField::DdlEffectClosure, computed(digest));
+        }
         current.decisive.scope_digest = computed(
             self.scope_reference
                 .as_deref()

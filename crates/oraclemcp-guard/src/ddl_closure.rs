@@ -315,6 +315,17 @@ enum DdlClosureContract {
     V1,
 }
 
+/// Identity of a VALID, Oracle-maintained trigger in an Oracle-maintained schema.
+/// The collector verifies these attributes in the current container.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformDdlTrigger {
+    pub owner: String,
+    pub name: String,
+    pub object_id: u64,
+    pub last_ddl_time: String,
+}
+
 /// A complete result needs positive DBA-level trigger visibility in the current
 /// container, fresh session context, complete source and engine proofs.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -330,6 +341,9 @@ pub struct DdlEffectClosureV1 {
     pub catalog_row_count: u32,
     pub database_triggers_visible: bool,
     pub triggers: Vec<DdlTriggerFact>,
+    /// Governed DROP only. Each identity is committed separately from routine effect proofs.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub platform_triggers: BTreeSet<PlatformDdlTrigger>,
     pub unavailable: BTreeSet<MutationUnavailableReason>,
 }
 
@@ -357,6 +371,7 @@ impl DdlEffectClosureV1 {
             catalog_row_count: 0,
             database_triggers_visible: false,
             triggers: Vec::new(),
+            platform_triggers: BTreeSet::new(),
             unavailable: BTreeSet::new(),
         }
     }
@@ -381,6 +396,13 @@ impl DdlEffectClosureV1 {
                 .is_some_and(|name| !name.is_empty())
             && self.database_triggers_visible
             && self.catalog_sha256.as_deref().is_some_and(hash_is_valid)
+            && self.platform_triggers.iter().all(|trigger| {
+                self.event == DdlEvent::Drop
+                    && !trigger.owner.is_empty()
+                    && !trigger.name.is_empty()
+                    && trigger.object_id > 0
+                    && !trigger.last_ddl_time.is_empty()
+            })
             && self.triggers.iter().all(|trigger| {
                 trigger.computation == MutationComputation::Computed
                     && trigger.status == "ENABLED"
@@ -412,6 +434,22 @@ impl DdlEffectClosureV1 {
 
     /// Every trigger goes through the shared W7 DDL-trigger admission rule.
     pub fn admit(&self) -> Result<OperatingLevel, DdlClosureRefusal> {
+        if !self.platform_triggers.is_empty() {
+            return Err(DdlClosureRefusal::Unknown);
+        }
+        self.admit_effects()
+    }
+
+    /// A governed DROP can rely on the bound platform identities. All other
+    /// applicable triggers still pass the ordinary effect admission check.
+    pub fn admit_governed_drop(&self) -> Result<OperatingLevel, DdlClosureRefusal> {
+        if self.event != DdlEvent::Drop {
+            return Err(DdlClosureRefusal::Unknown);
+        }
+        self.admit_effects()
+    }
+
+    fn admit_effects(&self) -> Result<OperatingLevel, DdlClosureRefusal> {
         if !self.is_complete() {
             return Err(DdlClosureRefusal::Unknown);
         }

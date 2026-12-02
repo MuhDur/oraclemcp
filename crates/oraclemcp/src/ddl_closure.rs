@@ -5,6 +5,17 @@ use asupersync::Cx;
 use oraclemcp_db::OracleConnection;
 use oraclemcp_guard::ddl_closure::{DdlEffectClosureV1, DdlEvent, DdlObject};
 
+fn effects() -> &'static dyn oraclemcp_db::mutation_closure::MutationEffectOracle {
+    #[cfg(feature = "plsql-intelligence")]
+    {
+        &crate::mutation_closure::EngineMutationEffects
+    }
+    #[cfg(not(feature = "plsql-intelligence"))]
+    {
+        &oraclemcp_db::mutation_closure::UnknownMutationEffects
+    }
+}
+
 /// Collect fresh source-bound trigger effects using the served PL/SQL engine.
 /// Engine-free builds preserve Unknown rather than supplying an empty proof.
 pub async fn collect_ddl_effect_closure(
@@ -14,14 +25,25 @@ pub async fn collect_ddl_effect_closure(
     object: DdlObject,
     container: &str,
 ) -> DdlEffectClosureV1 {
-    #[cfg(feature = "plsql-intelligence")]
-    let effects = crate::mutation_closure::EngineMutationEffects;
-    #[cfg(not(feature = "plsql-intelligence"))]
-    let effects = oraclemcp_db::mutation_closure::UnknownMutationEffects;
     oraclemcp_db::ddl_closure::collect_ddl_effect_closure(
-        cx, conn, event, object, container, &effects,
+        cx,
+        conn,
+        event,
+        object,
+        container,
+        effects(),
     )
     .await
+}
+
+pub(crate) async fn collect_governed_drop(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    object: DdlObject,
+    container: &str,
+) -> DdlEffectClosureV1 {
+    oraclemcp_db::ddl_closure::collect_governed_drop_closure(cx, conn, object, container, effects())
+        .await
 }
 
 #[cfg(all(test, feature = "live-xe", feature = "plsql-intelligence"))]

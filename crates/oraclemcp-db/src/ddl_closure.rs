@@ -213,6 +213,62 @@ async fn snapshot(cx: &Cx, conn: &dyn OracleConnection) -> Result<Vec<OracleRow>
     Ok(rows)
 }
 
+async fn platform_drop_identity(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    owner: &str,
+    name: &str,
+) -> Result<Option<PlatformDdlTrigger>, Unknown> {
+    let rows = match run_catalog_query(
+        cx,
+        conn,
+        CatalogQueryId::DdlDropTriggerIdentity,
+        &[owner.into(), name.into()],
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        // A missing grant for the optional platform lookup leaves the
+        // ordinary, independent full trigger proof mandatory.
+        Err(error)
+            if matches!(
+                oraclemcp_error::parse_ora_code(&error.to_string()),
+                Some(942 | 1031)
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(_) => return Err(Unknown::CatalogUnreadable),
+    };
+    let row = match rows.as_slice() {
+        [] => return Ok(None),
+        [row] => row,
+        _ => return Err(Unknown::CatalogIncomplete),
+    };
+    if required(row, "OWNER")? != owner || required(row, "OBJECT_NAME")? != name {
+        return Err(Unknown::IdentityMismatch);
+    }
+    if discriminator(row, "STATUS")? != "VALID" {
+        return Err(Unknown::CatalogIncomplete);
+    }
+    if discriminator(row, "ORACLE_MAINTAINED")? != "Y"
+        || (owner != "SYS" && optional(row, "OWNER_ORACLE_MAINTAINED")?.as_deref() != Some("Y"))
+    {
+        return Ok(None);
+    }
+    let object_id = required(row, "OBJECT_ID")?
+        .parse::<u64>()
+        .ok()
+        .filter(|id| *id != 0)
+        .ok_or(Unknown::CatalogIncomplete)?;
+    Ok(Some(PlatformDdlTrigger {
+        owner: owner.to_owned(),
+        name: name.to_owned(),
+        object_id,
+        last_ddl_time: required(row, "LAST_DDL_TIME")?,
+    }))
+}
+
 /// Collect with a consumer-supplied engine binding, preserving typed uncertainty.
 /// A profile without positive DATABASE-trigger visibility gets Unknown even
 /// when it can read its own SCHEMA triggers. Consumers recollect at apply.
@@ -224,9 +280,47 @@ pub async fn collect_ddl_effect_closure(
     container: &str,
     effects: &dyn MutationEffectOracle,
 ) -> DdlEffectClosureV1 {
-    let mut closure = DdlEffectClosureV1::new(event, object);
+    collect_for_event(
+        cx,
+        conn,
+        DdlEffectClosureV1::new(event, object),
+        container,
+        effects,
+        false,
+    )
+    .await
+}
+
+/// Default governed DROP only. Verify each platform trigger's dictionary
+/// identity; every other selected trigger follows the full source proof.
+pub async fn collect_governed_drop_closure(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    object: DdlObject,
+    container: &str,
+    effects: &dyn MutationEffectOracle,
+) -> DdlEffectClosureV1 {
+    collect_for_event(
+        cx,
+        conn,
+        DdlEffectClosureV1::new(DdlEvent::Drop, object),
+        container,
+        effects,
+        true,
+    )
+    .await
+}
+
+async fn collect_for_event(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    mut closure: DdlEffectClosureV1,
+    container: &str,
+    effects: &dyn MutationEffectOracle,
+    governed_drop: bool,
+) -> DdlEffectClosureV1 {
     if container.is_empty()
-        || matches!(event, DdlEvent::Ddl | DdlEvent::ServerError)
+        || matches!(closure.event, DdlEvent::Ddl | DdlEvent::ServerError)
         || [
             &closure.object.owner,
             &closure.object.name,
@@ -238,7 +332,7 @@ pub async fn collect_ddl_effect_closure(
         closure.unavailable.insert(Unknown::InvalidInput);
         return closure;
     }
-    if let Err(reason) = collect(cx, conn, container, effects, &mut closure).await {
+    if let Err(reason) = collect(cx, conn, container, effects, &mut closure, governed_drop).await {
         closure.unavailable.insert(reason);
     }
     closure
@@ -250,6 +344,7 @@ async fn collect(
     container: &str,
     effects: &dyn MutationEffectOracle,
     closure: &mut DdlEffectClosureV1,
+    governed_drop: bool,
 ) -> Result<(), Unknown> {
     let identity = read_closure_database_identity(cx, conn)
         .await
@@ -283,6 +378,14 @@ async fn collect(
         };
         if !seen.insert((fact.owner.clone(), fact.name.clone())) {
             return Err(Unknown::CatalogIncomplete);
+        }
+        if governed_drop
+            && (fact.events.contains(&DdlEvent::Drop) || fact.events.contains(&DdlEvent::Ddl))
+            && let Some(identity) =
+                platform_drop_identity(cx, conn, &fact.owner, &fact.name).await?
+        {
+            closure.platform_triggers.insert(identity);
+            continue;
         }
         let result = async {
             let mut source =
@@ -334,6 +437,15 @@ async fn collect(
             }
         }
         closure.triggers.push(fact);
+    }
+    for bound in &closure.platform_triggers {
+        if platform_drop_identity(cx, conn, &bound.owner, &bound.name)
+            .await?
+            .as_ref()
+            != Some(bound)
+        {
+            return Err(Unknown::IdentityMismatch);
+        }
     }
     if rows_digest(&snapshot(cx, conn).await?) != closure.catalog_sha256.clone().unwrap_or_default()
         || context(cx, conn).await? != session
@@ -394,6 +506,8 @@ mod tests {
     #[derive(Default)]
     struct Catalog {
         rows: Vec<OracleRow>,
+        drop_object: Option<OracleRow>,
+        drop_lookup_denied: bool,
         denied: bool,
         source_missing: bool,
         source_changes: bool,
@@ -455,6 +569,14 @@ mod tests {
                     rows.clear();
                 }
                 return Ok(rows);
+            }
+            if sql == CatalogQueryId::DdlDropTriggerIdentity.spec().sql {
+                if self.drop_lookup_denied {
+                    return Err(DbError::ServerQuery(
+                        "ORA-01031: insufficient privileges".into(),
+                    ));
+                }
+                return Ok(self.drop_object.iter().cloned().collect());
             }
             if sql == CatalogQueryId::ClosureMemberObject.spec().sql {
                 return Ok(vec![row(&[
@@ -562,6 +684,126 @@ mod tests {
                 wrong_source: false,
             },
         )
+    }
+
+    #[test]
+    fn governed_drop_requires_maintained_valid_trigger_and_platform_owner() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            for (owner, maintained, schema, status, event, qualifies) in [
+                ("SYS", "Y", "N", "VALID", "DROP", true),
+                ("ORACLE_COMPONENT", "Y", "Y", "VALID", "DDL", true),
+                ("SYS", "N", "Y", "VALID", "DROP", false),
+                ("APP", "Y", "N", "VALID", "DROP", false),
+                ("SYS", "Y", "Y", "INVALID", "DROP", false),
+                ("SYS", "Y", "Y", "VALID", "ERROR", false),
+            ] {
+                let mut selected = trigger(event);
+                set(&mut selected, "TRIGGER_TYPE", "AFTER EVENT");
+                set(&mut selected, "OWNER", owner);
+                let catalog = Catalog {
+                    rows: vec![selected],
+                    drop_object: Some(row(&[
+                        ("OWNER", Some(owner)),
+                        ("OBJECT_NAME", Some("DDL_TR")),
+                        ("OBJECT_ID", Some("92")),
+                        ("LAST_DDL_TIME", Some("2026-10-31T12:00:00")),
+                        ("ORACLE_MAINTAINED", Some(maintained)),
+                        ("OWNER_ORACLE_MAINTAINED", Some(schema)),
+                        ("STATUS", Some(status)),
+                    ])),
+                    source_missing: true,
+                    ..Default::default()
+                };
+                let object = DdlObject {
+                    owner: "APP".into(),
+                    name: "T".into(),
+                    object_type: "TABLE".into(),
+                };
+                let closure = collect_governed_drop_closure(
+                    &cx,
+                    &catalog,
+                    object.clone(),
+                    "FREEPDB1",
+                    &Effects {
+                        wrong_source: false,
+                    },
+                )
+                .await;
+                assert_eq!(
+                    closure.admit_governed_drop().is_ok(),
+                    qualifies,
+                    "{owner}/{maintained}/{schema}/{status}"
+                );
+                assert_eq!(closure.platform_triggers.len(), usize::from(qualifies));
+                assert!(closure.admit().is_err());
+                if qualifies {
+                    let identity = closure.platform_triggers.first().unwrap();
+                    assert_eq!(
+                        (
+                            &*identity.owner,
+                            &*identity.name,
+                            identity.object_id,
+                            &*identity.last_ddl_time
+                        ),
+                        (owner, "DDL_TR", 92, "2026-10-31T12:00:00")
+                    );
+                    let strict = collect_ddl_effect_closure(
+                        &cx,
+                        &catalog,
+                        DdlEvent::Drop,
+                        object,
+                        "FREEPDB1",
+                        &Effects {
+                            wrong_source: false,
+                        },
+                    )
+                    .await;
+                    assert!(strict.platform_triggers.is_empty());
+                    assert_eq!(strict.admit(), Err(DdlClosureRefusal::Unknown));
+                } else if status == "VALID" {
+                    let mut with_source = Catalog {
+                        source_missing: false,
+                        ..catalog
+                    };
+                    let proved = collect_governed_drop_closure(
+                        &cx,
+                        &with_source,
+                        object.clone(),
+                        "FREEPDB1",
+                        &Effects {
+                            wrong_source: false,
+                        },
+                    )
+                    .await;
+                    assert!(proved.platform_triggers.is_empty());
+                    assert_eq!(proved.triggers.len(), 1);
+                    assert_eq!(
+                        proved.admit_governed_drop(),
+                        Ok(oraclemcp_guard::OperatingLevel::ReadOnly)
+                    );
+                    with_source.drop_lookup_denied = true;
+                    let proved = collect_governed_drop_closure(
+                        &cx,
+                        &with_source,
+                        object,
+                        "FREEPDB1",
+                        &Effects {
+                            wrong_source: false,
+                        },
+                    )
+                    .await;
+                    assert!(proved.platform_triggers.is_empty());
+                    assert_eq!(
+                        proved.admit(),
+                        Ok(oraclemcp_guard::OperatingLevel::ReadOnly)
+                    );
+                }
+            }
+        });
     }
 
     #[test]

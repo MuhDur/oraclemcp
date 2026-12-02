@@ -10,6 +10,9 @@ struct FactConnection {
     scn: AtomicUsize,
     trigger_count: AtomicUsize,
     trigger_enabled: AtomicBool,
+    platform_drop_id: AtomicUsize,
+    platform_identity_reads: AtomicUsize,
+    trigger_effect_reads: AtomicUsize,
     source_unreadable: AtomicBool,
     object_absent: AtomicBool,
     forbid_code_catalog: AtomicBool,
@@ -71,6 +74,48 @@ impl OracleConnection for FactConnection {
         if sql == CatalogQueryId::PdbIdentity.spec().sql {
             return Ok(vec![row(&[("DBID", "1".into()), ("CON_UID", "2".into())])]);
         }
+        let platform_id = self.platform_drop_id.load(Ordering::Relaxed);
+        if platform_id > 0 {
+            if sql == CatalogQueryId::DdlDropTriggerIdentity.spec().sql {
+                self.platform_identity_reads.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(binds, &[OracleBind::from("SYS"), OracleBind::from("TRG")]);
+                return Ok(vec![row(&[
+                    ("OWNER", "SYS".into()),
+                    ("OBJECT_NAME", "TRG".into()),
+                    ("OBJECT_ID", platform_id.to_string()),
+                    ("LAST_DDL_TIME", "2026-10-31T12:00:00".into()),
+                    ("STATUS", "VALID".into()),
+                    ("ORACLE_MAINTAINED", "Y".into()),
+                ])]);
+            }
+            if sql == CatalogQueryId::ClosureIdentity.spec().sql {
+                return Ok(vec![row(&[
+                    ("DBID", "1".into()),
+                    ("CONTAINER_NAME", "FREEPDB1".into()),
+                    ("EDITION_NAME", "ORA$BASE".into()),
+                ])]);
+            }
+            if sql == CatalogQueryId::DdlSessionContext.spec().sql {
+                return Ok(vec![row(&[
+                    ("SESSION_USER", "APP0".into()),
+                    ("CURRENT_SCHEMA", "APP0".into()),
+                ])]);
+            }
+            if sql == CatalogQueryId::DdlTriggers.spec().sql {
+                return Ok(vec![row(&[
+                    ("OWNER", "SYS".into()),
+                    ("TRIGGER_NAME", "TRG".into()),
+                    ("STATUS", "ENABLED".into()),
+                    ("BASE_OBJECT_TYPE", "DATABASE".into()),
+                    ("TABLE_OWNER", "SYS".into()),
+                    ("TRIGGER_TYPE", "BEFORE EVENT".into()),
+                    ("TRIGGERING_EVENT", "DROP".into()),
+                    ("ACTION_TYPE", "PL/SQL".into()),
+                    ("CROSSEDITION", "NO".into()),
+                    ("WHEN_CLAUSE", String::new()),
+                ])]);
+            }
+        }
         if sql == CatalogQueryId::ClosureTriggers.spec().sql
             || sql == CatalogQueryId::DdlTriggers.spec().sql
         {
@@ -112,6 +157,9 @@ impl OracleConnection for FactConnection {
         if sql == CatalogQueryId::ClosureMemberObject.spec().sql
             && let Some(OracleBind::String(owner)) = binds.first()
         {
+            if owner == "SYS" && binds.get(1) == Some(&OracleBind::from("TRG")) {
+                self.trigger_effect_reads.fetch_add(1, Ordering::Relaxed);
+            }
             *self.dependency_owner.lock().unwrap() = Some(owner.clone());
         }
         if sql == CatalogQueryId::ClosureMemberObject.spec().sql
@@ -704,6 +752,91 @@ fn plain_table_fact_snapshots_use_four_reads_and_skip_stored_code() {
             captured.revalidate(context).await.unwrap();
             assert_eq!(conn.queries.load(Ordering::Relaxed) - before, 4);
         }
+    });
+}
+
+#[test]
+fn governed_drop_rechecks_platform_identity_before_execution() {
+    run_with_cx(|cx| async move {
+        let conn = FactConnection::default();
+        conn.platform_drop_id.store(42, Ordering::Relaxed);
+        conn.dependent_rows.lock().unwrap().push(row(&[
+            ("ROW_KIND", "object".into()),
+            ("OWNER", "APP0".into()),
+            ("NAME", "T".into()),
+            ("TYPE", "TABLE".into()),
+            ("OBJECT_ID", "1".into()),
+            ("STATUS", "VALID".into()),
+            ("LAST_DDL_TIME", "2026-10-31T00:00:00".into()),
+        ]));
+        let binding = ExecGrantBinding::new("drop", "lane", "subject", 1);
+        let grants = ScopedGrantStore::new();
+        let quarantine = SyncMutex::new(None);
+        let context = context(&cx, &conn, &binding, &grants, &quarantine);
+        let sql = "DROP TABLE APP0.T";
+        let prepare = async |context| {
+            BoundImpact::capture(context, sql, "drop", &[], None, None, None)
+                .await
+                .unwrap()
+                .prepare_action(
+                    context,
+                    sql,
+                    ActionKind::ExecuteDdlAdmin,
+                    None,
+                    ApprovalMode {
+                        commit: true,
+                        hold: false,
+                        non_transactional: true,
+                    },
+                )
+                .await
+        };
+        let preview = prepare(FactProbeContext {
+            is_preview: true,
+            ..context
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            preview.binding.decisive.action_fields[&DecisiveField::DdlEffectClosure],
+            FieldStatus::Computed { .. }
+        ));
+        preview.revalidate(context).await.unwrap();
+        let strict = FactProbeContext {
+            require_impact: true,
+            ..context
+        };
+        assert_eq!(
+            preview.revalidate(strict).await.unwrap_err().error_class,
+            ErrorClass::RepreviewRequired
+        );
+        conn.source_unreadable.store(true, Ordering::Relaxed);
+        let platform_reads = conn.platform_identity_reads.load(Ordering::Relaxed);
+        assert!(platform_reads > 0);
+        assert_eq!(conn.trigger_effect_reads.load(Ordering::Relaxed), 0);
+        let strict_refusal = prepare(strict)
+            .await
+            .err()
+            .expect("strict DROP requires full trigger effects");
+        assert_eq!(
+            strict_refusal.error_class,
+            ErrorClass::ImpactDecisiveUnavailable
+        );
+        #[cfg(feature = "plsql-intelligence")]
+        assert_eq!(
+            strict_refusal.impact_decisive.unwrap().field,
+            "ddl_effect_closure"
+        );
+        assert!(conn.trigger_effect_reads.load(Ordering::Relaxed) > 0);
+        assert_eq!(
+            conn.platform_identity_reads.load(Ordering::Relaxed),
+            platform_reads
+        );
+        conn.source_unreadable.store(false, Ordering::Relaxed);
+        conn.platform_drop_id.store(43, Ordering::Relaxed);
+        let drift = preview.revalidate(context).await.unwrap_err();
+        assert_eq!(drift.error_class, ErrorClass::RepreviewRequired);
+        assert_eq!(drift.impact_decisive.unwrap().field, "ddl_effect_closure");
     });
 }
 

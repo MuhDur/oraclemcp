@@ -22,6 +22,70 @@ fn confirm(dispatcher: &OracleDispatcher, args: Value) -> String {
         .to_owned()
 }
 
+#[test]
+fn governed_drop_preview_token_refuses_a_recompiled_platform_trigger() {
+    let state = Arc::new(ExecState::default());
+    let dispatcher = OracleDispatcher::new_with_profile_level(
+        Box::new(ExecRecordingMock::new(Arc::clone(&state))),
+        Some("drop".into()),
+        admin_level(),
+    );
+    let trigger = semantic_row(&[
+        ("OWNER", Some("SYS")),
+        ("TRIGGER_NAME", Some("DDL_TR")),
+        ("TABLE_OWNER", None),
+        ("BASE_OBJECT_TYPE", Some("DATABASE")),
+        ("TRIGGER_TYPE", Some("AFTER EVENT")),
+        ("TRIGGERING_EVENT", Some("DROP")),
+        ("STATUS", Some("ENABLED")),
+        ("ACTION_TYPE", Some("PL/SQL")),
+        ("WHEN_CLAUSE", None),
+        ("CROSSEDITION", Some("NO")),
+    ]);
+    state
+        .impact_catalog_reads
+        .lock()
+        .unwrap()
+        .insert(CatalogQueryId::DdlTriggers.spec().sql, Ok(vec![trigger]));
+    let stamp = |time| {
+        state.impact_catalog_reads.lock().unwrap().insert(
+            CatalogQueryId::DdlDropTriggerIdentity.spec().sql,
+            Ok(vec![semantic_row(&[
+                ("OWNER", Some("SYS")),
+                ("OBJECT_NAME", Some("DDL_TR")),
+                ("OBJECT_ID", Some("42")),
+                ("LAST_DDL_TIME", Some(time)),
+                ("STATUS", Some("VALID")),
+                ("ORACLE_MAINTAINED", Some("Y")),
+            ])]),
+        );
+    };
+    stamp("2026-10-31T12:00:00");
+    let sql = "DROP TABLE APP.T";
+    let token = confirm(&dispatcher, json!({"sql":sql, "commit":true}));
+    stamp("2026-10-31T12:00:01");
+    let refused = dispatcher
+        .dispatch(
+            "oracle_execute",
+            json!({"sql":sql, "commit":true, "confirm":token}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        refused.error_class,
+        ErrorClass::RepreviewRequired,
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused.statement_outcome,
+        Some(StatementOutcome::NotStarted)
+    );
+    assert!(
+        executed_statements(&state)
+            .iter()
+            .all(|sent| !sent.contains(sql))
+    );
+}
+
 #[cfg(feature = "plsql-intelligence")]
 #[test]
 fn create_routine_preview_confirms_only_one_complete_unit() {

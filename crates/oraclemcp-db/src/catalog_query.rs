@@ -532,6 +532,8 @@ pub enum CatalogQueryId {
     DdlSessionContext,
     /// Authoritative bounded SCHEMA/DATABASE-trigger snapshot in this container.
     DdlTriggers,
+    /// Object and owner maintenance flags for one exact current-edition trigger.
+    DdlDropTriggerIdentity,
     /// Exact target identity for a mutation scope.
     MutationTarget,
     /// All enabled and disabled triggers on one mutation target.
@@ -843,7 +845,7 @@ pub enum ReadQueryProvenance {
 
 impl CatalogQueryId {
     /// Every query ID, used by exhaustive contract tests.
-    pub const ALL: [Self; 211] = [
+    pub const ALL: [Self; 212] = [
         Self::SessionContext,
         Self::SessionRoles,
         Self::PolicyObservationSessionContext,
@@ -1040,6 +1042,7 @@ impl CatalogQueryId {
         Self::ClosureSource,
         Self::DdlSessionContext,
         Self::DdlTriggers,
+        Self::DdlDropTriggerIdentity,
         Self::MutationTarget,
         Self::MutationTriggers,
         Self::MutationTriggerColumns,
@@ -2992,6 +2995,18 @@ order by owner, name, referenced_owner, referenced_name"#
                    ORDER BY owner, trigger_name) WHERE ROWNUM <= :1",
                 I,
                 "collect visible database and schema DDL triggers with positive catalog coverage",
+                InternalProof,
+                ReadPurity,
+            ),
+            Self::DdlDropTriggerIdentity => (
+                "SELECT o.owner, o.object_name, o.object_id, o.status, o.oracle_maintained, \
+                   u.oracle_maintained AS owner_oracle_maintained, \
+                   TO_CHAR(o.last_ddl_time, 'YYYY-MM-DD\"T\"HH24:MI:SS') AS last_ddl_time \
+                 FROM SYS.DBA_OBJECTS o LEFT JOIN SYS.ALL_USERS u ON u.username = o.owner \
+                 WHERE o.owner = :1 AND o.object_name = :2 AND o.object_type = 'TRIGGER' \
+                   AND o.subobject_name IS NULL AND ROWNUM <= 2",
+                TT,
+                "verify platform ownership and current object identity of a governed DROP trigger",
                 InternalProof,
                 ReadPurity,
             ),
