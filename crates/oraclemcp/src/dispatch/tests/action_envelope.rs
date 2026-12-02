@@ -345,6 +345,17 @@ fn deploy_ddl_checks_confirmation_before_cold_schema_discovery() {
             );
             dispatcher.set_sql_policy(None).unwrap();
         };
+        if sql == generic {
+            let dml = "UPDATE employees SET name = 'Ada' WHERE employee_id = 7";
+            let grant = confirm(
+                &dispatcher,
+                json!({"sql":dml,"commit":true,"timeout_seconds":2}),
+            );
+            refuse(
+                json!({"ddl":dml,"execute":true,"confirm":grant,"timeout_seconds":2}),
+                ErrorClass::RepreviewRequired,
+            );
+        }
         let args = json!({"ddl":sql,"execute":true,"timeout_seconds":2});
         refuse(args.clone(), ErrorClass::ChallengeRequired);
         let mut apply = args.clone();

@@ -494,3 +494,58 @@ fn write_auth_every_tampered_tag_digit_is_refused_as_mismatch() {
     }
     assert_eq!(counts.total(), 0);
 }
+
+#[cfg(not(feature = "plsql-intelligence"))]
+pub(super) fn assert_engine_free_compile_requests(
+    dispatcher: &OracleDispatcher,
+    calls: &EngineFreeSourceCalls,
+    tool: &str,
+    args: Value,
+) {
+    // Refuse preview, an attempted direct apply, and an attempted token bypass.
+    // An unavailable proof may never mint a usable preview grant.
+    for mode in 0..3 {
+        let mut args = args.clone();
+        let target = if mode != 0 && matches!(tool, "oracle_preview_sql" | "preview_sql") {
+            args["commit"] = json!(true);
+            "oracle_execute"
+        } else {
+            tool
+        };
+        if mode != 0 && target != "oracle_execute" {
+            args["execute"] = json!(true);
+        }
+        if mode == 2 {
+            args["confirm"] = json!("unavailable-compile-proof-token");
+        }
+        let before = calls.reads.load(Ordering::SeqCst);
+        let error = dispatcher
+            .dispatch(target, args)
+            .expect_err("engine-free compile proof must refuse before candidate DDL");
+        if mode != 0
+            && matches!(
+                canonical_tool_name(target),
+                "oracle_execute" | "oracle_create_or_replace" | "deploy_ddl"
+            )
+        {
+            assert_eq!(
+                error.error_class,
+                ErrorClass::ChallengeRequired,
+                "{target}: {error:?}"
+            );
+            assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+            assert_eq!(
+                calls.reads.load(Ordering::SeqCst),
+                before,
+                "{target} read before confirmation"
+            );
+        } else {
+            assert_engine_free_compile_error(&error);
+        }
+        assert_eq!(
+            calls.writes.load(Ordering::SeqCst),
+            0,
+            "{tool}, mode {mode}: {error:?}"
+        );
+    }
+}

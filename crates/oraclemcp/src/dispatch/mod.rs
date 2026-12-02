@@ -7738,9 +7738,11 @@ impl OracleDispatcher {
             }
             let ddl =
                 required_non_empty_arg(name, "ddl", wrapper.ddl).map_err(write_not_started)?;
-            if deploys_source(&ddl) {
-                route = ConfirmationRoute::CreateOrReplace;
-            }
+            route = if deploys_source(&ddl) {
+                ConfirmationRoute::CreateOrReplace
+            } else {
+                ConfirmationRoute::DeployDdl
+            };
             ddl_execute_args(ddl, wrapper.confirm, wrapper.timeout_seconds)
         } else if tool == "oracle_create_or_replace" {
             let source: CreateOrReplaceArgs =

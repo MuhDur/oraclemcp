@@ -188,6 +188,7 @@ pub(super) struct ConsumedApproval {
 pub(super) enum ConfirmationRoute {
     Execute,
     WrapperRollbackDefault,
+    DeployDdl,
     CreateOrReplace,
 }
 
@@ -279,7 +280,14 @@ pub(super) fn preflight_execute_confirmation(
         )
         .map_err(|e| confirmation_grant_error(e, "oracle_preview_sql", next))?;
     let (kind, expected) = approved.execute_envelope.ok_or_else(mismatch)?;
-    if (kind == ActionKind::CreateOrReplace) != (route == ConfirmationRoute::CreateOrReplace) {
+    let accepts_kind = match route {
+        ConfirmationRoute::CreateOrReplace => kind == ActionKind::CreateOrReplace,
+        ConfirmationRoute::DeployDdl => kind == ActionKind::ExecuteDdlAdmin,
+        ConfirmationRoute::Execute | ConfirmationRoute::WrapperRollbackDefault => {
+            matches!(kind, ActionKind::ExecuteDml | ActionKind::ExecuteDdlAdmin)
+        }
+    };
+    if !accepts_kind {
         return Err(mismatch());
     }
     let binds = args
