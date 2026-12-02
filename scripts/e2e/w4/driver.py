@@ -3143,7 +3143,8 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
             require(delta == 0, f"grantless source apply changed the pinned Oracle round-trip counter by {delta}")
         if phase:
             denial = None
-            if case["audit_expect"][0]["tool"] == "scn_capability_probe":
+            # Alias scenarios clear audit_expect and verify audit separately.
+            if case["audit_expect"] and case["audit_expect"][0]["tool"] == "scn_capability_probe":
                 denial = audit_records(audit_path)[before]
             verify_impact_probe_phase(phase, aliases.audit_since(audit_path, phase_start), denial)
         row["actual"] = scrub(tool_payload(reply))
