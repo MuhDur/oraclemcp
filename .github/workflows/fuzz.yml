@@ -17,6 +17,8 @@ env:
   CARGO_BUILD_JOBS: "2"
   RUST_TOOLCHAIN: nightly-2026-05-11
   FUZZ_SECONDS: "300"
+  # cargo-fuzz constructs RUSTFLAGS for instrumentation and appends this value.
+  RUSTFLAGS: '--cfg curve25519_dalek_backend="serial"'
 
 jobs:
   fuzz:

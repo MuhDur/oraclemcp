@@ -11,8 +11,7 @@ version = 2
 yanked = "warn"
 ignore = [
     # Transitive, unmaintained-only (NOT vulnerabilities), no safe upgrade —
-    # accepted until upstream drops them. Real vulnerability advisories still
-    # fail the build.
+    # accepted until upstream drops them.
     # `paste` 1.0.x via the Oracle driver (oracle 0.6.x).
     "RUSTSEC-2024-0436",
     # `instant` via parking_lot 0.11 -> parking_lot_core 0.8.6.
@@ -21,6 +20,16 @@ ignore = [
     # upgrade is available. Revisit when upstream switches to rustls-pki-types
     # PEM APIs directly.
     "RUSTSEC-2025-0134",
+    # chrono 0.4.45 is unmaintained. Arrow and the official oracledb adapter
+    # require it. Remove when the locked graph no longer contains chrono or
+    # RustSec marks the resolved version maintained.
+    "RUSTSEC-2026-0543",
+    # curve25519-dalek 4.1.3 via asupersync 0.3.9 -> nkeys 0.4.5 ->
+    # ed25519-dalek 2. Nightly x86_64 can select the affected AVX-512 code.
+    # .cargo/config.toml forces serial; CI checks the compiled crate's backend.
+    # Remove when asupersync adopts nkeys >=0.6 and the locked graph resolves
+    # curve25519-dalek >=5.1. https://rustsec.org/advisories/RUSTSEC-2026-0620.html
+    "RUSTSEC-2026-0620",
 ]
 
 [licenses]

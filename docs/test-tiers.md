@@ -145,7 +145,7 @@ prevent. As of this writing:
 5. **Closed by H6: loom model-checking has a real lane, now tier C.**
    `.github/workflows/loom.yml` runs when the tier-C runner dispatches it on a
    release candidate, with
-   `RUSTFLAGS="--cfg loom"`, `LOOM_MAX_PREEMPTIONS=3`, two Cargo build jobs,
+   `--cfg=loom`, `LOOM_MAX_PREEMPTIONS=3`, two Cargo build jobs,
    and a 30-minute job timeout. It executes the audit shipping-spool model and
    the core admission + lane-lock-order models, including child-process
    sensitivity proofs for the historical lost-wakeup and an injected AB-BA

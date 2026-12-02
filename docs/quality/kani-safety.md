@@ -37,7 +37,7 @@ export CARGO_BUILD_JOBS=16
 cargo kani -p oraclemcp-guard --harness operating_level_lattice_is_total_and_monotone --default-unwind 16
 cargo kani -p oraclemcp-guard --harness danger_marker_default_required_level_has_floor --default-unwind 16
 cargo kani -p oraclemcp-guard --harness session_gate_never_allows_below_required_level --default-unwind 16
-RUSTFLAGS='--cfg sha2_backend="soft" --cfg sha2_backend_soft="compact"' \
+RUSTFLAGS='--cfg curve25519_dalek_backend="serial" --cfg sha2_backend="soft" --cfg sha2_backend_soft="compact"' \
   cargo kani -p oraclemcp-audit --harness signed_chain_step_links_successor_to_predecessor_and_mac_verifies --default-unwind 128
 ```
 

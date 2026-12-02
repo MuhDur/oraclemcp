@@ -4,7 +4,7 @@
 //! Run (nightly Tier 2, not part of ordinary `cargo test`):
 //!
 //! ```text
-//! RUSTFLAGS="--cfg loom" cargo +nightly-2026-05-11 test -p oraclemcp-core \
+//! cargo +nightly-2026-05-11 test --config 'build.rustflags=["--cfg=loom"]' -p oraclemcp-core \
 //!     --test loom_admission
 //! ```
 //!

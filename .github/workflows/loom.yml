@@ -58,22 +58,22 @@ jobs:
           set +e
           set -o pipefail
 
-          RUSTFLAGS="--cfg loom" cargo +"$RUST_TOOLCHAIN" test \
+          cargo +"$RUST_TOOLCHAIN" test --config 'build.rustflags=["--cfg=loom"]' \
             -p oraclemcp-audit --test loom_shipping_spool --release -- \
             --test-threads=1 2>&1 | tee "$LOOM_RESULTS_DIR/audit-shipping-spool.log"
           audit_status=${PIPESTATUS[0]}
 
-          RUSTFLAGS="--cfg loom" cargo +"$RUST_TOOLCHAIN" test \
+          cargo +"$RUST_TOOLCHAIN" test --config 'build.rustflags=["--cfg=loom"]' \
             -p oraclemcp-core --test loom_admission --release -- \
             --test-threads=1 2>&1 | tee "$LOOM_RESULTS_DIR/core-admission.log"
           admission_status=${PIPESTATUS[0]}
 
-          RUSTFLAGS="--cfg loom" cargo +"$RUST_TOOLCHAIN" test \
+          cargo +"$RUST_TOOLCHAIN" test --config 'build.rustflags=["--cfg=loom"]' \
             -p oraclemcp-core --test loom_lane_lock_order --release -- \
             --test-threads=1 2>&1 | tee "$LOOM_RESULTS_DIR/core-lane-lock-order.log"
           lock_order_status=${PIPESTATUS[0]}
 
-          RUSTFLAGS="--cfg loom" cargo +"$RUST_TOOLCHAIN" test \
+          cargo +"$RUST_TOOLCHAIN" test --config 'build.rustflags=["--cfg=loom"]' \
             -p oraclemcp-db --test loom_official_actor --release -- \
             --test-threads=1 2>&1 | tee "$LOOM_RESULTS_DIR/db-official-actor.log"
           official_actor_status=${PIPESTATUS[0]}
@@ -118,10 +118,10 @@ jobs:
           trusted-context: "true"
           lane: loom-invariants
           command: >-
-            RUSTFLAGS="--cfg loom" cargo +nightly-2026-05-11 test -p oraclemcp-audit --test loom_shipping_spool --release -- --test-threads=1;
-            RUSTFLAGS="--cfg loom" cargo +nightly-2026-05-11 test -p oraclemcp-core --test loom_admission --release -- --test-threads=1;
-            RUSTFLAGS="--cfg loom" cargo +nightly-2026-05-11 test -p oraclemcp-core --test loom_lane_lock_order --release -- --test-threads=1;
-            RUSTFLAGS="--cfg loom" cargo +nightly-2026-05-11 test -p oraclemcp-db --test loom_official_actor --release -- --test-threads=1
+            cargo +nightly-2026-05-11 test --config 'build.rustflags=["--cfg=loom"]' -p oraclemcp-audit --test loom_shipping_spool --release -- --test-threads=1;
+            cargo +nightly-2026-05-11 test --config 'build.rustflags=["--cfg=loom"]' -p oraclemcp-core --test loom_admission --release -- --test-threads=1;
+            cargo +nightly-2026-05-11 test --config 'build.rustflags=["--cfg=loom"]' -p oraclemcp-core --test loom_lane_lock_order --release -- --test-threads=1;
+            cargo +nightly-2026-05-11 test --config 'build.rustflags=["--cfg=loom"]' -p oraclemcp-db --test loom_official_actor --release -- --test-threads=1
           tests: |
             loom:loom_shipping_spool:test-target=PASS
             loom:loom_admission:test-target=PASS

@@ -428,16 +428,16 @@ cargo test -p oraclemcp-audit
 
 # Fuzz targets COMPILE (T1) — the CI gate; campaigns are operator-run
 for crate in oraclemcp-guard oraclemcp-audit oraclemcp-auth; do
-  (cd "crates/$crate" && cargo +nightly-2026-05-11 fuzz build \
+  (cd "crates/$crate" && RUSTFLAGS='--cfg curve25519_dalek_backend="serial"' cargo +nightly-2026-05-11 fuzz build \
     --target x86_64-unknown-linux-gnu)
 done
 
 # Bounded concurrency model-checks — also tier C (loom.yml, release candidates)
-RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 CARGO_BUILD_JOBS=2 \
-  cargo +nightly-2026-05-11 test -p oraclemcp-audit \
+LOOM_MAX_PREEMPTIONS=3 CARGO_BUILD_JOBS=2 \
+  cargo +nightly-2026-05-11 test --config 'build.rustflags=["--cfg=loom"]' -p oraclemcp-audit \
     --test loom_shipping_spool --release -- --test-threads=1
-RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 CARGO_BUILD_JOBS=2 \
-  cargo +nightly-2026-05-11 test -p oraclemcp-core \
+LOOM_MAX_PREEMPTIONS=3 CARGO_BUILD_JOBS=2 \
+  cargo +nightly-2026-05-11 test --config 'build.rustflags=["--cfg=loom"]' -p oraclemcp-core \
     --test loom_admission --test loom_lane_lock_order --release -- \
     --test-threads=1
 ```

@@ -18,6 +18,7 @@ env:
   CARGO_BUILD_JOBS: "2"
   CARGO_TARGET_DIR: /home/runner/work/_cargo-target-server
   RUST_TOOLCHAIN: nightly-2026-05-11
+  RUSTFLAGS: '--cfg curve25519_dalek_backend="serial"'
 
 permissions:
   contents: read
@@ -67,5 +68,5 @@ jobs:
 
       - name: Run audit chain proof
         env:
-          RUSTFLAGS: '--cfg sha2_backend="soft" --cfg sha2_backend_soft="compact"'
+          RUSTFLAGS: '--cfg curve25519_dalek_backend="serial" --cfg sha2_backend="soft" --cfg sha2_backend_soft="compact"'
         run: cargo kani -p oraclemcp-audit --harness signed_chain_step_links_successor_to_predecessor_and_mac_verifies --default-unwind 128

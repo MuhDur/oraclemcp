@@ -3,3 +3,5 @@
 # `cargo test --workspace` cannot skip the build-lease preflight merely by not
 # using scripts/build_lease.sh. The wrapper chains sccache when it is present.
 rustc-wrapper = "scripts/cargo_build_guard.sh"
+# RUSTSEC-2026-0620: dalek 4.1.3 otherwise selects SIMD on nightly x86-64.
+rustflags = ["--cfg", 'curve25519_dalek_backend="serial"']

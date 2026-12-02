@@ -3,8 +3,7 @@
 //!
 //! Run (nightly Tier C):
 //!
-//! LOOM_MAX_PREEMPTIONS=3 RUSTFLAGS="--cfg loom" \
-//!   cargo +nightly-2026-05-11 test -p oraclemcp-db \
+//! LOOM_MAX_PREEMPTIONS=3 cargo +nightly-2026-05-11 test --config 'build.rustflags=["--cfg=loom"]' -p oraclemcp-db \
 //!   --test loom_official_actor --release -- --test-threads=1
 //!
 //! Production uses asupersync mpsc/oneshot channels and std::sync::Mutex,

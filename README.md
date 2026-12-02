@@ -420,8 +420,10 @@ This branch is pinned to **`nightly-2026-05-11`** and has no stable MSRV (the pi
 
 ```sh
 rustup toolchain install nightly-2026-05-11 --component rustfmt --component clippy
-cargo +nightly-2026-05-11 install oraclemcp
+RUSTFLAGS='--cfg curve25519_dalek_backend="serial"' cargo +nightly-2026-05-11 install --locked oraclemcp
 ```
+
+Workspace builds select the serial backend for `curve25519-dalek` 4.1.3. On nightly x86-64, its AVX-512 backend can produce incorrect scalar multiplications. A crates.io install does not inherit the repository’s Cargo configuration, so the install command above supplies the same flag explicitly. [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
 
 Live database access uses the maintained primary `oraclemcp-driver-cx` driver and requires no Oracle Instant Client, ODPI-C, or C toolchain. Set `TNS_ADMIN` for net-service-name connections when needed.
 
