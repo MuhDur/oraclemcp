@@ -10,9 +10,46 @@ fail() {
   exit 1
 }
 
+context_inventory() {
+  printf '%s\n' \
+    '# syntax=docker/dockerfile:1@sha256:87999aa3d42bdc6bea60565083ee17e86d1f3339802f543c0d03998580f9cb89' \
+    'FROM scratch' \
+    'COPY . /context' |
+    docker buildx build --progress=quiet -f - --output=type=tar,dest=- "$ROOT" |
+    tar -tf -
+}
+
 case "$MODE" in
   --static | --context) ;;
-  *) fail "usage: $0 [--static|--context]" ;;
+  --compile-inputs)
+    [ "$#" = 2 ] || fail "--compile-inputs requires the release executable's Cargo dep-info file"
+    inventory="$(context_inventory)"
+    python3 - "$ROOT" "$2" "$inventory" <<'PY'
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1]).resolve()
+# Cargo's final binary dependency rule includes rustc's expanded include_str!
+# and include_bytes! inputs from every local dependency under the build's cfgs.
+rule = pathlib.Path(sys.argv[2]).read_text().replace("\\\n", " ").strip()
+output, separator, inputs = rule.partition(": ")
+if not separator or pathlib.Path(output).name != "oraclemcp" or "\n" in inputs:
+    raise SystemExit("expected Cargo's single oraclemcp binary dependency rule")
+required = {
+    (root / name.replace(r"\ ", " ")).resolve().relative_to(root).as_posix()
+    for name in re.split(r"(?<!\\) +", inputs) if name
+}
+if "crates/oraclemcp/src/main.rs" not in required:
+    raise SystemExit("release dep-info is missing the oraclemcp entry point")
+files = {p.removeprefix("context/") for p in sys.argv[3].splitlines() if p.startswith("context/")}
+missing = sorted(required - files)
+if missing:
+    raise SystemExit("release compile inputs missing from Docker context:\n" + "\n".join(missing))
+print(f"Docker context contains all {len(required)} release compile inputs")
+PY
+    exit 0 ;;
+  *) fail "usage: $0 [--static|--context|--compile-inputs DEPFILE]" ;;
 esac
 
 python3 - "$ROOT" <<'PY'
@@ -211,6 +248,8 @@ def validate_release(workflow: str) -> None:
                            workflow, re.MULTILINE | re.DOTALL)
     require(build_matrix is not None and acceptance is not None,
             "release target build or artifact acceptance job is missing")
+    require("--compile-inputs target/x86_64-unknown-linux-gnu/release/oraclemcp.d" in build_matrix.group("body"),
+            "release Docker context is not compared with the GNU binary's compile inputs")
     for target in targets:
         require(target in build_matrix.group("body"), f"release build matrix misses {target}")
         require(target in acceptance.group("body"), f"release acceptance matrix misses {target}")
@@ -352,6 +391,8 @@ ALLOWED = {
     "!crates/oraclemcp-db/benches/page_serialization.rs",
     "!crates/oraclemcp/install.sh",
     "!crates/oraclemcp/install.ps1",
+    "!crates/oraclemcp/demo/seed.sql",
+    "!crates/oraclemcp/selftest/readonly_cases.json",
     "!crates/oraclemcp-core/ci_taxonomy.json",
     "!web/",
     "!web/dist/",
@@ -637,14 +678,7 @@ printf '%s\n' "$dockerfile_check"
 grep -F "Check complete, no warnings found." <<<"$dockerfile_check" >/dev/null ||
   fail "Dockerfile frontend check reported warnings"
 
-actual_inventory="$(
-  printf '%s\n' \
-    '# syntax=docker/dockerfile:1@sha256:87999aa3d42bdc6bea60565083ee17e86d1f3339802f543c0d03998580f9cb89' \
-    'FROM scratch' \
-    'COPY . /context' |
-    docker buildx build --progress=quiet -f - --output=type=tar,dest=- "$ROOT" |
-    tar -tf -
-)"
+actual_inventory="$(context_inventory)"
 python3 - "$ROOT" "$actual_inventory" <<'PY'
 from __future__ import annotations
 
@@ -672,6 +706,8 @@ exact = {
     "crates/oraclemcp/install.sh",
     "crates/oraclemcp/install.ps1",
     "crates/oraclemcp/build.rs",
+    "crates/oraclemcp/demo/seed.sql",
+    "crates/oraclemcp/selftest/readonly_cases.json",
     "crates/oraclemcp-core/ci_taxonomy.json",
     "crates/oraclemcp-db/benches/classify_type.rs",
     "crates/oraclemcp-db/benches/lob_capping.rs",
@@ -838,6 +874,8 @@ excluded = [
     "web/dist/private.pem",
     "crates/oraclemcp-audit/fuzz/artifacts/crash-deadbeef",
     "crates/oraclemcp/benches/local.rs",
+    "crates/oraclemcp/demo/unrelated.sql",
+    "crates/oraclemcp/selftest/unrelated.json",
     "crates/oraclemcp-db/benches/local.rs",
     "crates/oraclemcp/tests/local.rs",
     "scripts/foreign-helper.sh",
@@ -905,6 +943,8 @@ for path in \
   web/dist/private.pem \
   crates/oraclemcp-audit/fuzz/artifacts/crash-deadbeef \
   crates/oraclemcp/benches/local.rs \
+  crates/oraclemcp/demo/unrelated.sql \
+  crates/oraclemcp/selftest/unrelated.json \
   crates/oraclemcp-db/benches/local.rs \
   crates/oraclemcp/tests/local.rs \
   scripts/foreign-helper.sh \

@@ -38,6 +38,8 @@ crates/oraclemcp-db/benches/**
 !crates/oraclemcp-db/benches/page_serialization.rs
 !crates/oraclemcp/install.sh
 !crates/oraclemcp/install.ps1
+!crates/oraclemcp/demo/seed.sql
+!crates/oraclemcp/selftest/readonly_cases.json
 !crates/oraclemcp-core/ci_taxonomy.json
 
 !web/

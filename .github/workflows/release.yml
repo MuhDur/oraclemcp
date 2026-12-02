@@ -479,6 +479,10 @@ jobs:
             exit 1
           fi
 
+      - name: Verify the runtime image context contains the release compile inputs
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.target == 'x86_64-unknown-linux-gnu' }}
+        run: bash tests/container_supply_chain_contract_test.sh --compile-inputs target/x86_64-unknown-linux-gnu/release/oraclemcp.d
+
       - name: Package (unix)
         if: runner.os != 'Windows'
         shell: bash
