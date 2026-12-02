@@ -19833,6 +19833,47 @@ fn impact_count_probe_binds_masked_number_without_disclosing_it() {
 }
 
 #[test]
+fn merge_target_binds_its_mutation_closure_and_refuses_an_unreadable_catalog() {
+    let state = Arc::new(ExecState::default());
+    let dispatcher = masked_count_preview(&state);
+    let args = json!({
+        "sql": "MERGE INTO APP.T t USING (SELECT 1 AS ID FROM DUAL) s ON (t.ID=s.ID) WHEN MATCHED THEN UPDATE SET t.C=s.ID WHEN NOT MATCHED THEN INSERT (ID,C) VALUES (s.ID,s.ID)",
+        "commit": true,
+    });
+    let preview = dispatcher
+        .dispatch("oracle_preview_sql", args.clone())
+        .unwrap();
+    assert!(
+        preview
+            .pointer("/execute_confirmation/confirm")
+            .is_some_and(Value::is_string)
+    );
+    let decisive = &preview["impact"]["binding"]["decisive"];
+    let objects = decisive["objects"]["value"].as_array().unwrap();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0]["identity"]["status"], "computed");
+    let identity: Value =
+        serde_json::from_str(objects[0]["identity"]["value"].as_str().unwrap()).unwrap();
+    assert_eq!(identity, json!(["APP", "T", "TABLE", 42]));
+    assert_eq!(
+        decisive["action_fields"]["mutation_effect_closure"]["status"],
+        "computed"
+    );
+    assert!(decisive["action_fields"].get("rows").is_none());
+    state
+        .mutation_catalog_unreadable
+        .store(true, Ordering::SeqCst);
+    let error = dispatcher.dispatch("oracle_preview_sql", args).unwrap_err();
+    assert_eq!(error.error_class, ErrorClass::ImpactDecisiveUnavailable);
+    assert_eq!(
+        error.impact_decisive.unwrap().field,
+        "mutation_effect_closure"
+    );
+    assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+    assert!(executed_statements(&state).is_empty());
+}
+
+#[test]
 fn impact_count_probe_refuses_nonnumeric_number_with_distinct_reason() {
     let state = Arc::new(ExecState::default());
     *state.impact_count_text.lock().unwrap() = Some("invalid".into());

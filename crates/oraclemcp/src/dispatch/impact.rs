@@ -70,6 +70,7 @@ async fn collect_statement_mutation(
         }
         Statement::Delete(_) => (MutationStatementKind::Delete, MutationColumns::All),
         Statement::Insert(_) => (MutationStatementKind::Insert, MutationColumns::All),
+        Statement::Merge(_) => (MutationStatementKind::Merge, MutationColumns::All),
         _ => return Err(UnavailableReason::UnsupportedDmlShape),
     };
     #[cfg(feature = "plsql-intelligence")]
@@ -1065,6 +1066,27 @@ fn mutation_target_for_statement(
             let TableObject::TableName(name) = &insert.table else {
                 return Err(UnavailableReason::UnsupportedDmlShape);
             };
+            name
+        }
+        Statement::Merge(merge) => {
+            let TableFactor::Table {
+                name,
+                args: None,
+                version: None,
+                json_path: None,
+                sample: None,
+                with_ordinality: false,
+                partitions,
+                with_hints,
+                index_hints,
+                alias: _,
+            } = &merge.table
+            else {
+                return Err(UnavailableReason::UnsupportedDmlShape);
+            };
+            if !partitions.is_empty() || !with_hints.is_empty() || !index_hints.is_empty() {
+                return Err(UnavailableReason::UnsupportedDmlShape);
+            }
             name
         }
         _ => return Err(UnavailableReason::UnsupportedDmlShape),
