@@ -514,6 +514,7 @@ struct DispatcherState {
     level: SessionLevelState,
     custom_catalog: ActiveCustomCatalog,
     execute_grants: ExecGrantStore,
+    pending_scopes: request_grant::PendingScopes,
     scoped_grants: Arc<ScopedGrantStore>,
     grant_generation: u64,
     /// Server-owned local session identity. Broker sessions have no HTTP
@@ -815,6 +816,7 @@ impl OracleDispatcher {
                 level,
                 custom_catalog: ActiveCustomCatalog::new(1, CustomToolCatalog::default()),
                 execute_grants: ExecGrantStore::new(),
+                pending_scopes: Default::default(),
                 scoped_grants: Arc::new(ScopedGrantStore::new()),
                 grant_generation: 1,
                 default_session_id: None,
@@ -917,6 +919,7 @@ impl OracleDispatcher {
                 level,
                 custom_catalog: ActiveCustomCatalog::new(1, custom_catalog),
                 execute_grants: ExecGrantStore::new(),
+                pending_scopes: Default::default(),
                 scoped_grants: Arc::new(ScopedGrantStore::new()),
                 grant_generation: 1,
                 default_session_id: None,
@@ -1741,6 +1744,7 @@ impl OracleDispatcher {
                 state.custom_catalog = custom_catalog;
                 state.grant_generation = state.grant_generation.saturating_add(1);
                 state.execute_grants.clear();
+                state.pending_scopes.clear();
                 state.scoped_grants.revoke_all();
                 state.execute_approved_tokens.clear();
                 state.patch_previews.clear();
@@ -5177,6 +5181,7 @@ pub mod change_request;
 
 mod impact;
 mod impact_grants;
+mod request_grant;
 mod scoped_grant_exec;
 use impact_grants::*;
 use oraclemcp_guard::FieldStatus;
@@ -8182,6 +8187,7 @@ fn present(value: Option<String>) -> Option<String> {
 fn db_evidence_from_connection_info(info: OracleConnectionInfo) -> DbEvidence {
     DbEvidence {
         grant_use: None,
+        grant_request: None,
         custom_tool: None,
         view_proofs: Vec::new(),
         availability: Some("captured".to_owned()),
@@ -13659,6 +13665,7 @@ impl OracleDispatcher {
         state.level.drop_elevation();
         state.grant_generation = state.grant_generation.saturating_add(1);
         state.execute_grants.clear();
+        state.pending_scopes.clear();
         state.scoped_grants.revoke_all();
         state.execute_approved_tokens.clear();
         state.patch_previews.clear();
@@ -14123,6 +14130,23 @@ impl OracleDispatcher {
             }
         }
         let tool = canonical_tool_name(name);
+        if tool == "oracle_request_grant" {
+            let a = parse_args(name, args)?;
+            let mut state = self.state.lock(cx).await.map_err(|_| {
+                ErrorEnvelope::new(ErrorClass::Internal, "connection mutex lock failed")
+            })?;
+            let subject = audit_subject(context, &self.default_audit_subject);
+            return Box::pin(request_grant::dispatch(
+                cx,
+                self,
+                &mut state,
+                context,
+                &request_budget,
+                &subject,
+                a,
+            ))
+            .await;
+        }
         if tool == "oracle_preview_sql"
             && args.get("scoped_grant").is_none()
             && let Some(sql) = args.get("sql").and_then(Value::as_str)
@@ -14398,6 +14422,7 @@ impl OracleDispatcher {
                     state.custom_catalog = custom_catalog;
                     state.grant_generation = state.grant_generation.saturating_add(1);
                     state.execute_grants.clear();
+                    state.pending_scopes.clear();
                     state.scoped_grants.revoke_all();
                     state.execute_approved_tokens.clear();
                     state.patch_previews.clear();
@@ -14661,6 +14686,7 @@ impl OracleDispatcher {
                 state.level = staged_level;
                 state.grant_generation = state.grant_generation.saturating_add(1);
                 state.execute_grants.clear();
+                state.pending_scopes.clear();
                 state.scoped_grants.revoke_all();
                 state.execute_approved_tokens.clear();
                 state.patch_previews.clear();
@@ -14849,6 +14875,7 @@ impl OracleDispatcher {
                 // its session settings changed. Invalidate conservatively.
                 state.grant_generation = state.grant_generation.saturating_add(1);
                 state.execute_grants.clear();
+                state.pending_scopes.clear();
                 state.scoped_grants.revoke_all();
                 state.execute_approved_tokens.clear();
             }
@@ -17155,6 +17182,7 @@ impl OracleDispatcher {
             // settings changed. Invalidate even on an uncertain result.
             state.grant_generation = state.grant_generation.saturating_add(1);
             state.execute_grants.clear();
+            state.pending_scopes.clear();
             state.scoped_grants.revoke_all();
             state.execute_approved_tokens.clear();
         }

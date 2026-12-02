@@ -126,6 +126,13 @@ pub struct ScopedGrantSummary {
     pub state: GrantState,
     /// Hex keyed scope digest.
     pub scope_digest: String,
+    /// Lane generation that minted this entry.
+    pub generation: u64,
+    /// Redacted scope, retained while this entry is listed.
+    pub scope: super::ScopedGrantStatus,
+    /// Remaining row and statement credits after outstanding reservations.
+    pub rows_left: u64,
+    pub statements_left: u64,
     /// Time left before expiry.
     pub remaining: Duration,
 }
@@ -135,6 +142,7 @@ struct GrantEntry {
     deadline: MonotonicDeadline,
     state: GrantState,
     scope_digest: [u8; 32],
+    redacted_scope: super::ScopedGrantStatus,
     /// `None` once the grant is dead: a tombstone keeps no predicate values.
     grant: Option<Arc<ScopedGrant>>,
     rows_left: u64,
@@ -336,19 +344,29 @@ impl ScopedGrantStore {
     /// needed; if the store is still full the grant is refused
     /// ([`ScopedGrantLookupError::StoreFull`]) — a live grant is never evicted.
     pub fn issue(&self, grant: ScopedGrant) -> Result<String, ScopedGrantLookupError> {
+        self.issue_after(grant, || Ok::<(), ScopedGrantLookupError>(()))
+    }
+
+    /// Check capacity and durably record approval before publishing any authority.
+    pub fn issue_after<E: From<ScopedGrantLookupError>>(
+        &self,
+        grant: ScopedGrant,
+        record: impl FnOnce() -> Result<(), E>,
+    ) -> Result<String, E> {
         let mut entries = self.entries.lock().expect("poisoned");
         entries.retain(|_, entry| entry.executing != 0 || !entry.deadline.is_expired());
         if entries.len() >= MAX_LIVE_SCOPED_GRANTS {
             entries.retain(|_, entry| entry.executing != 0 || entry.is_live());
         }
         if entries.len() >= MAX_LIVE_SCOPED_GRANTS {
-            return Err(ScopedGrantLookupError::StoreFull);
+            return Err(ScopedGrantLookupError::StoreFull.into());
         }
         let id = format!(
             "sgrant-{}-{}",
             std::process::id(),
             self.counter.fetch_add(1, Ordering::SeqCst)
         );
+        record()?;
         entries.insert(
             id.clone(),
             GrantEntry {
@@ -356,6 +374,7 @@ impl ScopedGrantStore {
                 deadline: MonotonicDeadline::after(grant.ttl()),
                 state: GrantState::Active,
                 scope_digest: grant.scope_digest(),
+                redacted_scope: grant.status(),
                 rows_left: grant.limits().max_total_rows,
                 statements_left: grant.limits().max_statements,
                 executing: 0,
@@ -423,6 +442,10 @@ impl ScopedGrantStore {
                     id: id.clone(),
                     state: entry.state.clone(),
                     scope_digest: hex(&entry.scope_digest),
+                    generation: entry.binding.generation,
+                    scope: entry.redacted_scope.clone(),
+                    rows_left: entry.rows_left,
+                    statements_left: entry.statements_left,
                     remaining: entry.deadline.remaining(),
                 }
             })
@@ -437,15 +460,27 @@ impl ScopedGrantStore {
         id: &str,
         binding: &ExecGrantBinding,
     ) -> Result<(), ScopedGrantLookupError> {
+        self.drop_grant_after(id, binding, || Ok::<(), ScopedGrantLookupError>(()))
+            .await
+    }
+
+    /// Record the revocation after validating the binding and before changing the grant.
+    pub async fn drop_grant_after<E: From<ScopedGrantLookupError>>(
+        &self,
+        id: &str,
+        binding: &ExecGrantBinding,
+        record: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
         let executing = {
             let mut entries = self.entries.lock().expect("poisoned");
             let entry = entries.get_mut(id).ok_or(ScopedGrantLookupError::Unknown)?;
             check_identity(&entry.binding, binding)?;
             entry.settle();
             match entry.state {
-                GrantState::Expired => return Err(ScopedGrantLookupError::Expired),
-                GrantState::Revoked => return Err(ScopedGrantLookupError::Revoked),
+                GrantState::Expired => return Err(ScopedGrantLookupError::Expired.into()),
+                GrantState::Revoked => return Err(ScopedGrantLookupError::Revoked.into()),
                 GrantState::Active | GrantState::Suspended { .. } => {
+                    record()?;
                     entry.kill(GrantState::Revoked)
                 }
             }

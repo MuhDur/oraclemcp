@@ -2091,6 +2091,7 @@ pub fn oraclemcp_guard::effective_dml_plan::DmlPlanError::vzip(self) -> V
 pub struct oraclemcp_guard::effective_dml_plan::CountQueryPlan
 impl oraclemcp_guard::effective_dml_plan::CountQueryPlan
 pub fn oraclemcp_guard::effective_dml_plan::CountQueryPlan::binds(&self) -> &[oraclemcp_guard::effective_dml_plan::DmlPlanBindV1]
+pub fn oraclemcp_guard::effective_dml_plan::CountQueryPlan::for_grant_creation(&oraclemcp_guard::scoped_grant::ScopedGrant, &alloc::collections::btree::set::BTreeSet<oraclemcp_guard::scoped_grant::ColumnIdent>, core::option::Option<sqlparser::ast::Expr>) -> core::result::Result<(Self, alloc::vec::Vec<oraclemcp_guard::scoped_grant::predicate::GrantBind>), oraclemcp_guard::effective_dml_plan::DmlPlanError>
 pub fn oraclemcp_guard::effective_dml_plan::CountQueryPlan::from_effective_plan(&oraclemcp_guard::effective_dml_plan::EffectiveDmlPlanV1) -> Self
 pub fn oraclemcp_guard::effective_dml_plan::CountQueryPlan::positional_sql(&self) -> core::result::Result<alloc::string::String, oraclemcp_guard::effective_dml_plan::UnsupportedDmlShape>
 pub fn oraclemcp_guard::effective_dml_plan::CountQueryPlan::sql(&self) -> &str
@@ -13718,9 +13719,11 @@ pub fn oraclemcp_guard::scoped_grant::ScopedGrantStatus::vzip(self) -> V
 pub struct oraclemcp_guard::scoped_grant::ScopedGrantStore
 impl oraclemcp_guard::ScopedGrantStore
 pub async fn oraclemcp_guard::ScopedGrantStore::drop_grant(&self, &str, &oraclemcp_guard::exec_grant::ExecGrantBinding) -> core::result::Result<(), oraclemcp_guard::ScopedGrantLookupError>
+pub async fn oraclemcp_guard::ScopedGrantStore::drop_grant_after<E: core::convert::From<oraclemcp_guard::ScopedGrantLookupError>>(&self, &str, &oraclemcp_guard::exec_grant::ExecGrantBinding, impl core::ops::function::FnOnce() -> core::result::Result<(), E>) -> core::result::Result<(), E>
 pub fn oraclemcp_guard::ScopedGrantStore::get(&self, &str, &oraclemcp_guard::exec_grant::ExecGrantBinding) -> core::result::Result<alloc::sync::Arc<oraclemcp_guard::scoped_grant::ScopedGrant>, oraclemcp_guard::ScopedGrantLookupError>
 pub fn oraclemcp_guard::ScopedGrantStore::invalidate_generation(&self, &str, &str, u64) -> usize
 pub fn oraclemcp_guard::ScopedGrantStore::issue(&self, oraclemcp_guard::scoped_grant::ScopedGrant) -> core::result::Result<alloc::string::String, oraclemcp_guard::ScopedGrantLookupError>
+pub fn oraclemcp_guard::ScopedGrantStore::issue_after<E: core::convert::From<oraclemcp_guard::ScopedGrantLookupError>>(&self, oraclemcp_guard::scoped_grant::ScopedGrant, impl core::ops::function::FnOnce() -> core::result::Result<(), E>) -> core::result::Result<alloc::string::String, E>
 pub fn oraclemcp_guard::ScopedGrantStore::list_for_binding(&self, &oraclemcp_guard::exec_grant::ExecGrantBinding) -> alloc::vec::Vec<oraclemcp_guard::scoped_grant::ScopedGrantSummary>
 pub fn oraclemcp_guard::ScopedGrantStore::new() -> Self
 pub fn oraclemcp_guard::ScopedGrantStore::purge_expired(&self) -> usize
@@ -13764,10 +13767,14 @@ impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusi
 impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::ScopedGrantStore where V: ppv_lite86::types::MultiLane<T>
 pub fn oraclemcp_guard::ScopedGrantStore::vzip(self) -> V
 pub struct oraclemcp_guard::scoped_grant::ScopedGrantSummary
+pub oraclemcp_guard::scoped_grant::ScopedGrantSummary::generation: u64
 pub oraclemcp_guard::scoped_grant::ScopedGrantSummary::id: alloc::string::String
 pub oraclemcp_guard::scoped_grant::ScopedGrantSummary::remaining: core::time::Duration
+pub oraclemcp_guard::scoped_grant::ScopedGrantSummary::rows_left: u64
+pub oraclemcp_guard::scoped_grant::ScopedGrantSummary::scope: oraclemcp_guard::scoped_grant::ScopedGrantStatus
 pub oraclemcp_guard::scoped_grant::ScopedGrantSummary::scope_digest: alloc::string::String
 pub oraclemcp_guard::scoped_grant::ScopedGrantSummary::state: oraclemcp_guard::GrantState
+pub oraclemcp_guard::scoped_grant::ScopedGrantSummary::statements_left: u64
 impl core::clone::Clone for oraclemcp_guard::scoped_grant::ScopedGrantSummary
 pub fn oraclemcp_guard::scoped_grant::ScopedGrantSummary::clone(&self) -> oraclemcp_guard::scoped_grant::ScopedGrantSummary
 impl core::cmp::Eq for oraclemcp_guard::scoped_grant::ScopedGrantSummary
@@ -22989,9 +22996,11 @@ pub fn oraclemcp_guard::scoped_grant::ScopedGrantStatus::vzip(self) -> V
 pub struct oraclemcp_guard::ScopedGrantStore
 impl oraclemcp_guard::ScopedGrantStore
 pub async fn oraclemcp_guard::ScopedGrantStore::drop_grant(&self, &str, &oraclemcp_guard::exec_grant::ExecGrantBinding) -> core::result::Result<(), oraclemcp_guard::ScopedGrantLookupError>
+pub async fn oraclemcp_guard::ScopedGrantStore::drop_grant_after<E: core::convert::From<oraclemcp_guard::ScopedGrantLookupError>>(&self, &str, &oraclemcp_guard::exec_grant::ExecGrantBinding, impl core::ops::function::FnOnce() -> core::result::Result<(), E>) -> core::result::Result<(), E>
 pub fn oraclemcp_guard::ScopedGrantStore::get(&self, &str, &oraclemcp_guard::exec_grant::ExecGrantBinding) -> core::result::Result<alloc::sync::Arc<oraclemcp_guard::scoped_grant::ScopedGrant>, oraclemcp_guard::ScopedGrantLookupError>
 pub fn oraclemcp_guard::ScopedGrantStore::invalidate_generation(&self, &str, &str, u64) -> usize
 pub fn oraclemcp_guard::ScopedGrantStore::issue(&self, oraclemcp_guard::scoped_grant::ScopedGrant) -> core::result::Result<alloc::string::String, oraclemcp_guard::ScopedGrantLookupError>
+pub fn oraclemcp_guard::ScopedGrantStore::issue_after<E: core::convert::From<oraclemcp_guard::ScopedGrantLookupError>>(&self, oraclemcp_guard::scoped_grant::ScopedGrant, impl core::ops::function::FnOnce() -> core::result::Result<(), E>) -> core::result::Result<alloc::string::String, E>
 pub fn oraclemcp_guard::ScopedGrantStore::list_for_binding(&self, &oraclemcp_guard::exec_grant::ExecGrantBinding) -> alloc::vec::Vec<oraclemcp_guard::scoped_grant::ScopedGrantSummary>
 pub fn oraclemcp_guard::ScopedGrantStore::new() -> Self
 pub fn oraclemcp_guard::ScopedGrantStore::purge_expired(&self) -> usize

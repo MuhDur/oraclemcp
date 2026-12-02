@@ -4086,6 +4086,7 @@ fn args_for(name: &str) -> Value {
         "oracle_plsql_blast_radius" => {
             json!({ "schemas": ["APP"], "include_plscope": false, "changeset": { "objects": [], "unclassified_files": [] } })
         }
+        "oracle_request_grant" => json!({"action":"status"}),
         "oracle_preview_sql" => json!({ "sql": "SELECT 1 FROM dual" }),
         "oracle_execute" => {
             json!({ "sql": "UPDATE employees SET name = name WHERE employee_id = 100" })
@@ -13893,6 +13894,7 @@ mod read_path_registry;
 
 #[path = "tests/action_envelope.rs"]
 mod action_envelope;
+mod request_grant;
 
 /// Build a dispatcher whose active `dev` profile carries an explicit Oracle
 /// Diagnostics Pack license attestation, so the AWR-backed historical
@@ -19830,6 +19832,12 @@ fn no_preview_reports_not_wired() {
             continue;
         }
         use oraclemcp_core::tools::ApprovalAction;
+        if descriptor.approval_action == Some(ApprovalAction::GrantCreate) {
+            assert_eq!(descriptor.name, "oracle_request_grant");
+            assert!(!has_not_wired(&request_grant::preview_for_registry()));
+            covered += 1;
+            continue;
+        }
         let args = match descriptor
             .approval_action
             .expect("preview has approval metadata")

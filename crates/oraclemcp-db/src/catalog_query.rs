@@ -1296,10 +1296,10 @@ impl CatalogQueryId {
                 NameResolution,
             ),
             Self::EffectRelationColumns => (
-                "SELECT owner, table_name, column_name, column_id FROM SYS.all_tab_columns \
+                "SELECT owner, table_name, column_name, column_id, data_type, data_precision, data_scale, data_length, char_length FROM SYS.all_tab_columns \
                  WHERE owner = :1 AND table_name = :2 AND ROWNUM <= :3",
                 TTI,
-                "bind columns of a local relation in a stored source effect proof",
+                "resolve local column names and types for stored source effects and scoped grant predicates",
                 InternalProof,
                 NameResolution,
             ),

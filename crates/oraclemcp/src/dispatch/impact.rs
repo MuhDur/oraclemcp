@@ -182,7 +182,7 @@ pub(super) fn attach_rows_impact(
     }
 }
 
-async fn rows_current_scn(
+pub(super) async fn rows_current_scn(
     cx: &Cx,
     conn: &dyn OracleConnection,
     use_as_of: bool,
@@ -1477,7 +1477,7 @@ fn mutation_target_for_statement(
     Ok(RawName::new(parts, SyntacticRole::FromFactor))
 }
 
-async fn resolve_local_mutation_name(
+pub(super) async fn resolve_local_mutation_name(
     cx: &Cx,
     conn: &dyn OracleConnection,
     cache: &OracleCatalogResolverCache,

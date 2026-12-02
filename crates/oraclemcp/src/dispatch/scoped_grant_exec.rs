@@ -18,7 +18,7 @@ use oraclemcp_guard::{
 };
 use std::collections::BTreeSet;
 
-fn unavailable(field: DecisiveField, reason: UnavailableReason) -> ErrorEnvelope {
+pub(super) fn unavailable(field: DecisiveField, reason: UnavailableReason) -> ErrorEnvelope {
     write_not_started(
         DecisiveRefusal {
             field,
@@ -95,7 +95,7 @@ async fn columns(
     Ok(result)
 }
 
-async fn identity(
+pub(super) async fn identity(
     cx: &Cx,
     conn: &dyn OracleConnection,
     target: &ResolvedObject,
@@ -221,12 +221,6 @@ pub(super) async fn collect_target(
     ),
     ErrorEnvelope,
 > {
-    let absent = || {
-        unavailable(
-            DecisiveField::MutationEffectClosure,
-            UnavailableReason::CatalogUnavailable,
-        )
-    };
     let facts = read_grant_target_facts(cx, conn, &target.owner, &target.name)
         .await
         .map_err(|failure| {
@@ -263,9 +257,6 @@ pub(super) async fn collect_target(
             &oracle,
         )
         .await;
-        if !closure.is_complete() {
-            return Err(absent());
-        }
         closures.push(closure);
     }
     Ok((facts, closures))
@@ -286,6 +277,12 @@ async fn recheck(
         grant.columns(),
     )
     .await?;
+    if closures.iter().any(|closure| !closure.is_complete()) {
+        return Err(unavailable(
+            DecisiveField::MutationEffectClosure,
+            UnavailableReason::CatalogUnavailable,
+        ));
+    }
     let admitted = AdmittedGrantTarget {
         target: facts.target.clone(),
         closure: grant.closure().clone(),
@@ -301,7 +298,7 @@ async fn recheck(
 }
 
 fn bind_values(
-    plan: &EffectiveDmlPlanV1,
+    grant_binds: &[oraclemcp_guard::scoped_grant::predicate::GrantBind],
     layout: &[DmlPlanBindV1],
     caller: &[Value],
 ) -> Result<Vec<Value>, ErrorEnvelope> {
@@ -314,7 +311,7 @@ fn bind_values(
                 .cloned()
                 .ok_or_else(mismatch),
             DmlPlanBindV1::Grant { index } => {
-                let value = plan.grant_binds().get(*index).ok_or_else(mismatch)?.value();
+                let value = grant_binds.get(*index).ok_or_else(mismatch)?.value();
                 match value.kind() {
                     GrantValueKind::Number => number_bind(value.expose_canonical()),
                     GrantValueKind::Text | GrantValueKind::Date => {
@@ -356,17 +353,17 @@ fn number_bind(text: &str) -> Result<Value, ErrorEnvelope> {
     )))
 }
 
-async fn precount(
+pub(super) async fn precount(
     cx: &Cx,
     ctx: &mut impact::RowsImpactContext<'_>,
-    plan: &EffectiveDmlPlanV1,
-    args: &ExecuteArgs,
+    query: &oraclemcp_guard::effective_dml_plan::CountQueryPlan,
+    grant_binds: &[oraclemcp_guard::scoped_grant::predicate::GrantBind],
+    caller_binds: &[Value],
     target: &ResolvedObject,
 ) -> Result<u64, ErrorEnvelope> {
     let field = DecisiveField::Rows;
-    let query = plan.grant_precount().map_err(|_| mismatch())?;
     let sql = query.positional_sql().map_err(|_| mismatch())?;
-    let binds = bind_values(plan, query.binds(), &args.binds)?;
+    let binds = bind_values(grant_binds, query.binds(), caller_binds)?;
     let base = READ_PRECHECK_CLASSIFIER.classify(&sql);
     let policy = apply_sql_policy(
         ctx.sql_policy,
@@ -436,6 +433,9 @@ struct Attempt<'a> {
     subject: &'a AuditSubject,
     tool: &'a str,
     usage: AuditGrantUse,
+    store: Arc<ScopedGrantStore>,
+    id: String,
+    binding: ExecGrantBinding,
     impact: Option<oraclemcp_audit::AuditImpactBinding>,
     terminal: bool,
 }
@@ -446,11 +446,15 @@ impl<'a> Attempt<'a> {
         subject: &'a AuditSubject,
         tool: &'a str,
         request: &ValidatedUse<'_>,
+        store: Arc<ScopedGrantStore>,
     ) -> Self {
         Self {
             auditor,
             subject,
             tool,
+            store,
+            id: request.id.clone(),
+            binding: request.binding.clone(),
             usage: AuditGrantUse {
                 scope_digest: digest_text(&request.grant.scope_digest()),
                 statement_digest: digest_text(&ActionEnvelopeV1::statement_digest(
@@ -469,6 +473,20 @@ impl<'a> Attempt<'a> {
 
     fn record(&self, outcome: AuditOutcome, decision: AuditDecision) -> Result<(), ErrorEnvelope> {
         let evidence = DbEvidence {
+            grant_request: (self.terminal
+                && matches!(
+                    self.store.get(&self.id, &self.binding),
+                    Err(ScopedGrantLookupError::Suspended { .. })
+                ))
+            .then(|| oraclemcp_audit::AuditGrantRequest {
+                action: "suspend".into(),
+                approval_mode: super::request_grant::MODE.into(),
+                scope_digest: self
+                    .usage
+                    .scope_digest
+                    .trim_start_matches("sha256:")
+                    .to_owned(),
+            }),
             grant_use: Some(self.usage.clone()),
             ..DbEvidence::default()
         };
@@ -784,6 +802,58 @@ fn suspend(store: &ScopedGrantStore, id: &str, error: ErrorEnvelope) -> ErrorEnv
     }
 }
 
+pub(super) fn policy_filter(
+    policy: Option<&SqlPolicyConfig>,
+    admission: &PolicyGateAdmission,
+) -> Result<(Vec<String>, Option<sqlparser::ast::Expr>), ErrorEnvelope> {
+    Ok(match &admission.attachment {
+        None if policy.is_none() => (Vec::new(), None),
+        Some(value) => {
+            let oraclemcp_guard::policy::PolicyTightening::Narrow(narrow) =
+                serde_json::from_value(value.clone()).map_err(|_| mismatch())?
+            else {
+                return Err(mismatch());
+            };
+            let expr = narrow.predicate_expression().map_err(|_| mismatch())?;
+            (narrow.matched_rule_ids, expr)
+        }
+        _ => return Err(mismatch()),
+    })
+}
+
+fn verified_plan(
+    args: &ExecuteArgs,
+    binds: &[OracleBind],
+    grant: &ScopedGrant,
+    schema: &str,
+    cols: &BTreeSet<ColumnIdent>,
+    policy: Option<&SqlPolicyConfig>,
+    admission: &PolicyGateAdmission,
+) -> Result<EffectiveDmlPlanV1, ErrorEnvelope> {
+    let (rule_ids, predicate) = policy_filter(policy, admission)?;
+    let env = action_envelope(envelope(args, binds, ActionKind::ExecuteDml));
+    let caller = DmlCallerStatementV1::parse_for_grant(
+        &args.sql,
+        grant.target().clone(),
+        schema,
+        cols,
+        &env.binds,
+    )
+    .map_err(|_| mismatch())?;
+    EffectiveDmlPlanV1::from_verified_rewrite(
+        caller,
+        &env,
+        digest_json(&policy.as_ref().map_or(1, |p| p.version)),
+        digest_json(&policy),
+        rule_ids,
+        digest_json(&predicate.as_ref().map(ToString::to_string)),
+        predicate,
+        grant,
+        grant.limits().max_rows_per_statement,
+    )
+    .map_err(|_| mismatch())
+}
+
 async fn prepare<'a>(
     cx: &Cx,
     dispatcher: &OracleDispatcher,
@@ -861,51 +931,26 @@ async fn prepare<'a>(
         Some(grant),
     )
     .map_err(write_auth_error)?;
-    let (rule_ids, predicate) = match &admission.attachment {
-        None if policy.is_none() => (Vec::new(), None),
-        Some(value) => {
-            let oraclemcp_guard::policy::PolicyTightening::Narrow(narrow) =
-                serde_json::from_value(value.clone()).map_err(|_| mismatch())?
-            else {
-                return Err(mismatch());
-            };
-            let expr = narrow.predicate_expression().map_err(|_| mismatch())?;
-            (narrow.matched_rule_ids, expr)
-        }
-        _ => return Err(mismatch()),
-    };
     let binds = args
         .binds
         .iter()
         .map(json_to_bind)
         .collect::<Result<Vec<_>, _>>()?;
-    let env = action_envelope(envelope(args, &binds, ActionKind::ExecuteDml));
     let cols = columns(cx, state.conn.as_ref(), grant.target())
         .await
         .map_err(|error| suspend(&state.scoped_grants, id, error))?;
     if !grant.columns().is_subset(&cols) {
         return Err(suspend(&state.scoped_grants, id, repreview_required()));
     }
-    let caller = DmlCallerStatementV1::parse_for_grant(
-        &args.sql,
-        grant.target().clone(),
+    let plan = verified_plan(
+        args,
+        &binds,
+        grant,
         schema,
         &cols,
-        &env.binds,
-    )
-    .map_err(|_| mismatch())?;
-    let plan = EffectiveDmlPlanV1::from_verified_rewrite(
-        caller,
-        &env,
-        digest_json(&policy.as_ref().map_or(1, |p| p.version)),
-        digest_json(&policy),
-        rule_ids,
-        digest_json(&predicate.as_ref().map(ToString::to_string)),
-        predicate,
-        grant,
-        grant.limits().max_rows_per_statement,
-    )
-    .map_err(|_| mismatch())?;
+        policy.as_ref(),
+        &admission,
+    )?;
     let target = match fresh_target(cx, state, grant, &args.sql).await {
         Ok(target) => target,
         Err(e) => return Err(suspend(&state.scoped_grants, id, e)),
@@ -922,16 +967,21 @@ async fn prepare<'a>(
             sql_policy: policy.as_ref(),
             current_schema: Some(schema),
         },
-        &plan,
-        args,
+        &plan.grant_precount().map_err(|_| mismatch())?,
+        plan.grant_binds(),
+        &args.binds,
         &target,
     )
     .await?;
     let use_envelope = action_envelope_material(envelope(args, &binds, ActionKind::GrantUse));
-    let execution_binds = bind_values(&plan, plan.execution_bind_layout(), &args.binds)?
-        .iter()
-        .map(json_to_bind)
-        .collect::<Result<Vec<_>, _>>()?;
+    let execution_binds = bind_values(
+        plan.grant_binds(),
+        plan.execution_bind_layout(),
+        &args.binds,
+    )?
+    .iter()
+    .map(json_to_bind)
+    .collect::<Result<Vec<_>, _>>()?;
     Ok(PreparedUse {
         request,
         use_envelope,
@@ -1086,7 +1136,13 @@ pub(super) async fn execute(
             "scoped grants require a durable audit sink",
         ))
     })?;
-    let mut attempt = Attempt::new(auditor, subject, tool, &request);
+    let mut attempt = Attempt::new(
+        auditor,
+        subject,
+        tool,
+        &request,
+        state.scoped_grants.clone(),
+    );
     let result = async {
         if args.hold || state.checkpoints.is_open() || state.checkpoints.held_statements() != 0 {
             return Err(write_auth_error(WriteAuthRefusal::GrantWorkspaceNotEmpty));

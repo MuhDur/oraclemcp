@@ -777,6 +777,29 @@ fn grant_store_zero_count_and_uncertain_submission_suspend() {
 }
 
 #[test]
+fn scoped_grant_audit_failure_preserves_issue_and_revocation_state() {
+    let store = ScopedGrantStore::new();
+    let binding = binding();
+    let failed_audit = || Err(ScopedGrantLookupError::Unknown);
+    assert_eq!(
+        store.issue_after(grant(request()), failed_audit),
+        Err(ScopedGrantLookupError::Unknown)
+    );
+    assert!(store.list_for_binding(&binding).is_empty());
+    let id = store.issue(grant(request())).unwrap();
+    assert_eq!(
+        run(store.drop_grant_after(&id, &binding, failed_audit)),
+        Err(ScopedGrantLookupError::Unknown)
+    );
+    assert!(store.get(&id, &binding).is_ok());
+    run(store.drop_grant_after(&id, &binding, || Ok::<_, ScopedGrantLookupError>(()))).unwrap();
+    assert_eq!(
+        store.get(&id, &binding).unwrap_err(),
+        ScopedGrantLookupError::Revoked
+    );
+}
+
+#[test]
 fn scoped_grant_store_refuses_when_full_without_evicting_live_grants() {
     let store = ScopedGrantStore::new();
     let template = grant(request());

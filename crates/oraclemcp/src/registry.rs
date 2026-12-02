@@ -32,11 +32,12 @@ pub(crate) fn approval_action(name: &str) -> Option<ApprovalAction> {
 
 /// The tool names this server dispatches, in registration order.
 /// Kept as a constant so the dispatcher and the unit tests pin the exact set.
-pub const TOOL_NAMES: [&str; 60] = [
+pub const TOOL_NAMES: [&str; 61] = [
     "oracle_list_profiles",
     "oracle_connection_info",
     "oracle_switch_profile",
     "oracle_set_session_level",
+    "oracle_request_grant",
     "oracle_query",
     "oracle_semantic_search",
     "oracle_diff",
@@ -412,6 +413,45 @@ fn row_object_schema() -> Value {
     })
 }
 
+fn request_grant_input_schema() -> Value {
+    let shape = [
+        "target",
+        "verbs",
+        "predicate",
+        "max_rows_per_statement",
+        "max_statements",
+        "max_total_rows",
+        "ttl_seconds",
+    ];
+    let mut schema = object_schema(
+        json!({
+            "action":{"type":"string","enum":["preview","apply","status","drop"]},
+            "target":object_schema(json!({"owner":{"type":"string"},"table":{"type":"string"}}), &["owner","table"]),
+            "verbs":{"type":"array","minItems":1,"items":{"type":"string"}},
+            "columns":{"type":"array","items":{"type":"string"}},
+            "predicate":{"type":"array","minItems":1,"description":"An AND of typed comparisons on exact catalog column names. Use decimal strings for fractional or high-precision Oracle NUMBER values.","items":object_schema(json!({
+                "column":{"type":"string"},"op":{"enum":["eq","ne","lt","le","gt","ge","in","between","is_null","is_not_null"]},
+                "value":{},"values":{"type":"array","items":{}},"low":{},"high":{}
+            }), &["column","op"])},
+            "max_rows_per_statement":{"type":"integer","minimum":1},
+            "max_statements":{"type":"integer","minimum":1},"max_total_rows":{"type":"integer","minimum":1},
+            "ttl_seconds":{"type":"integer","minimum":1,"maximum":3600},
+            "commit_allowed":{"type":"boolean"},"confirm":{"type":"string"},"grant":{"type":"string"}
+        }),
+        &["action"],
+    );
+    // Keep an object at the root for MCP function adapters. The required action
+    // selects the permitted arguments for each operation.
+    schema["dependentSchemas"] = json!({"action":{"oneOf":[
+        {"properties":{"action":{"const":"preview"},"grant":false,"confirm":false},"required":shape},
+        {"properties":{"action":{"const":"apply"},"grant":false},"required":["confirm"],
+         "anyOf":[{"maxProperties":2},{"required":shape}]},
+        {"properties":{"action":{"const":"status"}},"maxProperties":1},
+        {"properties":{"action":{"const":"drop"}},"required":["grant"],"maxProperties":2}
+    ]}});
+    schema
+}
+
 fn query_output_schema() -> Value {
     json!({
         "type": "object",
@@ -766,6 +806,21 @@ pub fn tool_registry() -> ToolRegistry {
             ),
             &["level"],
         ))
+        .destructive(),
+    );
+
+    registry.register(
+        ToolDescriptor::new("oracle_request_grant", ToolTier::FoundationLiveDb,
+            "Request a temporary UPDATE or DELETE grant on one table. Preview checks the predicate and impact. Apply uses the caller's single-use self-confirmation. Status lists redacted scopes and drop revokes a grant.")
+        .with_approval_action(ApprovalAction::GrantCreate)
+        .with_input_schema(request_grant_input_schema())
+        .with_output_schema(json!({"type":"object","properties":{
+            "action":{"enum":["preview","apply","status","drop"]},"approval_mode":{"const":"self_confirmation"},
+            "scope_digest":{"type":"string"},"impact":{"type":"object"},"confirm":{"type":"string"},
+            "grant":{"type":"string"},"grants":{"type":"array"},"changed":{"type":"boolean"},"revoked":{"type":"boolean"},
+            "approved_by":{"const":"agent_self_confirmation"},"limits":{"type":"object"},
+            "ttl_seconds":{"type":"integer"},"expires_at_unix_seconds":{"type":"integer","description":"Wall-clock display of the monotonic grant expiry."}
+        },"required":["action","approval_mode"]}))
         .destructive(),
     );
 
@@ -2229,6 +2284,7 @@ mod tests {
             destructive,
             vec![
                 "oracle_set_session_level",
+                "oracle_request_grant",
                 "oracle_execute",
                 "oracle_checkpoint",
                 "oracle_undo_to",

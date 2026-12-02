@@ -1133,6 +1133,27 @@ pub struct CountQueryPlan {
 }
 
 impl CountQueryPlan {
+    /// Count the requested grant scope before any caller DML exists. The
+    /// selection consists solely of the typed grant and effective policy filters.
+    pub fn for_grant_creation(
+        grant: &ScopedGrant,
+        columns: &BTreeSet<ColumnIdent>,
+        policy: Option<Expr>,
+    ) -> Result<(Self, Vec<GrantBind>), DmlPlanError> {
+        if let Some(predicate) = &policy {
+            validate_policy_filter(predicate, columns)?;
+        }
+        let target = ObjectName::from(vec![
+            sqlparser::ast::Ident::with_quote('"', &grant.target().owner),
+            sqlparser::ast::Ident::with_quote('"', &grant.target().object_name),
+        ]);
+        let (predicate, values) = crate::scoped_grant::predicate::render_ast(grant.row_predicate());
+        let selection = crate::scoped_grant::predicate::compose_where(None, policy, predicate);
+        let sql = impact_count_template(&target, selection)?;
+        let binds = bind_layout(&sql, 0, &values)?;
+        Ok((Self { sql, binds }, values))
+    }
+
     /// Preserve the exact W13 policy/grant predicate and bind layout. Do not
     /// reconstruct a caller-only count after a scoped rewrite has happened.
     #[must_use]

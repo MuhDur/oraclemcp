@@ -14,7 +14,7 @@ fn run<F: Future<Output = ()>>(future: F) {
         .with_reactor(reactor)
         .build()
         .unwrap()
-        .block_on(future);
+        .block_on(Box::pin(future));
 }
 
 struct AuditFile {
@@ -367,6 +367,9 @@ fn grant_exec_backstop_clear_failure_quarantines_and_releases_unstarted_reservat
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let subject = process_audit_subject();
         let mut attempt = Attempt {
+            store: scoped_grants.clone(),
+            id: id.clone(),
+            binding: binding.clone(),
             auditor: &audit.auditor,
             subject: &subject,
             tool: "oracle_execute",
@@ -955,6 +958,7 @@ async fn after_count(
         &subject,
         "oracle_execute",
         &request,
+        state.scoped_grants.clone(),
     );
     let prepared = prepare(cx, d, &mut state, context, &budget, &subject, request)
         .await
@@ -1106,4 +1110,108 @@ fn grant_exec_live_concurrent_uses_one_reaches_oracle() {
             observer.close(&cx).await.unwrap();
         });
     })
+}
+
+#[test]
+#[ignore = "uses the serialized 1523 Free23 lab"]
+fn request_grant_live_lifecycle_and_bound_use() {
+    live_case(2, |live| {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let options = live.options.clone();
+            let audit = Arc::new(AuditFile::new());
+            let factory_audit = audit.clone();
+            let lane = oraclemcp_core::LaneRuntime::spawn_with_dispatch_factory(
+                "request-grant",
+                oraclemcp_core::LaneContext::new(
+                    "request-grant",
+                    "grant-session",
+                    "grant-actor",
+                    1,
+                ),
+                Arc::new(move |cx, _| {
+                    let options = options.clone();
+                    let audit = factory_audit.clone();
+                    Box::pin(async move {
+                        let conn = RustOracleConnection::connect(cx, options)
+                            .await
+                            .map_err(DbError::into_envelope)?;
+                        Ok(Arc::new(dispatcher(Box::new(conn), &audit)) as Arc<dyn ToolDispatch>)
+                    })
+                }),
+                Duration::from_secs(90),
+                4,
+                Some(audit.auditor.clone()),
+            );
+            async fn lane_call(
+                cx: &Cx,
+                lane: &oraclemcp_core::LaneRuntime,
+                tool: &str,
+                args: Value,
+            ) -> Result<Value, ErrorEnvelope> {
+                match lane
+                    .dispatch(cx, DispatchContext::default(), tool, args)
+                    .await
+                {
+                    asupersync::Outcome::Ok(value) => Ok(value),
+                    asupersync::Outcome::Err(error) => Err(error),
+                    outcome => panic!("unexpected lane outcome {outcome:?}"),
+                }
+            }
+            let invoke = |args| lane_call(&cx, &lane, "oracle_request_grant", args);
+            let proposal = json!({"action":"preview","target":{"owner":live.owner,"table":"ORDERS"},
+                "verbs":["UPDATE"],"columns":["STATUS"],"predicate":[{"column":"TENANT_ID","op":"eq","value":7}],
+                "max_rows_per_statement":2,"max_statements":3,"max_total_rows":5,"ttl_seconds":300});
+            let preview = invoke(proposal.clone()).await.expect("grant preview");
+            assert_eq!(preview["impact"]["rows"]["value"]["value"], 2);
+            let applied = invoke(json!({"action":"apply","confirm":preview["confirm"]}))
+                .await
+                .unwrap();
+            assert_eq!(applied["approval_mode"], "self_confirmation");
+            let grant = applied["grant"].as_str().unwrap();
+            let result = lane_call(&cx, &lane, "oracle_execute", live.args(grant, false))
+                .await
+                .unwrap();
+            assert_eq!(result["rolled_back"], true);
+            assert_eq!(result["rows_affected"], 2);
+            let status = invoke(json!({"action":"status"})).await.unwrap();
+            assert_eq!(status["grants"][0]["remaining_statements"], 2);
+            invoke(json!({"action":"drop","grant":grant}))
+                .await
+                .unwrap();
+            assert!(
+                lane_call(&cx, &lane, "oracle_execute", live.args(grant, false))
+                    .await
+                    .unwrap_err()
+                    .message
+                    .contains("GRANT_REVOKED")
+            );
+            let observer = live.connect(&cx).await;
+            assert_eq!(live.changed(&cx, &observer).await, 0);
+            let fresh = invoke(proposal).await.unwrap();
+            observer
+                .execute(
+                    &cx,
+                    "CREATE TRIGGER ORDERS_UPDATED AFTER UPDATE ON ORDERS BEGIN NULL; END;",
+                    &[],
+                )
+                .await
+                .unwrap();
+            let refused = invoke(json!({"action":"apply","confirm":fresh["confirm"]}))
+                .await
+                .unwrap_err();
+            assert_eq!(refused.error_class, ErrorClass::RepreviewRequired);
+            let listed = invoke(json!({"action":"status"})).await.unwrap();
+            assert_eq!(listed["grants"].as_array().unwrap().len(), 1);
+            assert_eq!(listed["grants"][0]["state"], "revoked");
+            observer.close(&cx).await.unwrap();
+            ToolDispatch::close(
+                &lane,
+                &cx,
+                oraclemcp_core::DispatchCloseReason::ServerShutdown,
+            )
+            .await
+            .unwrap();
+        });
+    });
 }

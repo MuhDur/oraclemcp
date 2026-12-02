@@ -20,7 +20,10 @@ fn registered_route(name: &str) -> Option<ToolRoute> {
         "oracle_list_profiles" | "oracle_switch_profile" | "switch_database" => NoSql,
         // These report connection metadata through ping/describe, not SQL.
         "oracle_connection_info" | "current_database" => NoSql,
-        "oracle_set_session_level" | "enable_writes" | "disable_writes" => Apply,
+        "oracle_set_session_level"
+        | "enable_writes"
+        | "disable_writes"
+        | "oracle_request_grant" => Apply,
         "oracle_query"
         | "query"
         | "oracle_semantic_search"

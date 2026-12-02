@@ -634,6 +634,71 @@ pub(super) struct ExecuteApprovedArgs {
     pub(super) dbms_output_max_chars: Option<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum GrantAction {
+    Preview,
+    Apply,
+    Status,
+    Drop,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GrantTargetArgs {
+    pub owner: String,
+    pub table: String,
+}
+
+fn grant_field<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GrantConjunctArgs {
+    pub column: String,
+    pub op: String,
+    #[serde(default, deserialize_with = "grant_field")]
+    pub value: Option<Value>,
+    #[serde(default, deserialize_with = "grant_field")]
+    pub values: Option<Vec<Value>>,
+    #[serde(default, deserialize_with = "grant_field")]
+    pub low: Option<Value>,
+    #[serde(default, deserialize_with = "grant_field")]
+    pub high: Option<Value>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RequestGrantArgs {
+    pub action: GrantAction,
+    #[serde(default, deserialize_with = "grant_field")]
+    pub target: Option<GrantTargetArgs>,
+    #[serde(default, deserialize_with = "grant_field")]
+    pub verbs: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "grant_field")]
+    pub columns: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "grant_field")]
+    pub predicate: Option<Vec<GrantConjunctArgs>>,
+    #[serde(default, deserialize_with = "grant_field")]
+    pub max_rows_per_statement: Option<u64>,
+    #[serde(default, deserialize_with = "grant_field")]
+    pub max_statements: Option<u64>,
+    #[serde(default, deserialize_with = "grant_field")]
+    pub max_total_rows: Option<u64>,
+    #[serde(default, deserialize_with = "grant_field")]
+    pub ttl_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "grant_field")]
+    pub commit_allowed: Option<bool>,
+    #[serde(default, deserialize_with = "grant_field")]
+    pub confirm: Option<String>,
+    #[serde(default, deserialize_with = "grant_field")]
+    pub grant: Option<String>,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SetSessionLevelArgs {
@@ -1343,6 +1408,7 @@ mod strict_contract_tests {
             "oracle_list_profiles" | "oracle_connection_info" => ensure_no_args(name, args),
             "oracle_switch_profile" => typed!(SwitchProfileArgs),
             "oracle_set_session_level" => typed!(SetSessionLevelArgs),
+            "oracle_request_grant" => typed!(RequestGrantArgs),
             "oracle_query" => typed!(QueryArgs),
             "oracle_semantic_search" => typed!(SemanticSearchArgs),
             "oracle_diff" => typed!(DiffArgs),
@@ -1417,6 +1483,7 @@ mod strict_contract_tests {
             "oracle_list_profiles" | "oracle_connection_info" => Vec::new(),
             "oracle_switch_profile" => fields!(SwitchProfileArgs),
             "oracle_set_session_level" => fields!(SetSessionLevelArgs),
+            "oracle_request_grant" => fields!(RequestGrantArgs),
             "oracle_query" => fields!(QueryArgs),
             "oracle_semantic_search" => fields!(SemanticSearchArgs),
             "oracle_diff" => fields!(DiffArgs),

@@ -288,6 +288,7 @@ fn read_only_hidden_tools() -> &'static [&'static str] {
         "oracle_patch_source",
         "oracle_explain_plan",
         "enable_writes",
+        "oracle_request_grant",
         "disable_writes",
         "execute_approved",
         "compile_object",

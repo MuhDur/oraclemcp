@@ -124,7 +124,7 @@ fn tamper_tag_digit(reference: &str, index: usize) -> String {
     String::from_utf8(bytes).expect("hex stays ASCII")
 }
 
-fn listed_execute_tools(level: SessionLevelState) -> Vec<String> {
+pub(super) fn listed_execute_tools(level: SessionLevelState) -> Vec<String> {
     let dispatcher = Arc::new(OracleDispatcher::new_with_profile_level(
         Box::new(NoExecMock),
         Some("dev".into()),

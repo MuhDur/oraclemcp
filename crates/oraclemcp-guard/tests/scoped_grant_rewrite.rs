@@ -597,3 +597,47 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn grant_creation_count_selects_exact_policy_and_grant_intersection_without_cap() {
+    use oraclemcp_guard::effective_dml_plan::CountQueryPlan;
+    use sqlparser::ast::SetExpr;
+
+    let grant = grant_for("UPDATE", predicate("TENANT_ID", "7"));
+    let policy = parse_one("DELETE FROM APP.ORDERS WHERE ID >= 3");
+    let Statement::Delete(policy) = policy else {
+        unreachable!()
+    };
+    let (plan, values) = CountQueryPlan::for_grant_creation(
+        &grant,
+        &BTreeSet::from([col("ID"), col("TENANT_ID"), col("STATUS")]),
+        policy.selection,
+    )
+    .unwrap();
+    let Statement::Query(query) = parse_one(&plan.positional_sql().unwrap()) else {
+        panic!("COUNT query required")
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("one count block")
+    };
+    let selection = select.selection.as_ref().unwrap();
+    assert_eq!(values.len(), 1);
+    let bind = BTreeMap::from([(
+        "1".into(),
+        values[0].value().expose_canonical().parse().unwrap(),
+    )]);
+    let mut selected = Vec::new();
+    for id in 1..=12 {
+        for tenant in [6, 7, 8] {
+            let row = BTreeMap::from([
+                ("ID", id),
+                ("TENANT_ID", tenant),
+                ("ROWNUM", selected.len() as i64 + 1),
+            ]);
+            if evaluate(selection, &row, &bind) {
+                selected.push((id, tenant));
+            }
+        }
+    }
+    assert_eq!(selected, (3..=12).map(|id| (id, 7)).collect::<Vec<_>>());
+}
