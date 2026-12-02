@@ -1314,7 +1314,20 @@ impl BoundImpact {
                 {
                     root.owner.clone_from(schema);
                 }
-                if impact::is_plsql_unit_type(&root.object_type) {
+                if matches!(
+                    root.object_type.as_str(),
+                    "MLE MODULE" | "LIBRARY" | "ASSEMBLY" | "INDEXTYPE" | "OPERATOR"
+                ) {
+                    // These objects can name executable implementations outside PL/SQL.
+                    // Their dictionary identity alone cannot establish source effects.
+                    let reason = UnavailableReason::EngineNotWired;
+                    self.binding
+                        .decisive
+                        .action_fields
+                        .insert(DecisiveField::SourceEffects, unavailable(reason));
+                    display.effects = FieldStatus::Unavailable { reason };
+                    display.sast = FieldStatus::Unavailable { reason };
+                } else if impact::is_plsql_unit_type(&root.object_type) {
                     let stored = impact::read_stored_unit(
                         context.cx,
                         context.conn,

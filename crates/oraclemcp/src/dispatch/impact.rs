@@ -543,34 +543,36 @@ pub(super) fn ddl_dependency_target(sql: &str) -> Option<DdlDependencyTarget> {
         || cursor.consume_word("FORCE").ok()?
         || cursor.consume_word("NOFORCE").ok()?
     {}
-    let mut kind = cursor.word().ok()??.to_ascii_uppercase();
-    if matches!(kind.as_str(), "PACKAGE" | "TYPE") && cursor.consume_word("BODY").ok()? {
-        kind.push_str(" BODY");
-    }
-    if kind == "MATERIALIZED" {
-        if !cursor.consume_word("VIEW").ok()? {
-            return None;
-        }
-        kind.push_str(" VIEW");
-    }
-    if !matches!(
-        kind.as_str(),
-        "TABLE"
-            | "VIEW"
-            | "PACKAGE"
-            | "PACKAGE BODY"
-            | "TYPE"
-            | "TYPE BODY"
-            | "PROCEDURE"
-            | "FUNCTION"
-            | "TRIGGER"
-            | "SEQUENCE"
-            | "SYNONYM"
-            | "MATERIALIZED VIEW"
-            | "INDEX"
-    ) {
+    // Use the dictionary OBJECT_TYPE, which can differ from Oracle's DDL
+    // spelling. Only schema objects with an object ID belong to this reader.
+    let head = cursor.word().ok()??.to_ascii_uppercase();
+    if verb == "TRUNCATE" && !matches!(head.as_str(), "TABLE" | "CLUSTER") {
         return None;
     }
+    let kind = match head.as_str() {
+        "UNIQUE" | "BITMAP" if verb == "CREATE" && cursor.consume_word("INDEX").ok()? => "INDEX",
+        "EDITIONING" if verb == "CREATE" && cursor.consume_word("VIEW").ok()? => "VIEW",
+        "PACKAGE" if cursor.consume_word("BODY").ok()? => "PACKAGE BODY",
+        "TYPE" if cursor.consume_word("BODY").ok()? => "TYPE BODY",
+        "MATERIALIZED" if cursor.consume_word("VIEW").ok()? => {
+            if cursor.consume_word("LOG").ok()? {
+                return None;
+            }
+            "MATERIALIZED VIEW"
+        }
+        "MATERIALIZED" if cursor.consume_word("ZONEMAP").ok()? => "MATERIALIZED ZONEMAP",
+        "ANALYTIC" if cursor.consume_word("VIEW").ok()? => "ANALYTIC VIEW",
+        "ATTRIBUTE" if cursor.consume_word("DIMENSION").ok()? => "ATTRIBUTE DIMENSION",
+        "PROPERTY" if cursor.consume_word("GRAPH").ok()? => "PROPERTY GRAPH",
+        "MLE" if cursor.consume_word("ENV").ok()? => "MLE ENVIRONMENT",
+        "MLE" if cursor.consume_word("MODULE").ok()? => "MLE MODULE",
+        "ASSEMBLY" | "CLUSTER" | "DOMAIN" | "FUNCTION" | "HIERARCHY" | "INDEX" | "INDEXTYPE"
+        | "LIBRARY" | "OPERATOR" | "PACKAGE" | "PROCEDURE" | "SEQUENCE" | "SYNONYM" | "TABLE"
+        | "TRIGGER" | "TYPE" | "VIEW" => head.as_str(),
+        // Global names, database links and in-memory join groups require
+        // other catalogs. An empty schema-object lookup cannot prove absence.
+        _ => return None,
+    };
     let canonical = |part: RawNamePart| match part.quoting {
         oraclemcp_guard::QuoteSemantics::Quoted => part.text,
         oraclemcp_guard::QuoteSemantics::Unquoted => part.text.to_ascii_uppercase(),
@@ -589,7 +591,7 @@ pub(super) fn ddl_dependency_target(sql: &str) -> Option<DdlDependencyTarget> {
         root: DependentObject {
             owner: owner.unwrap_or_default(),
             name,
-            object_type: kind,
+            object_type: kind.to_owned(),
         },
         creates_object: verb == "CREATE",
     })
@@ -1035,6 +1037,8 @@ pub(super) async fn compute_effects_with_spec(
     {
         let analyze = async |source: &str| {
             use crate::plsql_tools::{analyze_source_impact, analyze_source_impact_with_columns};
+            let analysis_sql = conditional_source_for_engine(source);
+            let source = analysis_sql.as_deref().unwrap_or(source);
             let combined;
             let engine_input = if let Some(StoredUnit::Ddl { text, .. }) = spec {
                 if text.len() + 3 + source.len() > MAX_IMPACT_SQL_BYTES {
@@ -1161,6 +1165,28 @@ pub(super) async fn compute_effects_with_spec(
     }
 }
 
+/// The engine reports byte spans in its input. Blank the recognized modifier
+/// in place so those spans still address the caller's original definition.
+#[cfg(feature = "plsql-intelligence")]
+fn conditional_source_for_engine(source: &str) -> Option<String> {
+    let analysis = oraclemcp_guard::classifier::conditional_ddl_analysis_sql(source)?;
+    let omitted = source.len() - analysis.len();
+    let mut prefix = SqlPrefix::new(source);
+    while let Some(word) = prefix.word().ok()? {
+        if word.eq_ignore_ascii_case("IF") {
+            let start = prefix.position - word.len();
+            let mut bytes = source.as_bytes().to_vec();
+            for byte in bytes.get_mut(start..start + omitted)? {
+                if !matches!(*byte, b'\n' | b'\r') {
+                    *byte = b' ';
+                }
+            }
+            return String::from_utf8(bytes).ok();
+        }
+    }
+    None
+}
+
 /// SAST findings on the candidate source only. A recompile that changes no
 /// source has no SAST field to compute.
 pub(super) fn compute_sast_impact(changed: Option<&str>) -> FieldStatus<Value> {
@@ -1178,6 +1204,8 @@ pub(super) fn compute_sast_impact(changed: Option<&str>) -> FieldStatus<Value> {
                 reason: NotApplicableReason::NoSource,
             };
         };
+        let analysis_sql = conditional_source_for_engine(source);
+        let source = analysis_sql.as_deref().unwrap_or(source);
         let analysis = match crate::plsql_tools::analyze_source_impact(source) {
             Ok(analysis) => analysis.sast,
             Err(error) => Err(error),
@@ -3012,6 +3040,58 @@ mod tests {
 
         fn unbound_id() -> Value {
             json!([{"kind": "unbound_sql_name", "routine": "APP.F", "identifier": "ID"}])
+        }
+
+        #[test]
+        fn conditional_ddl_routine_effects_match_the_unconditional_definition() {
+            let plain = READ_ONLY_FN.replace("CREATE OR REPLACE", "CREATE");
+            let conditional = plain.replace("FUNCTION APP.F", "FUNCTION IF NOT EXISTS APP.F");
+            let known = effects(StoredSource::Absent, Some(&plain));
+            assert!(names(&known["after"]).contains(&"ReadDb".to_owned()));
+            assert_eq!(effects(StoredSource::Absent, Some(&conditional)), known);
+            assert_eq!(
+                compute_sast_impact(Some(&conditional)),
+                compute_sast_impact(Some(&plain))
+            );
+        }
+
+        #[test]
+        fn conditional_ddl_sast_locations_point_into_the_submitted_definition() {
+            let plain = INJECTION_PROC.replace("CREATE OR REPLACE", "CREATE");
+            let conditional =
+                plain.replace("PROCEDURE APP.P", "PROCEDURE IF /* λ */\nNOT EXISTS APP.P");
+            let (
+                FieldStatus::Estimated { value: original },
+                FieldStatus::Estimated { value: changed },
+            ) = (
+                compute_sast_impact(Some(&plain)),
+                compute_sast_impact(Some(&conditional)),
+            )
+            else {
+                panic!("both offline scans must report partial coverage");
+            };
+            let before = original["findings"].as_array().unwrap();
+            let after = changed["findings"].as_array().unwrap();
+            assert!(!before.is_empty());
+            assert_eq!(before.len(), after.len());
+            let target = plain.find("APP.P").unwrap();
+            let inserted = conditional.len() - plain.len();
+            for (known, found) in before.iter().zip(after) {
+                assert_eq!(known["rule"], found["rule"]);
+                let offset = |f: &Value, end: usize| {
+                    f["location"]["byte_span"][end].as_u64().unwrap() as usize
+                };
+                let start = offset(found, 0);
+                for end in [0, 1] {
+                    let old = offset(known, end);
+                    let expected = if old >= target { old + inserted } else { old };
+                    assert_eq!(offset(found, end), expected);
+                }
+                assert_eq!(
+                    found["location"]["line"],
+                    1 + conditional[..start].bytes().filter(|b| *b == b'\n').count()
+                );
+            }
         }
 
         #[test]

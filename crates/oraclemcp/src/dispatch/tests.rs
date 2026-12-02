@@ -20384,36 +20384,234 @@ fn conditional_ddl_create_binds_exact_identity_and_executes_original_sql() {
 }
 
 #[test]
-fn conditional_ddl_view_preserves_compile_proof_and_named_identity() {
-    let sql = "CREATE VIEW IF NOT EXISTS OTHER.NEW_V AS SELECT 1 N FROM SYS.DUAL";
-    let (state, dispatcher) = absent_create_dispatcher();
-    *state.conditional_ddl_server_version.lock().unwrap() = Some("23.4.0.0.0".into());
-    let result = dispatcher.dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}));
-    #[cfg(feature = "plsql-intelligence")]
-    {
-        let preview = result.unwrap();
-        let decisive = &preview["impact"]["binding"]["decisive"];
-        assert_eq!(
-            decisive["compile_parse_closure_digest"]["status"],
-            "computed"
+fn conditional_ddl_named_indexes_bind_the_index_on_preview_and_apply() {
+    for head in ["INDEX", "UNIQUE INDEX", "BITMAP INDEX"] {
+        for modifier in ["", "IF NOT EXISTS "] {
+            let sql = format!("CREATE {head} {modifier}\"MiX\".\"I.x\" ON OTHER.T (N)");
+            let (state, dispatcher) = absent_create_dispatcher();
+            *state.conditional_ddl_server_version.lock().unwrap() = Some("23.4.0.0.0".into());
+            let preview = dispatcher
+                .dispatch("oracle_preview_sql", json!({"sql": sql, "commit": true}))
+                .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+            let objects = preview["impact"]["binding"]["decisive"]["objects"]["value"]
+                .as_array()
+                .unwrap();
+            assert_eq!(objects.len(), 1, "{sql}");
+            let identity: Value =
+                serde_json::from_str(objects[0]["identity"]["value"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                identity,
+                json!({"owner":"MiX","name":"I.x","object_type":"INDEX","absent":true}),
+                "{sql}"
+            );
+            assert!(executed_statements(&state).is_empty());
+            let token = preview["execute_confirmation"]["confirm"].as_str().unwrap();
+            dispatcher
+                .dispatch(
+                    "oracle_execute",
+                    json!({"sql": sql, "commit": true, "confirm": token}),
+                )
+                .unwrap();
+            assert_eq!(
+                executed_statements(&state)
+                    .iter()
+                    .filter(|sent| sent.contains(&sql))
+                    .count(),
+                1,
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
+fn conditional_ddl_drop_schema_families_bind_dictionary_types() {
+    let rows = [
+        ("TABLE", "TABLE"),
+        ("VIEW", "VIEW"),
+        ("INDEX", "INDEX"),
+        ("SEQUENCE", "SEQUENCE"),
+        ("SYNONYM", "SYNONYM"),
+        ("MATERIALIZED VIEW", "MATERIALIZED VIEW"),
+        ("ANALYTIC VIEW", "ANALYTIC VIEW"),
+        ("ATTRIBUTE DIMENSION", "ATTRIBUTE DIMENSION"),
+        ("PROPERTY GRAPH", "PROPERTY GRAPH"),
+        ("MATERIALIZED ZONEMAP", "MATERIALIZED ZONEMAP"),
+        ("MLE ENV", "MLE ENVIRONMENT"),
+        ("CLUSTER", "CLUSTER"),
+        ("DOMAIN", "DOMAIN"),
+        ("HIERARCHY", "HIERARCHY"),
+        ("TRIGGER", "TRIGGER"),
+        ("FUNCTION", "FUNCTION"),
+        ("PROCEDURE", "PROCEDURE"),
+        ("PACKAGE", "PACKAGE"),
+        ("PACKAGE BODY", "PACKAGE BODY"),
+        ("TYPE", "TYPE"),
+        ("TYPE BODY", "TYPE BODY"),
+        ("MLE MODULE", "MLE MODULE"),
+        ("LIBRARY", "LIBRARY"),
+        ("ASSEMBLY", "ASSEMBLY"),
+        ("INDEXTYPE", "INDEXTYPE"),
+        ("OPERATOR", "OPERATOR"),
+    ];
+    for (head, dictionary_type) in rows {
+        let name = if head == "PACKAGE BODY" {
+            "EMP_API"
+        } else {
+            "E"
+        };
+        let sql = format!("DROP {head} IF EXISTS OTHER.{name}");
+        let state = Arc::new(ExecState::default());
+        *state.conditional_ddl_server_version.lock().unwrap() = Some("23.4.0.0.0".into());
+        if head == "TRIGGER" {
+            state.impact_catalog_reads.lock().unwrap().insert(
+                CatalogQueryId::GetSource.spec().sql,
+                Ok(vec![semantic_row(&[
+                    ("LINE", Some("1")),
+                    (
+                        "TEXT",
+                        Some("TRIGGER E BEFORE INSERT ON OTHER.T BEGIN NULL; END;"),
+                    ),
+                ])]),
+            );
+        }
+        let dispatcher = OracleDispatcher::new_with_profile_level(
+            Box::new(ExecRecordingMock::new(Arc::clone(&state))),
+            Some("dev".into()),
+            admin_level(),
         );
-        let identity: Value = serde_json::from_str(
-            decisive["objects"]["value"][0]["identity"]["value"]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap();
+        assert_eq!(
+            impact::dependency_target_prefix(&sql),
+            Some((Some("OTHER".into()), name.into(), dictionary_type.into())),
+            "{sql}"
+        );
+        let result = dispatcher.dispatch("oracle_preview_sql", json!({"sql":sql, "commit":true}));
+        let external = matches!(
+            head,
+            "MLE MODULE" | "LIBRARY" | "ASSEMBLY" | "INDEXTYPE" | "OPERATOR"
+        );
+        if external || (impact::is_plsql_unit_type(head) && !cfg!(feature = "plsql-intelligence")) {
+            let err = result.expect_err("the fixture cannot prove these source effects");
+            let detail = err
+                .impact_decisive
+                .as_ref()
+                .unwrap_or_else(|| panic!("{sql}: {err:?}"));
+            assert_eq!(
+                err.error_class,
+                ErrorClass::ImpactDecisiveUnavailable,
+                "{sql}"
+            );
+            assert_eq!(detail.field, "source_effects", "{sql}");
+            if external {
+                assert_eq!(detail.reason, "engine_not_wired", "{sql}");
+            }
+            assert!(executed_statements(&state).is_empty());
+            continue;
+        }
+        let preview = result.unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+        let objects = preview["impact"]["binding"]["decisive"]["objects"]["value"]
+            .as_array()
+            .unwrap();
+        assert_eq!(objects.len(), 1, "{sql}");
+        let identity: Value =
+            serde_json::from_str(objects[0]["identity"]["value"].as_str().unwrap()).unwrap();
         assert_eq!(
             identity,
-            json!({"owner":"OTHER","name":"NEW_V","object_type":"VIEW","absent":true})
+            json!(["OTHER", name, dictionary_type, 42]),
+            "{sql}"
         );
-        assert!(preview["execute_confirmation"]["confirm"].is_string());
+        let token = preview["execute_confirmation"]["confirm"].as_str().unwrap();
+        assert!(executed_statements(&state).is_empty());
+        dispatcher
+            .dispatch(
+                "oracle_execute",
+                json!({"sql":sql,"commit":true,"confirm":token}),
+            )
+            .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+        assert_eq!(
+            executed_statements(&state)
+                .iter()
+                .filter(|sent| sent.contains(&sql))
+                .count(),
+            1,
+            "{sql}"
+        );
     }
-    #[cfg(not(feature = "plsql-intelligence"))]
-    assert_engine_free_compile_error(
-        &result.expect_err("the static SELECT requires compile proof"),
-    );
-    assert!(executed_statements(&state).is_empty());
+}
+
+#[test]
+fn conditional_ddl_global_and_non_object_names_refuse_before_submission() {
+    for head in [
+        "USER",
+        "TABLESPACE",
+        "DIRECTORY",
+        "PUBLIC SYNONYM",
+        "PUBLIC DATABASE LINK",
+        "DATABASE LINK",
+        "INMEMORY JOIN GROUP",
+    ] {
+        let sql = format!("DROP {head} IF EXISTS E");
+        let state = Arc::new(ExecState::default());
+        *state.conditional_ddl_server_version.lock().unwrap() = Some("23.4.0.0.0".into());
+        let dispatcher = OracleDispatcher::new_with_profile_level(
+            Box::new(ExecRecordingMock::new(Arc::clone(&state))),
+            Some("dev".into()),
+            admin_level(),
+        );
+        let error = dispatcher
+            .dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}))
+            .expect_err("schema object lookup cannot prove this target");
+        assert_eq!(
+            error.error_class,
+            ErrorClass::ImpactDecisiveUnavailable,
+            "{sql}"
+        );
+        let detail = error.impact_decisive.unwrap();
+        assert_eq!(
+            (detail.field.as_str(), detail.reason.as_str()),
+            ("object_identities", "catalog_unavailable"),
+            "{sql}"
+        );
+        assert!(executed_statements(&state).is_empty());
+        assert_eq!(state.commits.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn conditional_ddl_view_preserves_compile_proof_and_named_identity() {
+    for sql in [
+        "CREATE VIEW IF NOT EXISTS OTHER.NEW_V AS SELECT 1 N FROM SYS.DUAL",
+        "CREATE EDITIONING VIEW IF NOT EXISTS OTHER.NEW_V AS SELECT N FROM OTHER.T",
+    ] {
+        let (state, dispatcher) = absent_create_dispatcher();
+        *state.conditional_ddl_server_version.lock().unwrap() = Some("23.4.0.0.0".into());
+        let result = dispatcher.dispatch("oracle_preview_sql", json!({"sql":sql,"commit":true}));
+        #[cfg(feature = "plsql-intelligence")]
+        {
+            let preview = result.unwrap();
+            let decisive = &preview["impact"]["binding"]["decisive"];
+            assert_eq!(
+                decisive["compile_parse_closure_digest"]["status"],
+                "computed"
+            );
+            let identity: Value = serde_json::from_str(
+                decisive["objects"]["value"][0]["identity"]["value"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                identity,
+                json!({"owner":"OTHER","name":"NEW_V","object_type":"VIEW","absent":true})
+            );
+            assert!(preview["execute_confirmation"]["confirm"].is_string());
+        }
+        #[cfg(not(feature = "plsql-intelligence"))]
+        assert_engine_free_compile_error(
+            &result.expect_err("the static SELECT requires compile proof"),
+        );
+        assert!(executed_statements(&state).is_empty());
+    }
 }
 
 #[test]

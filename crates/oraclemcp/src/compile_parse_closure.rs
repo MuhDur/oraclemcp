@@ -245,6 +245,16 @@ fn header(sql: &str) -> Result<Option<CompileHeader>, ErrorEnvelope> {
     }) {
         index += 1;
     }
+    if !recompile
+        && tokens
+            .get(index)
+            .is_some_and(|token| keyword(token, "EDITIONING"))
+        && tokens
+            .get(index + 1)
+            .is_some_and(|token| keyword(token, "VIEW"))
+    {
+        index += 1;
+    }
     if tokens
         .get(index)
         .is_some_and(|token| keyword(token, "JAVA") || keyword(token, "AND"))
