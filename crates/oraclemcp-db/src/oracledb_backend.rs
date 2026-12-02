@@ -516,14 +516,20 @@ fn execute_actor_command(
             sql,
             binds,
             lob_limits,
+            provenance,
             timeout,
         } => {
             let connection = ready_connection(resource)?;
             set_driver_timeout(connection, timeout, OfficialOperation::Query)?;
             let params = binds.params();
-            let mut cursor = connection
+            let statement = connection
                 .statement(&sql)
-                .map_err(|error| official_error(error, OfficialOperation::Query))?
+                .map_err(|error| official_error(error, OfficialOperation::Query))?;
+            let statement = match provenance {
+                crate::ReadQueryProvenance::Catalog(_) => statement.exclude_from_cache(),
+                _ => statement,
+            };
+            let mut cursor = statement
                 .fetch_lobs()
                 .build()
                 .map_err(|error| official_error(error, OfficialOperation::Query))?
@@ -1443,14 +1449,34 @@ impl OracleConnection for OfficialOracleConnection {
         binds: &[OracleBind],
         serialize_opts: &SerializeOptions,
     ) -> Result<Vec<OracleRow>, DbError> {
+        self.query_rows_with_provenance(
+            cx,
+            sql,
+            binds,
+            crate::ReadQueryProvenance::CallerRead,
+            Some(serialize_opts),
+        )
+        .await
+    }
+
+    async fn query_rows_with_provenance(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        binds: &[OracleBind],
+        provenance: crate::ReadQueryProvenance,
+        options: Option<&SerializeOptions>,
+    ) -> Result<Vec<OracleRow>, DbError> {
         let binds = OfficialBinds::from_oracle_binds(binds)?;
+        let lob_limits = OfficialLobLimits::from(options.unwrap_or(&SerializeOptions::default()));
         match self
             .call(
                 cx,
                 OfficialCommand::Query {
                     sql: sql.to_owned(),
                     binds,
-                    lob_limits: OfficialLobLimits::from(serialize_opts),
+                    lob_limits,
+                    provenance,
                     timeout: None,
                 },
                 "official Oracle query before",
@@ -2465,6 +2491,145 @@ mod tests {
             Err(DbError::UnsupportedAuth(message))
                 if message == "official Oracle backend does not support cwallet.sso auto-login wallets"
         ));
+    }
+
+    #[cfg(feature = "live-xe")]
+    #[test]
+    #[ignore = "requires a disposable Oracle account"]
+    fn cursor_closed_on_typed_catalog_read_through_official_backend() {
+        use crate::{CatalogQueryId, ReadQueryProvenance};
+
+        let id = CatalogQueryId::PlanTableCurrentObjects;
+        let sql = id.spec().sql;
+        let owner = std::env::var("ORACLEMCP_TEST_USER").unwrap();
+        let options = OracleConnectOptions {
+            connect_string: std::env::var("ORACLEMCP_TEST_DSN").unwrap(),
+            username: Some(owner.clone()),
+            password: Some(std::env::var("ORACLEMCP_TEST_PASSWORD").unwrap()),
+            statement_cache_size: Some(50),
+            ..Default::default()
+        };
+        let described = Arc::new(Mutex::new(Vec::new()));
+        let collected = Arc::clone(&described);
+        let actor = BlockingConnectionActor::spawn(
+            OfficialActorResource::default,
+            move |resource, command, admission| {
+                let probe =
+                    matches!(&command, OfficialCommand::Query { sql: query, .. } if query == sql);
+                let reply = execute_actor_command(resource, command, admission)?;
+                if probe {
+                    // A built statement exposes column metadata before it is
+                    // executed only if the SDK found a previously parsed entry.
+                    // Take it out of the cache so the next phase starts cold.
+                    let statement = ready_connection(resource)?
+                        .statement(sql)
+                        .unwrap()
+                        .exclude_from_cache()
+                        .fetch_lobs()
+                        .build()
+                        .unwrap();
+                    collected
+                        .lock()
+                        .unwrap()
+                        .push(statement.out_metadata().len());
+                }
+                Ok(reply)
+            },
+        )
+        .unwrap();
+        let connection = OfficialOracleConnection {
+            options: options.clone(),
+            actor: Arc::new(actor),
+            wire_limits: Arc::new(Mutex::new(OfficialWireLimits::default())),
+            closed: AtomicBool::new(false),
+            policy_observation_pool: Default::default(),
+        };
+        block_on_backend(async {
+            let cx = Cx::current().unwrap();
+            let reply = connection
+                .call(
+                    &cx,
+                    OfficialCommand::Connect {
+                        options: Box::new(options),
+                        timeout: None,
+                    },
+                    "official cache test connect",
+                )
+                .await
+                .unwrap();
+            assert!(matches!(reply, OfficialReply::Unit));
+            let binds = [OracleBind::String(owner)];
+            for provenance in [
+                ReadQueryProvenance::Catalog(id),
+                ReadQueryProvenance::CallerRead,
+            ] {
+                connection
+                    .query_rows_with_provenance(&cx, sql, &binds, provenance, None)
+                    .await
+                    .unwrap();
+            }
+            connection.close(&cx).await.unwrap();
+        });
+        assert_eq!(
+            *described.lock().unwrap(),
+            [0, 1],
+            "the official cache must retain only the caller's described statement"
+        );
+    }
+
+    #[test]
+    fn official_query_command_preserves_provenance_and_lob_caps() {
+        use crate::{CatalogQueryId, ReadQueryProvenance};
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::clone(&seen);
+        let actor =
+            BlockingConnectionActor::spawn(OfficialActorResource::default, move |_, command, _| {
+                match command {
+                    OfficialCommand::Query {
+                        provenance,
+                        lob_limits,
+                        ..
+                    } => {
+                        received
+                            .lock()
+                            .unwrap()
+                            .push((provenance, lob_limits.max_lob_chars));
+                        Ok(OfficialReply::Rows(Vec::new()))
+                    }
+                    OfficialCommand::Close { .. } => Ok(OfficialReply::Unit),
+                    _ => panic!("unexpected command in query routing test"),
+                }
+            })
+            .unwrap();
+        let connection = OfficialOracleConnection {
+            options: OracleConnectOptions::default(),
+            actor: Arc::new(actor),
+            wire_limits: Arc::new(Mutex::new(OfficialWireLimits::default())),
+            closed: AtomicBool::new(false),
+            policy_observation_pool: Default::default(),
+        };
+        let id = CatalogQueryId::PlanTableCurrentObjects;
+        let modes = [
+            ReadQueryProvenance::Catalog(id),
+            ReadQueryProvenance::CallerRead,
+            ReadQueryProvenance::ServerRead,
+        ];
+        block_on_backend(async {
+            let cx = Cx::current().unwrap();
+            let options = SerializeOptions {
+                max_lob_chars: 37,
+                ..Default::default()
+            };
+            for provenance in modes {
+                connection
+                    .query_rows_with_provenance(&cx, id.spec().sql, &[], provenance, Some(&options))
+                    .await
+                    .unwrap();
+            }
+            connection.close(&cx).await.unwrap();
+        });
+        assert_eq!(*seen.lock().unwrap(), modes.map(|mode| (mode, 37)));
     }
 
     #[test]

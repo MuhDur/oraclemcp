@@ -2081,6 +2081,26 @@ impl OracleConnection for OraclePool {
         OraclePool::query_rows(self, cx, sql.to_owned(), binds.to_vec()).await
     }
 
+    async fn query_rows_with_provenance(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        binds: &[OracleBind],
+        provenance: crate::ReadQueryProvenance,
+        options: Option<&crate::SerializeOptions>,
+    ) -> Result<Vec<OracleRow>, DbError> {
+        self.with_conn(cx, |cx, conn| {
+            let sql = sql.to_owned();
+            let binds = binds.to_vec();
+            let options = options.cloned();
+            Box::pin(async move {
+                conn.query_rows_with_provenance(cx, &sql, &binds, provenance, options.as_ref())
+                    .await
+            })
+        })
+        .await
+    }
+
     async fn execute(&self, _cx: &Cx, _sql: &str, _binds: &[OracleBind]) -> Result<u64, DbError> {
         Err(DbError::Execute(
             "pooled stateless metadata connection does not execute statements".to_owned(),

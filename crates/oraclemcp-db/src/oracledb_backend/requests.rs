@@ -72,6 +72,7 @@ pub(super) enum OfficialCommand {
         sql: String,
         binds: OfficialBinds,
         lob_limits: OfficialLobLimits,
+        provenance: crate::ReadQueryProvenance,
         timeout: Option<Duration>,
     },
     StartStream {
@@ -133,11 +134,13 @@ impl OfficialCommand {
                 sql,
                 binds,
                 lob_limits,
+                provenance,
                 ..
             } => Self::Query {
                 sql,
                 binds,
                 lob_limits,
+                provenance,
                 timeout,
             },
             Self::StartStream { sql, binds, .. } => Self::StartStream {

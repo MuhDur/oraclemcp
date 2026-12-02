@@ -1361,6 +1361,132 @@ fn tstz_live_bind_fetch_preserves_numeric_offset() {
     });
 }
 
+async fn typed_read_session(cx: &Cx, connection: &dyn OracleConnection) -> (String, String) {
+    let rows = connection.query_rows(cx,
+        "SELECT sid, serial# AS serial_num FROM v$session WHERE sid = TO_NUMBER(SYS_CONTEXT('USERENV','SID'))",
+        &[]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    (
+        rows[0].text("SID").unwrap().to_owned(),
+        rows[0].text("SERIAL_NUM").unwrap().to_owned(),
+    )
+}
+
+async fn cursor_parse_and_execute_count(
+    cx: &Cx,
+    observer: &dyn OracleConnection,
+    session: &[OracleBind],
+) -> (u64, u64) {
+    let rows = observer
+        .query_rows(
+            cx,
+            "SELECT MAX(CASE WHEN n.name = 'parse count (total)' THEN t.value END) AS parses,
+                MAX(CASE WHEN n.name = 'execute count' THEN t.value END) AS executions
+         FROM v$sesstat t JOIN v$statname n ON n.statistic# = t.statistic#
+         JOIN v$session s ON s.sid = t.sid WHERE s.sid = :1 AND s.serial# = :2
+         AND n.name IN ('parse count (total)', 'execute count')",
+            session,
+        )
+        .await
+        .expect("cursor observer requires the documented dictionary grant");
+    assert_eq!(rows.len(), 1);
+    (
+        rows[0].text("PARSES").unwrap().parse().unwrap(),
+        rows[0].text("EXECUTIONS").unwrap().parse().unwrap(),
+    )
+}
+
+async fn verify_catalog_cursor_retirement(
+    cx: &Cx,
+    connection: &dyn OracleConnection,
+    opts: OracleConnectOptions,
+) {
+    use oraclemcp_db::{CatalogQueryId, ReadQueryProvenance};
+
+    let id = CatalogQueryId::PlanTableCurrentObjects;
+    let sql = id.spec().sql;
+    let binds = [OracleBind::String(
+        opts.username.clone().expect("explicit run-owned principal"),
+    )];
+    let observer = RustOracleConnection::connect(cx, opts).await.unwrap();
+    let identity = typed_read_session(cx, connection).await;
+    assert_ne!(typed_read_session(cx, &observer).await, identity);
+    let session = [
+        OracleBind::String(identity.0.clone()),
+        OracleBind::String(identity.1.clone()),
+    ];
+    const CALLS: u64 = 4;
+    let mut parse_counts = Vec::new();
+    for provenance in [
+        ReadQueryProvenance::Catalog(id),
+        ReadQueryProvenance::CallerRead,
+    ] {
+        // Warm both the statement and any recursive dictionary reads, then
+        // count real executions and parses from an independent connection.
+        connection
+            .query_rows_with_provenance(cx, sql, &binds, provenance, None)
+            .await
+            .unwrap();
+        let before = cursor_parse_and_execute_count(cx, &observer, &session).await;
+        for _ in 0..CALLS {
+            connection
+                .query_rows_with_provenance(cx, sql, &binds, provenance, None)
+                .await
+                .unwrap();
+        }
+        let after = cursor_parse_and_execute_count(cx, &observer, &session).await;
+        let parses = after.0 - before.0;
+        let executions = after.1 - before.1;
+        assert!(
+            executions >= CALLS,
+            "{provenance:?}: observed only {executions} executions"
+        );
+        parse_counts.push(parses);
+        // Flush deferred closes and check the same SID and serial number.
+        assert_eq!(typed_read_session(cx, connection).await, identity);
+        if matches!(provenance, ReadQueryProvenance::Catalog(_)) {
+            let rows = observer.query_rows(cx,
+                "SELECT COUNT(*) AS retained FROM v$open_cursor c JOIN v$session s ON s.sid = c.sid
+                 WHERE s.sid = :1 AND s.serial# = :2 AND c.cursor_type = 'OPEN' AND SUBSTR(c.sql_text, 1, 48) = :3",
+                &[session[0].clone(), session[1].clone(), OracleBind::String(sql.chars().take(48).collect())],
+            ).await.unwrap();
+            assert_eq!(
+                rows[0].text("RETAINED"),
+                Some("0"),
+                "catalog handle remained OPEN"
+            );
+        }
+    }
+    assert!(
+        parse_counts[0] >= parse_counts[1] + CALLS,
+        "catalog and caller parse counts for {CALLS} identical reads: {parse_counts:?}"
+    );
+    observer.close(cx).await.unwrap();
+}
+
+#[test]
+#[ignore = "requires a disposable Oracle account with cursor statistics access"]
+fn cursor_closed_on_typed_catalog_read_through_pool() {
+    use oraclemcp_db::{OraclePool, PoolSettings};
+    run_with_cx(|cx| async move {
+        let opts = test_opts();
+        let pool = OraclePool::connect(
+            &cx,
+            opts.clone(),
+            PoolSettings {
+                min_idle: 0,
+                max_size: 1,
+                statement_cache_size: 50,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        verify_catalog_cursor_retirement(&cx, &pool, opts).await;
+        pool.close(&cx).await.unwrap();
+    });
+}
+
 #[cfg(feature = "oracledb")]
 #[test]
 fn tstz_live_official_bind_refuses_offset_loss() {

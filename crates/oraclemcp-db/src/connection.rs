@@ -6240,7 +6240,7 @@ mod driver {
                     DBMS_SQL.RETURN_RESULT(a); DBMS_SQL.RETURN_RESULT(b); END;";
                 let execute = ExecuteOptions::default().with_cache_statement(false);
                 let warm = inner
-                    .execute_raw(&cx, sql, 0, &[], execute.clone(), None)
+                    .execute_raw(&cx, sql, 0, &[], execute, None)
                     .await
                     .unwrap();
                 for value in warm.implicit_resultsets.as_ref().unwrap() {
