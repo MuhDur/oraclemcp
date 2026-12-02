@@ -24,6 +24,7 @@ use oraclemcp_audit::HmacSha256Key;
 use oraclemcp_db::OracleBind;
 use oraclemcp_error::{ErrorClass, ErrorEnvelope};
 use oraclemcp_guard::{Classifier, OperatingLevel, named_bind_placeholders};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -34,7 +35,7 @@ type PackageGates = std::collections::BTreeMap<(String, String), std::sync::Arc<
 /// Service-wide run gates for signed tools, keyed by profile and registered name.
 #[derive(Clone, Debug, Default)]
 pub struct PackageRunRegistry {
-    gates: std::sync::Arc<std::sync::Mutex<PackageGates>>,
+    gates: std::sync::Arc<Mutex<PackageGates>>,
 }
 
 /// Serializes the final proof, wire call, and quarantine transition across sessions.
@@ -42,7 +43,7 @@ pub struct PackageRunRegistry {
 pub struct PackageRunGate {
     /// Hold from the first recheck until the candidate and cleanup have finished.
     pub run: asupersync::sync::Mutex<()>,
-    quarantine: std::sync::Mutex<Option<(u64, oraclemcp_error::CustomToolQuarantine)>>,
+    quarantine: Mutex<Option<(u64, oraclemcp_error::CustomToolQuarantine)>>,
 }
 
 impl PackageRunRegistry {
@@ -50,7 +51,6 @@ impl PackageRunRegistry {
     pub fn gate(&self, profile: &str, name: &str) -> std::sync::Arc<PackageRunGate> {
         self.gates
             .lock()
-            .expect("package gate registry")
             .entry((profile.to_owned(), name.to_owned()))
             .or_default()
             .clone()
@@ -60,20 +60,17 @@ impl PackageRunRegistry {
 impl PackageRunGate {
     /// A snapshot for listing and repeated refusals. The run lock serializes writers.
     pub fn quarantine(&self) -> Option<(u64, oraclemcp_error::CustomToolQuarantine)> {
-        *self.quarantine.lock().expect("package quarantine")
+        *self.quarantine.lock()
     }
 
     /// The first recheck failure remains authoritative until a new activation succeeds.
     pub fn refuse(&self, generation: u64, reason: oraclemcp_error::CustomToolQuarantine) {
-        self.quarantine
-            .lock()
-            .expect("package quarantine")
-            .get_or_insert((generation, reason));
+        self.quarantine.lock().get_or_insert((generation, reason));
     }
 
     /// Clear a tombstone only after a fresh proof in a newer operator generation.
     pub fn activated(&self, generation: u64) {
-        let mut state = self.quarantine.lock().expect("package quarantine");
+        let mut state = self.quarantine.lock();
         if state.is_some_and(|(blocked, _)| generation > blocked) {
             *state = None;
         }
