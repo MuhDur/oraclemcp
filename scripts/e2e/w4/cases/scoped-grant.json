@@ -86,5 +86,28 @@
       {"sql": "DROP TABLE ${owner}.T_GRANT_${run_id} PURGE"}
     ],
     "on_unsupported": {"error_class": "INVALID_ARGUMENTS"}
+  },
+  {
+    "case_id": "w4_request_grant_preview_missing_table",
+    "tool": "oracle_request_grant",
+    "level": "READ_ONLY",
+    "transports": ["stdio", "http"],
+    "requires": [],
+    "setup": [],
+    "call": {
+      "arguments": {"action": "preview", "target": {"owner": "W4_NO_SUCH_OWNER", "table": "W4_NO_SUCH_TABLE"},
+                    "verbs": ["UPDATE"], "columns": ["LABEL"],
+                    "predicate": [{"column": "ID", "op": "eq", "value": 1}],
+                    "max_rows_per_statement": 1, "max_statements": 1, "max_total_rows": 1, "ttl_seconds": 60},
+      "contract_baseline": {"action": "preview", "target": {"owner": "W4_NO_SUCH_OWNER", "table": "W4_NO_SUCH_TABLE"},
+                            "verbs": ["UPDATE"], "columns": ["LABEL"],
+                            "predicate": [{"column": "ID", "op": "eq", "value": 1}],
+                            "max_rows_per_statement": 1, "max_statements": 1, "max_total_rows": 1, "ttl_seconds": 60}
+    },
+    "expect": {"json_subset": {"error_class": "IMPACT_DECISIVE_UNAVAILABLE", "isError": true, "statement_outcome": "not_started",
+                               "impact_decisive": {"field": "scope_digest", "reason": "hard_parse_callbacks"}}},
+    "db_reread": [],
+    "audit_expect": [],
+    "on_unsupported": {"error_class": "INVALID_ARGUMENTS"}
   }
 ]
