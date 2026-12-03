@@ -279,7 +279,7 @@ pub(crate) fn run(robot_json: bool, args: DemoCliArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let report = run_with(&args, &DockerCli, &exe);
+    let report = run_with(&args, &DockerCli, &exe, &port_is_free);
     if robot_json {
         println!("{}", report.json(args.port));
     } else {
@@ -297,8 +297,14 @@ pub(crate) fn run(robot_json: bool, args: DemoCliArgs) -> ExitCode {
 }
 
 /// Plan, then (only with `--yes` and without `--dry-run`) start, seed, play
-/// the scripted session, and tear down.
-pub(crate) fn run_with(args: &DemoCliArgs, docker: &dyn Docker, exe: &Path) -> DemoReport {
+/// the scripted session, and tear down. `port_free` answers whether the host
+/// port can be bound; production passes [`port_is_free`].
+pub(crate) fn run_with(
+    args: &DemoCliArgs,
+    docker: &dyn Docker,
+    exe: &Path,
+    port_free: &dyn Fn(u16) -> bool,
+) -> DemoReport {
     let started = Instant::now();
     let deadline = started + Duration::from_secs(args.timeout_secs);
     let mut report = DemoReport {
@@ -361,7 +367,7 @@ pub(crate) fn run_with(args: &DemoCliArgs, docker: &dyn Docker, exe: &Path) -> D
             "stop and remove this run's container only"
         }
     ));
-    if !port_is_free(args.port) {
+    if !port_free(args.port) {
         let reason = format!(
             "port {} is in use on 127.0.0.1; pass --port <free port>",
             args.port
@@ -1065,12 +1071,13 @@ mod tests {
         }
     }
 
-    fn free_port() -> u16 {
-        std::net::TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+    /// Planning tests must not depend on which host ports other tests hold:
+    /// they use a fixed port and a probe that reports it free. The real
+    /// probe is exercised by `port_conflict_detected`.
+    const PLAN_PORT: u16 = 15210;
+
+    fn port_reported_free(_port: u16) -> bool {
+        true
     }
 
     fn args(yes: bool, dry_run: bool, port: u16) -> DemoCliArgs {
@@ -1086,8 +1093,13 @@ mod tests {
     #[test]
     fn dry_run_prints_plan_without_docker_calls() {
         let docker = MockDocker::read_only();
-        let port = free_port();
-        let report = run_with(&args(true, true, port), &docker, Path::new("/nonexistent"));
+        let port = PLAN_PORT;
+        let report = run_with(
+            &args(true, true, port),
+            &docker,
+            Path::new("/nonexistent"),
+            &port_reported_free,
+        );
         assert_eq!(report.outcome, Outcome::Planned);
         assert_eq!(report.teardown, Teardown::NotStarted);
         assert!(docker.mutations().is_empty(), "{:?}", docker.mutations());
@@ -1124,11 +1136,12 @@ mod tests {
                 panic!("no mutation without Docker: {args:?}")
             }
         }
-        let port = free_port();
+        let port = PLAN_PORT;
         let planned = run_with(
             &args(true, true, port),
             &NoDocker,
             Path::new("/nonexistent"),
+            &port_reported_free,
         );
         assert_eq!(planned.outcome, Outcome::Planned);
         assert!(
@@ -1141,6 +1154,7 @@ mod tests {
             &args(true, false, port),
             &NoDocker,
             Path::new("/nonexistent"),
+            &port_reported_free,
         );
         assert!(
             matches!(&started.outcome, Outcome::Refused(reason) if reason.contains("docker is not available")),
@@ -1153,9 +1167,10 @@ mod tests {
     fn no_yes_performs_no_mutation() {
         let docker = MockDocker::read_only();
         let report = run_with(
-            &args(false, false, free_port()),
+            &args(false, false, PLAN_PORT),
             &docker,
             Path::new("/nonexistent"),
+            &port_reported_free,
         );
         assert_eq!(report.outcome, Outcome::Planned);
         assert!(docker.mutations().is_empty());
@@ -1174,7 +1189,12 @@ mod tests {
         let port = occupied.local_addr().unwrap().port();
         let mut docker = MockDocker::read_only();
         docker.allow_mutation = true;
-        let report = run_with(&args(true, false, port), &docker, Path::new("/nonexistent"));
+        let report = run_with(
+            &args(true, false, port),
+            &docker,
+            Path::new("/nonexistent"),
+            &port_is_free,
+        );
         let Outcome::Refused(reason) = &report.outcome else {
             panic!("expected a port refusal, got {:?}", report.outcome);
         };
