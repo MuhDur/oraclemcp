@@ -1,0 +1,90 @@
+[
+  {
+    "case_id": "w4_request_grant_preview_apply_use_status_drop",
+    "tool": "oracle_request_grant",
+    "level": "READ_WRITE",
+    "profile_variant": "synthetic_owner_rw",
+    "transports": ["stdio", "http"],
+    "requires": [],
+    "setup_phase": "before_server",
+    "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.T_GRANT_${run_id}",
+    "setup": [
+      {"sql": "CREATE TABLE ${owner}.T_GRANT_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, LABEL VARCHAR2(40))"},
+      {"sql": "INSERT INTO ${owner}.T_GRANT_${run_id} (ID, TENANT_ID, LABEL) VALUES (1, 7, 'tenant7-a')"},
+      {"sql": "INSERT INTO ${owner}.T_GRANT_${run_id} (ID, TENANT_ID, LABEL) VALUES (2, 7, 'tenant7-b')"},
+      {"sql": "INSERT INTO ${owner}.T_GRANT_${run_id} (ID, TENANT_ID, LABEL) VALUES (3, 8, 'tenant8-outside')"}
+    ],
+    "steps": [
+      {
+        "tool": "oracle_request_grant",
+        "arguments": {"action": "preview", "target": {"owner": "${owner}", "table": "T_GRANT_${run_id}"},
+                      "verbs": ["UPDATE"], "columns": ["LABEL"],
+                      "predicate": [{"column": "TENANT_ID", "op": "eq", "value": 7}],
+                      "max_rows_per_statement": 2, "max_statements": 3, "max_total_rows": 5, "ttl_seconds": 300},
+        "expect": {"json_subset": {"action": "preview", "approval_mode": "self_confirmation", "changed": false,
+                                   "impact": {"rows": {"status": "estimated", "value": {"kind": "estimated", "value": 2}},
+                                              "locks": {"value": {"kind": "row_locks_on_use"}},
+                                              "reversibility": {"value": {"rollback_by_default": true, "commit_allowed": false}}}}},
+        "capture": {"confirm": "/confirm"}
+      },
+      {
+        "tool": "oracle_request_grant",
+        "arguments": {"action": "apply", "confirm": "${cap:confirm}"},
+        "expect": {"json_subset": {"action": "apply", "approval_mode": "self_confirmation",
+                                   "approved_by": "agent_self_confirmation", "changed": true, "ttl_seconds": 300,
+                                   "limits": {"max_rows_per_statement": 2, "max_statements": 3, "max_total_rows": 5}}},
+        "capture": {"grant": "/grant"}
+      },
+      {
+        "tool": "oracle_execute",
+        "arguments": {"sql": "UPDATE ${owner}.T_GRANT_${run_id} SET LABEL = 'w4-granted' WHERE ID >= 1",
+                      "scoped_grant": "${cap:grant}"},
+        "expect": {"json_subset": {"executed": true, "committed": false, "rolled_back": true, "rows_affected": 2}}
+      },
+      {
+        "db_reread": [
+          {"sql": "SELECT ID, TENANT_ID, LABEL FROM ${owner}.T_GRANT_${run_id} ORDER BY ID",
+           "rows": [[1, 7, "tenant7-a"], [2, 7, "tenant7-b"], [3, 8, "tenant8-outside"]]}
+        ]
+      },
+      {
+        "tool": "oracle_request_grant",
+        "arguments": {"action": "status"},
+        "expect": {"json_subset": {"action": "status", "approval_mode": "self_confirmation",
+                                   "grants": [{"state": "active", "remaining_rows": 3, "remaining_statements": 2}]}}
+      }
+    ],
+    "call": {
+      "arguments": {"action": "drop", "grant": "${cap:grant}"}
+    },
+    "expect": {"json_subset": {"action": "drop", "approval_mode": "self_confirmation", "changed": true, "revoked": true}},
+    "db_reread": [
+      {"sql": "SELECT ID, TENANT_ID, LABEL FROM ${owner}.T_GRANT_${run_id} ORDER BY ID",
+       "rows": [[1, 7, "tenant7-a"], [2, 7, "tenant7-b"], [3, 8, "tenant8-outside"]]}
+    ],
+    "audit_expect": [
+      {"tool": "scn_capability_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "FAILED",
+       "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE", "ora_code": 904}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING"},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1},
+      {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED",
+       "db_evidence": {"grant_request": {"action": "preview", "approval_mode": "self_confirmation"}}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING"},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1},
+      {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED",
+       "db_evidence": {"grant_request": {"action": "apply", "approval_mode": "self_confirmation"}}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING"},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1},
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "PENDING",
+       "db_evidence": {"grant_use": {"pre_count": 2, "reserved_rows": 2}}},
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "ROLLED_BACK", "rows_affected": 2,
+       "db_evidence": {"grant_use": {"pre_count": 2, "reserved_rows": 2, "rows_affected": 2}}},
+      {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED",
+       "db_evidence": {"grant_request": {"action": "drop", "approval_mode": "self_confirmation"}}}
+    ],
+    "cleanup": [
+      {"sql": "DROP TABLE ${owner}.T_GRANT_${run_id} PURGE"}
+    ],
+    "on_unsupported": {"error_class": "INVALID_ARGUMENTS"}
+  }
+]
