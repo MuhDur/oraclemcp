@@ -12299,7 +12299,7 @@ fn cumulative_query_cost_dispatcher(
 ) -> (OracleDispatcher, Arc<QueryCostGateState>, tempfile::TempDir) {
     let state = Arc::new(QueryCostGateState::new(root));
     let root = tempfile::tempdir().expect("temporary durable budget root");
-    let file_store = FileStore::open(root.path().join("state")).expect("open durable budget root");
+    let file_store = FileStore::open(root.path()).expect("open durable budget root");
     let owner = file_store
         .acquire_service_owner("cumulative-query-cost-test")
         .expect("acquire durable budget owner");
