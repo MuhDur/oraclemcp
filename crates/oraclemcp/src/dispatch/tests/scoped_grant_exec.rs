@@ -1678,3 +1678,87 @@ fn refused_grant_token_misuse_on_other_write_tools_is_audited_once() {
         }
     })
 }
+
+/// cwpir review: the execute_approved grant-token hook must not change how a
+/// guard refusal of a replayed preview is recorded. A replayed preview above
+/// the session level records the guard refusal of the previewed statement,
+/// exactly once. A grant reference offered as the token is refused as
+/// GRANT_TOKEN_KIND_MISMATCH before the replay is looked up (even when the
+/// same string were registered as a preview token), recorded exactly once
+/// with the statement-input descriptor and no token material.
+#[test]
+fn execute_approved_grant_token_keeps_guard_refusal_recording() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let previewed = "UPDATE APP.ORDERS SET STATUS = 'SHIPPED' WHERE TENANT_ID = 7";
+        for token in ["cwpir-preview-token-0001", "sgr1.cwpir-registered-replay"] {
+            let audit = AuditFile::new();
+            let calls = Arc::new(Calls::default());
+            let mut d = dispatcher(Box::new(Recording(calls.clone())), &audit);
+            let state = d.state.get_mut().unwrap();
+            assert!(
+                state.level.effective_level() < OperatingLevel::ReadWrite,
+                "the replay must sit above the session level"
+            );
+            state.execute_approved_tokens.insert(
+                token.into(),
+                ExecuteApprovedGrant {
+                    sql: previewed.into(),
+                    required_level: OperatingLevel::ReadWrite,
+                    active_profile: state.active_profile.clone(),
+                    expires_at: Instant::now() + Duration::from_secs(300),
+                },
+            );
+            let outcome = ToolDispatch::dispatch(
+                &d,
+                &cx,
+                DispatchContext::default(),
+                "execute_approved",
+                json!({ "token": token }),
+            )
+            .await;
+            let Outcome::Err(err) = outcome else {
+                panic!("{token}: the replay must be refused: {outcome:?}");
+            };
+            assert!(
+                calls.events.lock().unwrap().is_empty(),
+                "{token}: no database I/O"
+            );
+            if token.starts_with("sgr1.") {
+                assert_eq!(
+                    err.message,
+                    "GRANT_TOKEN_KIND_MISMATCH: scoped or session write authorization refused"
+                );
+                assert_single_blocked_grant_refusal(
+                    token,
+                    &audit,
+                    "execute_approved",
+                    &json!(["oraclemcp:statement-input:v1", "execute_approved", {}]).to_string(),
+                    token,
+                );
+            } else {
+                assert_eq!(err.error_class, ErrorClass::OperatingLevelTooLow, "{err:?}");
+                let log = std::fs::read_to_string(&audit.log).unwrap();
+                let records: Vec<oraclemcp_audit::AuditRecord> = log
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(records.len(), 1, "exactly one guard refusal: {log}");
+                let record = &records[0];
+                assert!(record.hash_is_valid());
+                assert_eq!(record.tool, "execute_approved");
+                assert_eq!(record.decision, AuditDecision::Blocked);
+                assert_eq!(
+                    serde_json::to_value(record).unwrap()["failure"]["error_class"],
+                    json!("OPERATING_LEVEL_TOO_LOW")
+                );
+                assert_eq!(
+                    record.sql_sha256,
+                    oraclemcp_audit::sha256_hex(previewed.as_bytes()),
+                    "the guard refusal binds the previewed statement"
+                );
+                assert!(!log.contains(token));
+            }
+        }
+    })
+}

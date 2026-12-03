@@ -7875,16 +7875,6 @@ impl OracleDispatcher {
                 wrapper.save_output.is_none() && is_grant_reference(wrapper.token.as_deref());
             let literal_sql = wrapper.sql.clone().filter(|sql| !sql.trim().is_empty());
             execute_approved_args(state, &session, wrapper).map_err(|error| {
-                if grant_as_token {
-                    let subject = audit_subject(context, &self.default_audit_subject);
-                    return write_not_started(audit_unobserved_write_auth_refusal(
-                        self.auditor.as_deref(),
-                        &subject,
-                        name,
-                        literal_sql.as_deref(),
-                        error,
-                    ));
-                }
                 if let Some(grant) = refusal_sql
                     && matches!(
                         error.error_class,
@@ -7898,6 +7888,18 @@ impl OracleDispatcher {
                         &json!({"sql":grant.sql}),
                         &Err(error.clone()),
                     );
+                } else if grant_as_token && !observer_audits_refusal(&error) {
+                    // Only what the guard-refusal branch above and the
+                    // post-dispatch observer leave unrecorded is recorded
+                    // here, so a guard refusal is never re-routed.
+                    let subject = audit_subject(context, &self.default_audit_subject);
+                    return write_not_started(audit_unobserved_write_auth_refusal(
+                        self.auditor.as_deref(),
+                        &subject,
+                        name,
+                        literal_sql.as_deref(),
+                        error,
+                    ));
                 }
                 write_not_started(error)
             })?
