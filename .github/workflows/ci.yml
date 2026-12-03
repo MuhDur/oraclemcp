@@ -1061,9 +1061,10 @@ jobs:
     name: Oracle FREE 23ai W4 build + manifest units
     needs: web-build
     runs-on: ubuntu-latest
-    # A cold release build alone takes ~18 min; with the manifest units a cold
-    # run exceeded 25 min, and a timed-out job never saves its cache, so every
-    # later run was cold too. Leave room for one cold run to finish and save.
+    # The cache often misses (its key changes with the runner's preinstalled
+    # rustc, and the repo cache is at its size limit). A cold run needs ~18 min
+    # of release build plus ~10 min of manifest units and offline cases, which
+    # exceeded 25 min; a cancelled job also saves no cache. Room for a cold run.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
