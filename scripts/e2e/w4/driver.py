@@ -392,12 +392,18 @@ def verify_finding_row_contains(reply, expected_row):
             "findings did not contain the expected row")
 
 
-def verify_audit(expected, records, verified, optional_prefix=None):
+def verify_audit(expected, records, verified, optional_prefix=None, session_scn_denial=None):
     require(verified, "audit chain verification failed")
-    return verify_audit_records(expected, records, optional_prefix)
+    return verify_audit_records(expected, records, optional_prefix, session_scn_denial)
 
 
-def verify_audit_records(expected, records, optional_prefix=None):
+def verify_audit_records(expected, records, optional_prefix=None, session_scn_denial=None):
+    """`session_scn_denial` is the last SCN probe audited before this slice.
+
+    A served session caches its SCN denial, so a later case on the same warm
+    session audits unbound count probes without repeating the denial. They are
+    accepted only against that earlier record's exact Oracle session and subject.
+    """
     if optional_prefix and records and records[0].get("tool") == optional_prefix["record"]["tool"]:
         require(deep_subset(optional_prefix["record"], records[0]),
                 "wrong optional audit prefix record")
@@ -408,7 +414,9 @@ def verify_audit_records(expected, records, optional_prefix=None):
         require(deep_subset(item, record),
                 f"wrong ordered audit record for {item.get('tool', 'unknown tool')}")
     if any(item.get("tool") == "impact_probe" for item in expected):
-        verify_impact_probe_audit(records)
+        first = next((record for record in records if record.get("tool") == "impact_probe"), None)
+        unbound = first is not None and "observed_scn" not in first
+        verify_impact_probe_audit(records, session_scn_denial if unbound else None)
     return records
 
 
@@ -608,6 +616,33 @@ def impact_probe_audit_selftest():
         changed[probe + 1]["verdict_certificate"]["observed_scn"] = "8"
         rejected(expected, changed, "different pair SCN with consistent terminal certificate")
         rejected(expected, records, "unverified chain", verified=False)
+    # A warm session audited its SCN denial in an earlier case; this slice's
+    # unbound count pair is valid only against that same session and subject.
+    certificate = {"level": "READ_ONLY", "verdict": "SAFE"}
+    cold = seal([{"tool": "scn_capability_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED",
+                  "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE",
+                                                   "ora_code": 904}},
+                 {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED",
+                  "outcome": "PENDING", "verdict_certificate": dict(certificate)},
+                 {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED",
+                  "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": dict(certificate)}])
+    denial, warm = cold[0], cold[1:]
+    expected = [{key: value for key, value in record.items() if key in ("tool", "decision", "outcome")}
+                for record in warm]
+    verify_audit(expected, warm, True, session_scn_denial=denial)
+    rejected(expected, warm, "unbound warm-session probes without the earlier denial")
+    for label, change in (
+            ("earlier denial from another Oracle session",
+             lambda record: record.update(db_evidence={"sid": "6", "serial_number": "9"})),
+            ("earlier denial from another subject", lambda record: record.update(subject={"stable_id": "other"})),
+            ("earlier SCN probe that succeeded", lambda record: record.update(outcome="SUCCEEDED"))):
+        other = clone(denial)
+        change(other)
+        try:
+            verify_audit(expected, warm, True, session_scn_denial=other)
+        except DriverError:
+            continue
+        raise DriverError(f"impact audit verifier accepted {label}")
     print(compact({"selftest": "impact_probe_exact_kind_order_chain_and_count", "verdict": "pass"}))
 
 
@@ -3517,11 +3552,15 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
                     and busy[0].get("outcome") == "FAILED", "queued read needs one exact blocked audit")
             row["queued_read"]["blocked_audits"] = len(busy)
         if case["audit_expect"]:
-            records = audit_records(audit_path)[before:]
+            everything = audit_records(audit_path)
+            records = everything[before:]
+            session_scn_denial = next((record for record in reversed(everything[:before])
+                                       if record.get("tool") == "scn_capability_probe"), None)
             verified = audit_verify(binary, audit_path, env)
             row["audit"] = scrub(records)
             row["audit_verified"] = verified
-            records = verify_audit(case["audit_expect"], records, verified, case.get("audit_optional_prefix"))
+            records = verify_audit(case["audit_expect"], records, verified, case.get("audit_optional_prefix"),
+                                   session_scn_denial)
             if case.get("view_proof_audit"):
                 row["view_proof_audit"] = verify_view_proof_audit(
                     connection, case["view_proof_audit"], records)
