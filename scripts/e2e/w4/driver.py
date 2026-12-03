@@ -4868,6 +4868,7 @@ def _run_lane(args, output):
                         # A cold client prevents a cached missing grant from entering a positive
                         # case and keeps the dependency deadline off a previously busy lane.
                         case_env = client_env
+                        case_audit = audit_path
                         timeout_case = case["case_id"] == DEPENDENCY_TIMEOUT_CASE
                         if timeout_case:
                             config_path = work / f"{transport}-dependency-deadline.toml"
@@ -4876,6 +4877,8 @@ def _run_lane(args, output):
                             # Its own state home: a different config must not attach to the lane broker.
                             case_env = {**client_env, "ORACLEMCP_CONFIG": str(config_path),
                                         "XDG_STATE_HOME": str(work / f"{transport}-dependency-deadline-state")}
+                            # Its audit lives in that state home; the case checks and verifies it there.
+                            case_audit = Path(case_env["XDG_STATE_HOME"]) / "oraclemcp/audit/audit.jsonl"
                         isolated = case.get("flashback_grant_owner") is True or timeout_case
                         if isolated:
                             client = fresh_client(client, case_env)
@@ -4902,7 +4905,7 @@ def _run_lane(args, output):
                             elevate(client, case["level"])
                             current_level = case["level"]
                         row = run_case(client, case, transport, args.lane, capabilities, connection,
-                                       barriers, binary, audit_path, case_env,
+                                       barriers, binary, case_audit, case_env,
                                        discovered.get(case["tool"]), timeout_calibrations=timeout_calibrations)
                     if case.get("flashback_grant_owner"):
                         row["flashback_grant"] = {"scope": "case", "revoked": True}
@@ -4918,6 +4921,9 @@ def _run_lane(args, output):
                         client = fresh_client(client, client_env)
                         current_profile = args.lane
                         current_level = "READ_ONLY"
+                        if timeout_case:
+                            require(audit_verify(binary, case_audit, case_env),
+                                    f"{transport}: dependency-deadline audit chain verification failed")
                     if "steps" in case or "alias_proof" in case:
                         # Steps may elevate, expire or drop the session level on
                         # their own; re-establish the tracked READ_ONLY baseline.
