@@ -1386,6 +1386,11 @@ class StdioClient:
             command,
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, bufsize=1)
+        # The broker appends this session's terminal lane_lifecycle record to the
+        # client's own audit ledger after the proxy process has already exited.
+        self.audit_path = (Path(env["XDG_STATE_HOME"]) / "oraclemcp/audit/audit.jsonl"
+                           if env and env.get("XDG_STATE_HOME") else None)
+        self.closed_at_audit = None
         self.lines = queue.Queue()
         self.stderr_tail = collections.deque(maxlen=20)
         self.notifications = []
@@ -1474,12 +1479,44 @@ class StdioClient:
 
     def close(self):
         if self.process.poll() is None:
+            if self.audit_path is not None and self.closed_at_audit is None:
+                self.closed_at_audit = len(audit_records(self.audit_path))
             self.process.stdin.close()
             try:
                 self.process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 self.process.terminate()
                 self.process.wait(timeout=10)
+
+    def await_lifecycle(self, timeout=30, interval=0.05):
+        """Block until the broker has audited this closed session's lane close.
+
+        The proxy exits before the broker's per-session close appends its
+        `lane_lifecycle` (`server_shutdown`) record. Without this barrier the
+        record lands in whichever case takes its audit offset next. Closes are
+        sequential and every earlier close was awaited, so the first such record
+        after this client's close offset is this session's.
+        """
+        if self.closed_at_audit is None:
+            return None
+        deadline = time.monotonic() + timeout
+        while True:
+            for record in audit_records(self.audit_path)[self.closed_at_audit:]:
+                if (record.get("tool") == "lane_lifecycle"
+                        and record.get("cancel", {}).get("reason") == "server_shutdown"):
+                    self.closed_at_audit = None
+                    return record
+            require(time.monotonic() < deadline,
+                    f"closed stdio session wrote no lane_lifecycle record within {timeout}s "
+                    f"(audit offset {self.closed_at_audit}); stderr={list(self.stderr_tail)}")
+            time.sleep(interval)
+
+
+def retire_client(client):
+    """Close a client and wait until its session's close is fully audited."""
+    client.close()
+    if isinstance(client, StdioClient):
+        client.await_lifecycle()
 
 
 class HttpClient:
@@ -2964,8 +3001,14 @@ def preview_rate_probe(client, binary, env, transport, lane):
             "native_reads": 2, "sibling_allowed": True,
             "same_server_http_sessions": transport == "http", "reconnected_during_burst": False}
     finally:
+        in_flight = sys.exc_info()[1] is not None
         for fresh in reversed(owned_clients):
-            fresh.close()
+            try:
+                retire_client(fresh)
+            except DriverError:
+                # Keep the probe's own failure; this case is already red.
+                if not in_flight:
+                    raise
         for session in reversed(owned_http_sessions):
             status, _, _ = client._request("DELETE", "/mcp", None, session_id=session)
             require(status in {200, 202, 204}, "rate fixture HTTP session cleanup failed")
@@ -4902,7 +4945,7 @@ def _run_lane(args, output):
                         selected = {manifest["source_ids"][case_id] for case_id in manifest["shards"][shard]}
                         cases = [case for case in cases if case["case_id"] in selected]
                 def fresh_client(previous, env):
-                    previous.close()
+                    retire_client(previous)
                     new = (StdioClient(binary, args.lane, env) if transport == "stdio"
                            else HttpClient(binary, args.lane, env, port, secret, audience,
                                            streaming=needs_streaming))
@@ -6338,8 +6381,108 @@ def current_row_lock_wait_selftest():
                     "the marked SQL should still be active after its row wait ends")
 
 
+def late_lifecycle_selftest():
+    """pe8dy: a retired stdio session's lane_lifecycle record must not enter the next slice."""
+    lifecycle = {"tool": "lane_lifecycle", "decision": "ALLOWED", "outcome": "ROLLED_BACK",
+                 "cancel": {"kind": "Shutdown", "reason": "server_shutdown"},
+                 "subject": {"stable_id": "uid:1:session:previous"}}
+    level = {"tool": "oracle_set_session_level", "decision": "STEP_UP_REQUIRED", "outcome": "SUCCEEDED",
+             "subject": {"stable_id": "uid:1:session:current"}}
+
+    class Stdin:
+        def __init__(self, process):
+            self.process = process
+
+        def close(self):
+            self.process.exited = True
+            self.process.broker.start()
+
+    class Process:
+        """The proxy exits at once; the broker audits the lane close afterwards."""
+
+        def __init__(self, audit, released):
+            self.exited = False
+            self.stdin = Stdin(self)
+
+            def broker():
+                released.wait(timeout=0.2)
+                with audit.open("a") as ledger:
+                    ledger.write(compact(lifecycle) + "\n")
+            self.broker = threading.Thread(target=broker, daemon=True)
+
+        def poll(self):
+            return 0 if self.exited else None
+
+        def wait(self, timeout=None):
+            return 0
+
+    def client(audit, released):
+        fake = StdioClient.__new__(StdioClient)
+        fake.process = Process(audit, released)
+        fake.audit_path = audit
+        fake.closed_at_audit = None
+        fake.stderr_tail = collections.deque(maxlen=20)
+        return fake
+
+    def next_case(audit, released):
+        before = len(audit_records(audit))
+        released.set()
+        return before
+
+    with tempfile.TemporaryDirectory() as raw:
+        # Reproduction: a bare close lets the record land after the next offset.
+        audit = Path(raw) / "race.jsonl"
+        audit.write_text("")
+        released = threading.Event()
+        racing = client(audit, released)
+        racing.close()
+        before = next_case(audit, released)
+        racing.process.broker.join(timeout=5)
+        with audit.open("a") as ledger:
+            ledger.write(compact(level) + "\n")
+        try:
+            verify_audit_records([level], audit_records(audit)[before:])
+        except DriverError as exc:
+            require("audit record count differs: expected 1, observed 2" in str(exc),
+                    "late lifecycle reproduction failed for the wrong reason")
+        else:
+            raise DriverError("late lifecycle reproduction did not reach the next slice")
+
+        # Fix: retiring the client waits for its own lifecycle record.
+        audit = Path(raw) / "fixed.jsonl"
+        audit.write_text("")
+        released = threading.Event()
+        retired = client(audit, released)
+        retire_client(retired)
+        before = next_case(audit, released)
+        retired.process.broker.join(timeout=5)
+        with audit.open("a") as ledger:
+            ledger.write(compact(level) + "\n")
+        verify_audit_records([level], audit_records(audit)[before:])
+        require(audit_records(audit)[:before] == [lifecycle],
+                "retired session's lifecycle record must precede the next offset")
+
+        # The barrier fails loudly instead of proceeding when no record arrives.
+        silent = client(Path(raw) / "silent.jsonl", threading.Event())
+        silent.process.broker = threading.Thread(target=lambda: None)
+        silent.close()
+        try:
+            silent.await_lifecycle(timeout=0.2)
+        except DriverError as exc:
+            require("wrote no lane_lifecycle record" in str(exc), "wrong missing-lifecycle failure")
+        else:
+            raise DriverError("missing lifecycle record was not reported")
+
+        # A client that was never closed while alive (killed) has nothing to await.
+        killed = client(Path(raw) / "killed.jsonl", threading.Event())
+        killed.process.exited = True
+        killed.close()
+        require(killed.await_lifecycle(timeout=0.2) is None, "killed client must not wait")
+
+
 def selftest():
     impact.selftest()
+    late_lifecycle_selftest()
     custom_tools.differential_selftest(sys.modules[__name__])
     current_row_lock_wait_selftest()
     preview_rate_selftest()
