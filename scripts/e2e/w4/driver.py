@@ -1314,9 +1314,89 @@ def contract_baselines(cases):
     return result
 
 
+# The server's per-lane preview budget (default 30/min) is product
+# behaviour; a whole shard on one lane legitimately exceeds it. Ordinary
+# calls wait out the served hint like a well-behaved client, bounded so a
+# budget that never refills still surfaces as the refusal. The rate probe
+# opts out (`honor_preview_rate = False`) and must see the raw refusal.
+PREVIEW_RATE_MESSAGE = "preview rate exceeded for this lane"
+PREVIEW_RATE_RETRIES = 3
+PREVIEW_RATE_WAIT_CAP_MS = 10_000
+
+
+def preview_rate_retry_after(reply):
+    """`retry_after_ms` of a served per-lane preview-budget refusal, else None."""
+    if not isinstance(reply, dict):
+        return None
+    if "error" in reply:
+        error = reply["error"]
+        structured = error.get("data") if isinstance(error, dict) else None
+    else:
+        result = reply.get("result")
+        if not isinstance(result, dict) or result.get("isError") is not True:
+            return None
+        structured = result.get("structuredContent")
+    if not isinstance(structured, dict):
+        return None
+    message = structured.get("message")
+    retry = structured.get("retry_after_ms")
+    if (structured.get("error_class") == "RATE_LIMITED"
+            and structured.get("statement_outcome") == "not_started"
+            and isinstance(message, str) and message.startswith(PREVIEW_RATE_MESSAGE)
+            and type(retry) is int and 0 < retry <= PREVIEW_RATE_WAIT_CAP_MS):
+        return retry
+    return None
+
+
+def call_honoring_preview_rate(send, sleep=time.sleep):
+    waited = 0
+    for attempt in range(PREVIEW_RATE_RETRIES + 1):
+        reply = send()
+        delay = preview_rate_retry_after(reply)
+        if (delay is None or attempt == PREVIEW_RATE_RETRIES
+                or waited + delay > PREVIEW_RATE_WAIT_CAP_MS):
+            return reply
+        print(f"w4: preview budget refused; waiting retry_after_ms={delay}", file=sys.stderr)
+        sleep(delay / 1000)
+        waited += delay
+    raise AssertionError("unreachable")
+
+
+def preview_rate_retry_selftest():
+    refusal = {"jsonrpc": "2.0", "id": 1, "result": {"isError": True, "structuredContent": {
+        "error_class": "RATE_LIMITED", "message": PREVIEW_RATE_MESSAGE + "; retry after the supplied delay",
+        "retry_after_ms": 1500, "statement_outcome": "not_started"}}}
+    ok = {"jsonrpc": "2.0", "id": 2, "result": {"structuredContent": {"confirmation": {"confirm": "t"}}}}
+
+    def scripted(replies):
+        sent, slept = [], []
+        def send():
+            sent.append(1)
+            return replies[len(sent) - 1]
+        return send, sent, slept
+
+    send, sent, slept = scripted([refusal, ok])
+    require(call_honoring_preview_rate(send, slept.append) is ok and slept == [1.5],
+            "one served preview refusal must be waited out and retried once")
+    send, sent, slept = scripted([refusal] * 10)
+    require(call_honoring_preview_rate(send, slept.append) is refusal
+            and len(sent) == PREVIEW_RATE_RETRIES + 1 and sum(slept) <= PREVIEW_RATE_WAIT_CAP_MS / 1000,
+            "a budget that never refills must surface its refusal after bounded retries")
+    for changed in ({"error_class": "SESSION_BUSY"}, {"message": "request rate exceeded"},
+                    {"retry_after_ms": 0}, {"retry_after_ms": True},
+                    {"retry_after_ms": PREVIEW_RATE_WAIT_CAP_MS + 1}, {"statement_outcome": "committed"}):
+        other = {**refusal, "result": {**refusal["result"], "structuredContent": {
+            **refusal["result"]["structuredContent"], **changed}}}
+        send, sent, slept = scripted([other, ok])
+        require(call_honoring_preview_rate(send, slept.append) is other and not slept,
+                f"only a served preview-budget refusal may be retried: {changed}")
+    print(compact({"selftest": "preview_rate_bounded_client_retry", "verdict": "pass"}))
+
+
 class StdioClient:
     def __init__(self, binary, profile, env, observe=None):
         self.observe = observe
+        self.honor_preview_rate = True
         command = [str(binary), "serve", "--allow-no-auth"]
         if profile is not None:
             command.extend(["--profile", profile])
@@ -1347,8 +1427,12 @@ class StdioClient:
             self.stderr_tail.append(line.rstrip())
 
     def rpc(self, method, params=None, raw_arguments=None):
-        request_id = self.send_request(method, params, raw_arguments)
-        return self.receive_reply(request_id, method)
+        def send():
+            request_id = self.send_request(method, params, raw_arguments)
+            return self.receive_reply(request_id, method)
+        if method == "tools/call" and self.honor_preview_rate:
+            return call_honoring_preview_rate(send)
+        return send()
 
     def send_request(self, method, params=None, raw_arguments=None):
         self.next_id += 1
@@ -1423,6 +1507,7 @@ class StdioClient:
 class HttpClient:
     def __init__(self, binary, profile, env, port, secret, audience, streaming=False, observe=None):
         self.observe = observe
+        self.honor_preview_rate = True
         self.port, self.secret, self.audience = port, secret, audience
         self.session_id = None
         self.next_id = 0
@@ -1504,6 +1589,13 @@ class HttpClient:
             connection.close()
 
     def rpc(self, method, params=None, raw_arguments=None):
+        def send():
+            return self._rpc_once(method, params, raw_arguments)
+        if method == "tools/call" and self.honor_preview_rate:
+            return call_honoring_preview_rate(send)
+        return send()
+
+    def _rpc_once(self, method, params, raw_arguments):
         self.next_id += 1
         if raw_arguments is None:
             request = {"jsonrpc": "2.0", "id": self.next_id, "method": method}
@@ -2850,6 +2942,8 @@ def preview_rate_probe(client, binary, env, transport, lane):
                 require(switched.get("isError") is not True, "rate fixture profile switch failed")
             else:
                 fresh = StdioClient(binary, profile, env)
+                # The probe must observe the raw 31st refusal, never a retry.
+                fresh.honor_preview_rate = False
                 owned_clients.append(fresh)
                 initialize(fresh)
                 rpc = fresh.rpc
@@ -6257,6 +6351,7 @@ def selftest():
     custom_tools.differential_selftest(sys.modules[__name__])
     current_row_lock_wait_selftest()
     preview_rate_selftest()
+    preview_rate_retry_selftest()
     ci_verdict_selftest()
     alias_and_refusal_verifiers_selftest()
     timeout_budget_selftest()
