@@ -4,6 +4,7 @@
     "tool": "oracle_request_grant",
     "level": "READ_WRITE",
     "profile_variant": "synthetic_owner_rw",
+    "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
     "setup_phase": "before_server",
@@ -63,8 +64,6 @@
        "rows": [[1, 7, "tenant7-a"], [2, 7, "tenant7-b"], [3, 8, "tenant8-outside"]]}
     ],
     "audit_expect": [
-      {"tool": "scn_capability_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "FAILED",
-       "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE", "ora_code": 904}},
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING"},
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1},
       {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED",
@@ -115,6 +114,7 @@
     "tool": "oracle_request_grant",
     "level": "READ_WRITE",
     "profile_variant": "synthetic_owner_rw",
+    "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
     "setup_phase": "before_server",
@@ -143,7 +143,6 @@
       {"sql": "SELECT COUNT(*) FROM V$SQL WHERE PARSING_SCHEMA_NAME = '${owner}' AND COMMAND_TYPE IN (2, 6, 7, 189) AND INSTR(UPPER(SQL_TEXT), 'GO_ISU_${run_id}') > 0", "rows": [[1]]}
     ],
     "audit_expect": [
-      {"tool": "scn_capability_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE", "ora_code": 904}},
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "preview", "approval_mode": "self_confirmation"}}},
@@ -166,6 +165,7 @@
     "tool": "oracle_execute",
     "level": "READ_WRITE",
     "profile_variant": "synthetic_owner_rw",
+    "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
     "setup_phase": "before_server",
@@ -210,6 +210,7 @@
     "tool": "oracle_execute",
     "level": "READ_WRITE",
     "profile_variant": "synthetic_owner_rw",
+    "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
     "setup_phase": "before_server",
@@ -223,8 +224,8 @@
     ],
     "steps": [
       {"tool": "oracle_set_session_level", "arguments": {"action": "drop"}, "expect": {"json_subset": {"session": {"current_level": "READ_ONLY"}}}},
-      {"tool": "oracle_request_grant", "arguments": {"action": "preview", "target": {"owner": "${owner}", "table": "GO_SPC_${run_id}"}, "verbs": ["UPDATE"], "columns": ["STATUS", "TENANT_ID"], "predicate": [{"column": "TENANT_ID", "op": "eq", "value": 7}], "max_rows_per_statement": 5, "max_statements": 3, "max_total_rows": 10, "ttl_seconds": 300}, "expect": {"json_subset": {"error_class": "POLICY_DENIED", "isError": true}}},
       {"tool": "oracle_request_grant", "arguments": {"action": "preview", "target": {"owner": "${owner}", "table": "GO_SPC_${run_id}"}, "verbs": ["UPDATE"], "columns": ["STATUS"], "predicate": [{"column": "TENANT_ID", "op": "eq", "value": 7}], "max_rows_per_statement": 5, "max_statements": 3, "max_total_rows": 10, "ttl_seconds": 300}, "expect": {"json_subset": {"action": "preview", "approval_mode": "self_confirmation", "changed": false, "impact": {"rows": {"status": "estimated", "value": {"kind": "estimated", "value": 3}}}}}, "capture": {"confirm": "/confirm"}},
+      {"tool": "oracle_request_grant", "arguments": {"action": "preview", "target": {"owner": "${owner}", "table": "GO_SPC_${run_id}"}, "verbs": ["UPDATE"], "columns": ["STATUS", "TENANT_ID"], "predicate": [{"column": "TENANT_ID", "op": "eq", "value": 7}], "max_rows_per_statement": 5, "max_statements": 3, "max_total_rows": 10, "ttl_seconds": 300}, "expect": {"json_subset": {"error_class": "POLICY_DENIED", "isError": true, "message": "GRANT_SET_PREDICATE_COLUMN"}}},
       {"tool": "oracle_request_grant", "arguments": {"action": "apply", "confirm": "${cap:confirm}"}, "expect": {"json_subset": {"action": "apply", "approval_mode": "self_confirmation", "approved_by": "agent_self_confirmation", "changed": true, "ttl_seconds": 300, "limits": {"max_rows_per_statement": 5, "max_statements": 3, "max_total_rows": 10}}}, "capture": {"grant": "/grant"}}
     ],
     "call": {
@@ -237,10 +238,10 @@
       {"sql": "SELECT COUNT(*) FROM V$SQL WHERE PARSING_SCHEMA_NAME = '${owner}' AND COMMAND_TYPE IN (2, 6, 7, 189) AND INSTR(UPPER(SQL_TEXT), 'GO_SPC_${run_id}') > 0", "rows": [[0]]}
     ],
     "audit_expect": [
-      {"tool": "oracle_request_grant", "danger_level": "REFUSED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "POLICY_DENIED"}},
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "preview", "approval_mode": "self_confirmation"}}},
+      {"tool": "oracle_request_grant", "danger_level": "REFUSED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "POLICY_DENIED"}},
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "apply", "approval_mode": "self_confirmation"}}},
@@ -256,6 +257,7 @@
     "tool": "oracle_execute",
     "level": "READ_WRITE",
     "profile_variant": "synthetic_owner_rw",
+    "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
     "setup_phase": "before_server",
@@ -300,6 +302,7 @@
     "tool": "oracle_execute",
     "level": "READ_WRITE",
     "profile_variant": "synthetic_owner_rw",
+    "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
     "setup_phase": "before_server",
@@ -344,6 +347,7 @@
     "tool": "oracle_execute",
     "level": "READ_WRITE",
     "profile_variant": "synthetic_owner_rw",
+    "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
     "setup_phase": "before_server",
@@ -388,6 +392,7 @@
     "tool": "oracle_execute",
     "level": "READ_WRITE",
     "profile_variant": "synthetic_owner_rw",
+    "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
     "setup_phase": "before_server",
@@ -436,6 +441,7 @@
     "tool": "oracle_execute",
     "level": "READ_WRITE",
     "profile_variant": "synthetic_owner_rw",
+    "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
     "setup_phase": "before_server",
@@ -489,6 +495,7 @@
     "tool": "oracle_execute",
     "level": "READ_WRITE",
     "profile_variant": "synthetic_owner_rw",
+    "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
     "setup_phase": "before_server",

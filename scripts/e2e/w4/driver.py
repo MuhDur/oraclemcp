@@ -403,10 +403,12 @@ def verify_audit_records(expected, records, optional_prefix=None, session_scn_de
     A served session caches its SCN denial, so a later case on the same warm
     session audits unbound count probes without repeating the denial. They are
     accepted only against that earlier record's exact Oracle session and subject.
+    A consumed cold-session prefix is the in-slice denial and binds them instead.
     """
     if optional_prefix and records and records[0].get("tool") == optional_prefix["record"]["tool"]:
         require(deep_subset(optional_prefix["record"], records[0]),
                 "wrong optional audit prefix record")
+        session_scn_denial = records[0]
         records = records[1:]
     require(len(expected) == len(records),
             f"audit record count differs: expected {len(expected)}, observed {len(records)}")
@@ -643,6 +645,25 @@ def impact_probe_audit_selftest():
         except DriverError:
             continue
         raise DriverError(f"impact audit verifier accepted {label}")
+    # The same exact expectation holds cold (declared prefix consumed and bound
+    # in-slice) and warm (bound to the session's earlier denial).
+    prefix = {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED",
+                         "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}},
+              "max_count": 1, "reason": "unit cold session"}
+    verify_audit(expected, cold, True, prefix)
+    verify_audit(expected, warm, True, prefix, session_scn_denial=denial)
+    rejected(expected, cold, "cold denial without the declared prefix")
+    for label, records, earlier in (
+            ("warm probes without any denial", warm, None),
+            ("cold prefix from another Oracle session",
+             [{**cold[0], "db_evidence": {"sid": "6", "serial_number": "9"}}, *warm], None),
+            ("cold prefix without its ORA-00904 evidence",
+             [{**cold[0], "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, *warm], None)):
+        try:
+            verify_audit(expected, records, True, prefix, session_scn_denial=earlier)
+        except DriverError:
+            continue
+        raise DriverError(f"impact audit verifier accepted {label}")
     print(compact({"selftest": "impact_probe_exact_kind_order_chain_and_count", "verdict": "pass"}))
 
 
@@ -870,6 +891,12 @@ def validate_case(case, filename):
                                 "w4_query_issue35_user_sequences"}
             and case.get("profile_variant") == "synthetic_owner"
             and case["tool"] == "oracle_query" and case.get("view_proof_audit"))
+        # W13 grant previews and uses count rows on the run-owned owner session;
+        # its first count audits the session's SCN denial only when it is cold.
+        prefix_consumer = prefix_consumer or (
+            case["case_id"].startswith("w4_request_grant_")
+            and case.get("profile_variant") == "synthetic_owner_rw"
+            and any(item.get("tool") == "impact_probe" for item in case["audit_expect"]))
         require(prefix_consumer
                 and isinstance(prefix, dict) and set(prefix) == {"record", "max_count", "reason"}
                 and type(prefix["max_count"]) is int and prefix["max_count"] == 1
