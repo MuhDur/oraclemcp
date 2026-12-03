@@ -6631,6 +6631,50 @@ fn escalation_error_to_envelope(e: EscalationError) -> ErrorEnvelope {
     }
 }
 
+/// Outcome of per-lane preview admission, carried to the tool handler.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PreviewAdmission {
+    /// Not a preview, or the lane bucket was charged.
+    Settled,
+    /// An elevation preview to `target` was above the effective ceiling at
+    /// admission and was not charged; the handler charges it if the ceiling
+    /// no longer blocks it under the handler's lock.
+    CeilingDeferred { target: OperatingLevel },
+}
+
+/// Enforce the lane-generation fence on the per-lane preview bucket and,
+/// when `charge` is set, take one preview token (RATE_LIMITED when empty).
+fn charge_preview_bucket(
+    state: &mut DispatcherState,
+    context: DispatchContext<'_>,
+    charge: bool,
+) -> Result<(), ErrorEnvelope> {
+    let rate = state.profile_classifier.preview_policy().rate_per_minute;
+    let lane = context.lane_id().unwrap_or("process").to_owned();
+    let generation = context.lane_generation().unwrap_or(0);
+    let now = Instant::now();
+    let (seen_generation, bucket) = state
+        .preview_buckets
+        .entry(lane)
+        .or_insert_with(|| (generation, impact_grants::PreviewBucket::new(rate, now)));
+    if generation < *seen_generation {
+        return Err(ErrorEnvelope::new(
+            ErrorClass::LeaseRequired,
+            "preview belongs to a retired lane generation",
+        )
+        .with_statement_outcome(StatementOutcome::NotStarted));
+    }
+    if generation != *seen_generation {
+        *seen_generation = generation;
+        *bucket = impact_grants::PreviewBucket::new(rate, now);
+    }
+    if charge {
+        bucket.take_at(rate, now)
+    } else {
+        Ok(())
+    }
+}
+
 fn scoped_session_level(
     session: &SessionLevelState,
     context: DispatchContext<'_>,
@@ -13877,9 +13921,10 @@ impl OracleDispatcher {
         context: DispatchContext<'_>,
         name: &str,
         args: &Value,
-    ) -> Result<(), ErrorEnvelope> {
+    ) -> Result<PreviewAdmission, ErrorEnvelope> {
         use oraclemcp_core::tools::ApprovalAction;
         let tool = canonical_tool_name(name);
+        let mut session_level_target = None;
         let static_preview = if tool == "oracle_preview_dml" || tool == "oracle_preview_sql" {
             Some(true)
         } else if tool == "oracle_change_request" {
@@ -13900,6 +13945,14 @@ impl OracleDispatcher {
                 ) => Some(args.get("execute").and_then(Value::as_bool) != Some(true)),
                 Some(ApprovalAction::SetSessionLevel) => {
                     let parsed: SetSessionLevelArgs = parse_args(name, args.clone())?;
+                    session_level_target = if name == "enable_writes" {
+                        Some(OperatingLevel::ReadWrite)
+                    } else {
+                        parsed
+                            .level
+                            .as_deref()
+                            .and_then(|raw| parse_session_level(name, raw).ok())
+                    };
                     Some(normalized_session_level_action(name, &parsed) == "preview")
                 }
                 Some(_) => Some(false),
@@ -13910,7 +13963,7 @@ impl OracleDispatcher {
             }
         };
         if static_preview == Some(false) {
-            return Ok(());
+            return Ok(PreviewAdmission::Settled);
         }
         validate_declared_args(name, args)?;
         validate_json_array_arguments(name, args)?;
@@ -13950,28 +14003,23 @@ impl OracleDispatcher {
                 })
         });
         if !preview {
-            return Ok(());
+            return Ok(PreviewAdmission::Settled);
         }
-        let rate = state.profile_classifier.preview_policy().rate_per_minute;
-        let lane = context.lane_id().unwrap_or("process").to_owned();
-        let generation = context.lane_generation().unwrap_or(0);
-        let now = Instant::now();
-        let (seen_generation, bucket) = state
-            .preview_buckets
-            .entry(lane)
-            .or_insert_with(|| (generation, impact_grants::PreviewBucket::new(rate, now)));
-        if generation < *seen_generation {
-            return Err(ErrorEnvelope::new(
-                ErrorClass::LeaseRequired,
-                "preview belongs to a retired lane generation",
-            )
-            .with_statement_outcome(StatementOutcome::NotStarted));
+        // klec6: an elevation preview above the effective (profile/OAuth)
+        // ceiling can never succeed; the handler answers it with the precise
+        // `exceeds_ceiling` gate and mints no confirmation. Charging it would
+        // let a budget-exhausted lane hide that non-retryable answer behind a
+        // retryable RATE_LIMITED. The lane-generation check still runs, and
+        // the handler re-evaluates the ceiling under its own lock and charges
+        // the lane if the ceiling was raised in between.
+        if let Some(target) = session_level_target
+            && target > scoped_session_level(&state.level, context).effective_ceiling()
+        {
+            charge_preview_bucket(&mut state, context, false)?;
+            return Ok(PreviewAdmission::CeilingDeferred { target });
         }
-        if generation != *seen_generation {
-            *seen_generation = generation;
-            *bucket = impact_grants::PreviewBucket::new(rate, now);
-        }
-        bucket.take_at(rate, now)
+        charge_preview_bucket(&mut state, context, true)?;
+        Ok(PreviewAdmission::Settled)
     }
 
     async fn dispatch_with_normalized_args(
@@ -13982,7 +14030,7 @@ impl OracleDispatcher {
         args: Value,
         refusal_recorded: &std::cell::Cell<bool>,
     ) -> Result<Value, ErrorEnvelope> {
-        self.admit_preview(cx, context, name, &args).await?;
+        let preview_admission = self.admit_preview(cx, context, name, &args).await?;
         let canonical_name = canonical_tool_name(name);
         let preview_sql = args
             .get("sql")
@@ -14021,6 +14069,7 @@ impl OracleDispatcher {
             name,
             args,
             refusal_recorded,
+            preview_admission,
         ))
         .await
         {
@@ -14042,6 +14091,7 @@ impl OracleDispatcher {
                         name,
                         retry_args,
                         refusal_recorded,
+                        preview_admission,
                     ))
                     .await
                     {
@@ -14159,6 +14209,7 @@ impl OracleDispatcher {
         name: &str,
         args: Value,
         refusal_recorded: &std::cell::Cell<bool>,
+        preview_admission: PreviewAdmission,
     ) -> Result<Value, ErrorEnvelope> {
         // Reject schema-forbidden keys before connection metadata, audit, or
         // any generated SQL can observe an ambiguously shaped request.
@@ -14747,6 +14798,15 @@ impl OracleDispatcher {
         }
         if tool == "oracle_set_session_level" {
             let a: SetSessionLevelArgs = parse_args(name, args)?;
+            // klec6: admission skipped the preview charge because the target
+            // was above the ceiling then. If a concurrent profile switch has
+            // since raised the ceiling, this preview can now proceed and must
+            // pay for it before anything is evaluated or minted.
+            if let PreviewAdmission::CeilingDeferred { target } = preview_admission
+                && target <= scoped_level.effective_ceiling()
+            {
+                charge_preview_bucket(&mut state, context, true)?;
+            }
             let active_profile = state.active_profile.clone();
             let grant_binding = grant_binding_for_context(&state, context);
             let before = state.level.effective_level();

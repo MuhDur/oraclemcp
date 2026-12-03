@@ -12299,7 +12299,7 @@ fn cumulative_query_cost_dispatcher(
 ) -> (OracleDispatcher, Arc<QueryCostGateState>, tempfile::TempDir) {
     let state = Arc::new(QueryCostGateState::new(root));
     let root = tempfile::tempdir().expect("temporary durable budget root");
-    let file_store = FileStore::open(root.path()).expect("open durable budget root");
+    let file_store = FileStore::open(root.path().join("state")).expect("open durable budget root");
     let owner = file_store
         .acquire_service_owner("cumulative-query-cost-test")
         .expect("acquire durable budget owner");
@@ -13805,6 +13805,7 @@ fn edition_preflight_cancellation_while_waiting_for_state_stays_timeout() {
             "oracle_query",
             json!({"sql":"SELECT 1 FROM dual"}),
             &recorded,
+            PreviewAdmission::Settled,
         ));
         std::future::poll_fn(|task| {
             assert!(
@@ -21179,6 +21180,96 @@ mod preview_policy {
                 .error_class,
             ErrorClass::LeaseRequired
         );
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn preview_rate_limit_ceiling_blocked_elevation_answers_ceiling_not_rate_limited() {
+        // klec6: an exhausted lane must still get the precise, non-retryable
+        // ceiling answer for an elevation that can never succeed, without
+        // spending budget, while every preview that could proceed stays
+        // rate-limited.
+        let (dispatcher, calls) = configured(
+            false,
+            1,
+            SessionLevelState::new(OperatingLevel::ReadWrite, false),
+            false,
+        );
+        preview_level(&dispatcher, "capped", 1).unwrap();
+        assert_eq!(
+            preview_level(&dispatcher, "capped", 1)
+                .unwrap_err()
+                .error_class,
+            ErrorClass::RateLimited
+        );
+        let before = calls.load(Ordering::SeqCst);
+        for level in ["DDL", "ADMIN"] {
+            let blocked = dispatcher
+                .dispatch_with_context(
+                    "oracle_set_session_level",
+                    json!({"level":level,"ttl_seconds":60}),
+                    DispatchContext::default().with_lane_identity("capped", 1),
+                )
+                .unwrap();
+            assert_eq!(blocked["gate"]["decision"], "blocked", "{blocked}");
+            assert_eq!(blocked["gate"]["reason"]["type"], "exceeds_ceiling");
+            assert!(blocked["confirmation"].is_null(), "{blocked}");
+            assert_eq!(blocked["session"]["max_level"], "READ_WRITE");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+        let error = preview_level(&dispatcher, "capped", 1).unwrap_err();
+        assert_eq!(error.error_class, ErrorClass::RateLimited);
+        assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+        // The generation fence still applies to the uncharged refusal.
+        preview_level(&dispatcher, "capped", 2).unwrap();
+        assert_eq!(
+            dispatcher
+                .dispatch_with_context(
+                    "oracle_set_session_level",
+                    json!({"level":"DDL","ttl_seconds":60}),
+                    DispatchContext::default().with_lane_identity("capped", 1),
+                )
+                .unwrap_err()
+                .error_class,
+            ErrorClass::LeaseRequired
+        );
+    }
+
+    #[test]
+    fn preview_rate_limit_deferred_ceiling_charge_applies_when_ceiling_was_raised() {
+        // klec6: admission skipped the charge because the target was above
+        // the ceiling then; a profile switch raised it before the handler ran.
+        // The handler must charge (and refuse an exhausted lane) before it
+        // evaluates or mints anything.
+        let (dispatcher, calls) = configured(
+            false,
+            1,
+            SessionLevelState::new(OperatingLevel::Admin, false),
+            false,
+        );
+        preview_level(&dispatcher, "raced", 1).unwrap();
+        let before = calls.load(Ordering::SeqCst);
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let error = runtime
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                let recorded = std::cell::Cell::new(false);
+                dispatcher
+                    .dispatch_with_cx_inner_core(
+                        &cx,
+                        DispatchContext::default().with_lane_identity("raced", 1),
+                        "oracle_set_session_level",
+                        json!({"level":"DDL","ttl_seconds":60}),
+                        &recorded,
+                        PreviewAdmission::CeilingDeferred {
+                            target: OperatingLevel::Ddl,
+                        },
+                    )
+                    .await
+            })
+            .unwrap_err();
+        assert_eq!(error.error_class, ErrorClass::RateLimited, "{error:?}");
+        assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
         assert_eq!(calls.load(Ordering::SeqCst), before);
     }
 
