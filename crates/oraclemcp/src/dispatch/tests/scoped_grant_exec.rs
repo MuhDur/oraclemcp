@@ -1359,3 +1359,110 @@ fn grant_exec_live_refusal_names_the_specific_reason() {
         });
     });
 }
+
+/// wypfp: a malformed `sgr1.` reference, a non-grant token passed as
+/// `scoped_grant`, and a grant reference passed as `confirm` are each refused
+/// before any database I/O and leave exactly one BLOCKED audit record that
+/// carries the statement digest and the typed class but no token material.
+#[test]
+fn refused_grant_token_kinds_are_audited_without_token_material() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let sql = "UPDATE APP.ORDERS SET STATUS = 'SHIPPED' WHERE TENANT_ID = 7";
+        for (case, field, kind, code) in [
+            ("malformed", "scoped_grant", "malformed", "GRANT_MISMATCH"),
+            (
+                "confirm_as_grant",
+                "scoped_grant",
+                "confirm",
+                "GRANT_TOKEN_KIND_MISMATCH",
+            ),
+            (
+                "grant_as_confirm",
+                "confirm",
+                "grant",
+                "GRANT_TOKEN_KIND_MISMATCH",
+            ),
+        ] {
+            let audit = AuditFile::new();
+            let calls = Arc::new(Calls::default());
+            let d = dispatcher(Box::new(Recording(calls.clone())), &audit);
+            let token = {
+                let state = d.state.lock(&cx).await.unwrap();
+                let binding = grant_binding_for_context(&state, DispatchContext::default());
+                let grant = reference(
+                    &state,
+                    scoped(
+                        binding,
+                        fake_target(),
+                        ClosureFingerprints::new(),
+                        LastDdlTime::new("2026-01-01T00:00:00").unwrap(),
+                        false,
+                        tenant_predicate(),
+                    ),
+                )
+                .1;
+                match kind {
+                    "malformed" => "sgr1.wypfp-not-a-grant-reference".to_owned(),
+                    "confirm" => "exg1.wypfp-preview-confirm-token-material".to_owned(),
+                    _ => grant,
+                }
+            };
+            let mut args = json!({ "sql": sql });
+            args[field] = token.clone().into();
+            let err = call(&cx, &d, args).await.unwrap_err();
+            assert_eq!(
+                err.error_class,
+                ErrorClass::InvalidArguments,
+                "{case}: {err:?}"
+            );
+            assert_eq!(
+                err.message,
+                format!("{code}: scoped or session write authorization refused"),
+                "{case}"
+            );
+            assert_eq!(
+                err.statement_outcome,
+                Some(StatementOutcome::NotStarted),
+                "{case}"
+            );
+            assert!(
+                calls.events.lock().unwrap().is_empty(),
+                "{case}: no database I/O"
+            );
+
+            let log = std::fs::read_to_string(&audit.log).unwrap();
+            let records: Vec<oraclemcp_audit::AuditRecord> = log
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(records.len(), 1, "{case}: exactly one audit record: {log}");
+            let record = &records[0];
+            assert!(record.hash_is_valid(), "{case}");
+            assert_eq!(record.tool, "oracle_execute", "{case}");
+            assert_eq!(record.danger_level, "REFUSED", "{case}");
+            assert_eq!(record.decision, AuditDecision::Blocked, "{case}");
+            assert_eq!(record.outcome, AuditOutcome::Failed, "{case}");
+            assert!(record.db_evidence.is_none(), "{case}");
+            let json = serde_json::to_value(record).unwrap();
+            assert_eq!(
+                json["failure"],
+                json!({ "error_class": "INVALID_ARGUMENTS" }),
+                "{case}"
+            );
+            assert_eq!(
+                record.sql_sha256,
+                oraclemcp_audit::sha256_hex(sql.as_bytes()),
+                "{case}: the record binds the refused statement"
+            );
+            for part in
+                std::iter::once(token.as_str()).chain(token.split('.').filter(|p| p.len() > 4))
+            {
+                assert!(
+                    !log.contains(part),
+                    "{case}: token material {part:?} reached the audit log"
+                );
+            }
+        }
+    })
+}

@@ -647,6 +647,128 @@ pub struct OracleDispatcher {
     edition_creation_reservations: Arc<SyncMutex<HashSet<String>>>,
 }
 
+/// Error classes the post-dispatch refusal observer records in the signed
+/// audit chain. Write-authorization refusals outside this set are recorded at
+/// their source by [`audit_unobserved_write_auth_refusal`], so each refused
+/// privileged attempt is recorded exactly once.
+fn observer_audits_refusal(envelope: &ErrorEnvelope) -> bool {
+    matches!(
+        envelope.error_class,
+        ErrorClass::ForbiddenStatement
+            | ErrorClass::OperatingLevelTooLow
+            | ErrorClass::PolicyDenied
+    )
+}
+
+fn refusal_submitted_sql(args: &Value) -> Option<&str> {
+    ["sql", "source_code", "ddl"]
+        .iter()
+        .find_map(|key| args.get(*key).and_then(Value::as_str))
+}
+
+/// Append one signed BLOCKED/REFUSED record for a refused request. Only the
+/// statement (or a tagged descriptor of structured statement inputs) and the
+/// typed failure cause enter the chain: never bind values, parser messages or
+/// token material. A sink failure never replaces the refusal.
+fn append_signed_refusal(
+    auditor: &Auditor,
+    subject: &AuditSubject,
+    tool: &str,
+    args: &Value,
+    envelope: &ErrorEnvelope,
+) {
+    // Structured SQL operations (compile, patch, edition/level actions)
+    // have no literal SQL argument. Fingerprint their statement inputs in
+    // a stable, tagged representation. Authentication and bind material
+    // are deliberately excluded, even from the fingerprint.
+    let descriptor;
+    let sql = if let Some(sql) = refusal_submitted_sql(args) {
+        sql
+    } else {
+        let fields: std::collections::BTreeMap<_, _> = [
+            "owner",
+            "schema",
+            "name",
+            "object_name",
+            "object_type",
+            "old_text",
+            "search_text",
+            "new_text",
+            "replacement",
+            "edition",
+            "level",
+            "action",
+            "plscope",
+            "warnings",
+            "historical",
+            "sql_id",
+            "top_n",
+            "max_points",
+            "allow_plan_table_write",
+        ]
+        .iter()
+        .filter_map(|key| args.get(*key).map(|value| (*key, value)))
+        .collect();
+        descriptor = json!(["oraclemcp:statement-input:v1", tool, fields]).to_string();
+        &descriptor
+    };
+    // Persist only typed causes; parser messages and bind values must never
+    // enter the signed chain.
+    let mut draft = audit_draft(
+        AuditEntryCtx {
+            auditor: Some(auditor),
+            subject,
+            db_evidence: None,
+            impact: None,
+        },
+        tool,
+        sql,
+        "REFUSED",
+        None,
+        AuditOutcome::Failed,
+    );
+    draft.decision = AuditDecision::Blocked;
+    let appended = audit_failure_cause(envelope).and_then(|cause| {
+        auditor
+            .append_correlated_with_observed_scn_and_verdict_certificate_and_failure(
+                &draft,
+                audit_timestamp(),
+                true,
+                None,
+                None,
+                None,
+                cause,
+            )
+            .map_err(audit_error_to_envelope)
+    });
+    if appended.is_err() {
+        // A failed sink cannot change the guard's verdict or cause the
+        // statement to execute. The Auditor poisons further appends.
+        tracing::error!("failed to append signed refusal; original request remains refused");
+    }
+}
+
+/// wypfp: a malformed scoped-grant reference, a non-grant token supplied as
+/// `scoped_grant`, or a grant reference supplied as `confirm` is refused as
+/// INVALID_ARGUMENTS, a class the post-dispatch observer does not record.
+/// Record it here as BLOCKED so every refused privileged attempt is
+/// auditable. Only the statement and the typed class enter the chain, never
+/// the submitted token. The refusal itself is returned unchanged.
+fn audit_unobserved_write_auth_refusal(
+    auditor: Option<&Auditor>,
+    subject: &AuditSubject,
+    tool: &str,
+    sql: &str,
+    refusal: ErrorEnvelope,
+) -> ErrorEnvelope {
+    if let Some(auditor) = auditor
+        && !observer_audits_refusal(&refusal)
+    {
+        append_signed_refusal(auditor, subject, tool, &json!({ "sql": sql }), &refusal);
+    }
+    refusal
+}
+
 impl OracleDispatcher {
     /// Persist a redacted refusal after the guard or an explicit policy has
     /// rejected a request. This observer deliberately ignores persistence
@@ -661,12 +783,7 @@ impl OracleDispatcher {
         let Err(envelope) = result else {
             return;
         };
-        if !matches!(
-            envelope.error_class,
-            ErrorClass::ForbiddenStatement
-                | ErrorClass::OperatingLevelTooLow
-                | ErrorClass::PolicyDenied
-        ) {
+        if !observer_audits_refusal(envelope) {
             return;
         }
         if envelope.error_class == ErrorClass::PolicyDenied {
@@ -674,83 +791,10 @@ impl OracleDispatcher {
         } else {
             emit_lease_event("guard.refused", "classifier_or_level_refusal");
         }
-        let submitted_sql = ["sql", "source_code", "ddl"]
-            .iter()
-            .find_map(|key| args.get(*key).and_then(Value::as_str));
-        // Structured SQL operations (compile, patch, edition/level actions)
-        // have no literal SQL argument. Fingerprint their statement inputs in
-        // a stable, tagged representation. Authentication and bind material
-        // are deliberately excluded, even from the fingerprint.
-        let descriptor;
-        let sql = if let Some(sql) = submitted_sql {
-            sql
-        } else {
-            let fields: std::collections::BTreeMap<_, _> = [
-                "owner",
-                "schema",
-                "name",
-                "object_name",
-                "object_type",
-                "old_text",
-                "search_text",
-                "new_text",
-                "replacement",
-                "edition",
-                "level",
-                "action",
-                "plscope",
-                "warnings",
-                "historical",
-                "sql_id",
-                "top_n",
-                "max_points",
-                "allow_plan_table_write",
-            ]
-            .iter()
-            .filter_map(|key| args.get(*key).map(|value| (*key, value)))
-            .collect();
-            descriptor = json!(["oraclemcp:statement-input:v1", tool, fields]).to_string();
-            &descriptor
-        };
-        // Accepted calls return above: no hashing, audit I/O, or database
-        // evidence probe is added to the read path. Persist only typed causes;
-        // parser messages and bind values must never enter the signed chain.
+        let submitted_sql = refusal_submitted_sql(args);
         if let Some(auditor) = &self.auditor {
             let subject = audit_subject(context, &self.default_audit_subject);
-            let mut draft = audit_draft(
-                AuditEntryCtx {
-                    auditor: Some(auditor),
-                    subject: &subject,
-                    db_evidence: None,
-                    impact: None,
-                },
-                tool,
-                sql,
-                "REFUSED",
-                None,
-                AuditOutcome::Failed,
-            );
-            draft.decision = AuditDecision::Blocked;
-            let appended = audit_failure_cause(envelope).and_then(|cause| {
-                auditor
-                    .append_correlated_with_observed_scn_and_verdict_certificate_and_failure(
-                        &draft,
-                        audit_timestamp(),
-                        true,
-                        None,
-                        None,
-                        None,
-                        cause,
-                    )
-                    .map_err(audit_error_to_envelope)
-            });
-            if appended.is_err() {
-                // A failed sink cannot change the guard's verdict or cause the
-                // statement to execute. The Auditor poisons further appends.
-                tracing::error!(
-                    "failed to append signed refusal; original request remains refused"
-                );
-            }
+            append_signed_refusal(auditor, &subject, tool, args, envelope);
         }
         // A policy refusal is not a SQL-classifier counterexample. Keep it in
         // the signed audit without contaminating the opt-in guard corpus.
@@ -7869,6 +7913,16 @@ impl OracleDispatcher {
                 return Err(profile_draining_error(profile));
             }
         }
+        // wypfp: the scoped-grant reference is resolved and a grant reference
+        // passed as `confirm` is refused here, before any Attempt exists.
+        // Record such a refusal (a malformed reference, a non-grant token as
+        // `scoped_grant`, a grant as `confirm`) instead of letting it vanish.
+        let grant_authorization = tool == "oracle_execute"
+            && (request.scoped_grant.is_some()
+                || request
+                    .confirm
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("sgr1.")));
         let approval = preflight_execute_confirmation(
             state,
             context,
@@ -7877,7 +7931,20 @@ impl OracleDispatcher {
             self.sql_policy()?.as_ref(),
             route,
         )
-        .map_err(write_not_started)?;
+        .map_err(|error| {
+            let error = write_not_started(error);
+            if !grant_authorization {
+                return error;
+            }
+            let subject = audit_subject(context, &self.default_audit_subject);
+            audit_unobserved_write_auth_refusal(
+                self.auditor.as_deref(),
+                &subject,
+                name,
+                &request.sql,
+                error,
+            )
+        })?;
         if request.scoped_grant.is_none() {
             impact::preflight_count_predicate(&request.sql)?;
         }
