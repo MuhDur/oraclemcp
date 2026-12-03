@@ -965,6 +965,93 @@ fn custom_tool_ddl_without_commit_refuses_before_preview_token_or_io() {
         }));
 }
 
+/// cwpir: a grant reference passed as a package call's confirmation token is
+/// refused before any database I/O and leaves exactly one BLOCKED record that
+/// binds the wrapper statement and the typed class but no token material.
+#[test]
+fn package_call_grant_as_confirm_is_audited_without_token_material() {
+    use oraclemcp_audit::{FileAuditSink, SigningKey};
+    asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(Box::pin(async {
+            let cx = Cx::current().unwrap();
+            let token = format!("sgr1.sgrant-cwpir-0.{}", "c".repeat(64));
+            for key in ["confirm", "token", "confirmation_token"] {
+                let dir = tempfile::tempdir().unwrap();
+                let audit_dir = dir.path().join("audit");
+                #[cfg(windows)]
+                oraclemcp_audit::create_windows_private_audit_directory(&audit_dir)
+                    .expect("create private audit directory");
+                #[cfg(not(windows))]
+                std::fs::create_dir(&audit_dir).expect("create audit directory");
+                let log = audit_dir.join("audit.jsonl");
+                let auditor = Arc::new(Auditor::new(
+                    Box::new(FileAuditSink::open(&log).unwrap()),
+                    SigningKey::new("cwpir", vec![5; 32]).unwrap(),
+                ));
+                let mut level = SessionLevelState::new(OperatingLevel::ReadWrite, false);
+                level.set_current_level(OperatingLevel::ReadWrite).unwrap();
+                let dispatcher = OracleDispatcher::new_with_profile_level(
+                    Box::new(CaptureCatalog {
+                        capture_at: None,
+                        reads: AtomicUsize::new(0),
+                    }),
+                    None,
+                    level,
+                )
+                .with_auditor(auditor);
+                let state = dispatcher.state.lock(&cx).await.unwrap();
+                let binding = grant_binding_for_context(&state, DispatchContext::default());
+                let subject = process_audit_subject();
+                let plan = plan();
+                let mut request = json!({"x":41});
+                request[key] = json!(token);
+                let ctx = package_guard_test_context(&dispatcher, &state, &cx, &binding, &subject);
+                let error = dispatcher
+                    .execute_package_call(ctx, &plan, &request, None, &Default::default())
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    error,
+                    write_auth_error(WriteAuthRefusal::GrantTokenKindMismatch),
+                    "{key}"
+                );
+                let text = std::fs::read_to_string(&log).unwrap();
+                let records: Vec<oraclemcp_audit::AuditRecord> = text
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(records.len(), 1, "{key}: exactly one audit record: {text}");
+                let record = &records[0];
+                assert!(record.hash_is_valid(), "{key}");
+                assert_eq!(record.tool, plan.signed.definition().name, "{key}");
+                assert_eq!(record.danger_level, "REFUSED", "{key}");
+                assert_eq!(record.decision, AuditDecision::Blocked, "{key}");
+                assert_eq!(record.outcome, AuditOutcome::Failed, "{key}");
+                assert!(record.db_evidence.is_none(), "{key}");
+                assert_eq!(
+                    serde_json::to_value(record).unwrap()["failure"],
+                    json!({ "error_class": "INVALID_ARGUMENTS" }),
+                    "{key}"
+                );
+                assert_eq!(
+                    record.sql_sha256,
+                    oraclemcp_audit::sha256_hex(plan.wrapper.sql.as_bytes()),
+                    "{key}: the record binds the wrapper statement"
+                );
+                for part in std::iter::once(token.as_str())
+                    .chain(token.split('.').filter(|part| part.len() > 4))
+                {
+                    assert!(
+                        !text.contains(part),
+                        "{key}: token material {part:?} reached the audit log"
+                    );
+                }
+            }
+        }));
+}
+
 struct ExactPackageWire {
     expected_sql: String,
     calls: Arc<AtomicUsize>,

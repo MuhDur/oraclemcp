@@ -1466,3 +1466,215 @@ fn refused_grant_token_kinds_are_audited_without_token_material() {
         }
     })
 }
+
+/// Assert the signed log holds exactly one BLOCKED refusal record for `tool`
+/// binding `statement` with the typed INVALID_ARGUMENTS class, and that no
+/// part of `token` reached it.
+fn assert_single_blocked_grant_refusal(
+    case: &str,
+    audit: &AuditFile,
+    tool: &str,
+    statement: &str,
+    token: &str,
+) {
+    let log = std::fs::read_to_string(&audit.log).unwrap();
+    let records: Vec<oraclemcp_audit::AuditRecord> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 1, "{case}: exactly one audit record: {log}");
+    let record = &records[0];
+    assert!(record.hash_is_valid(), "{case}");
+    assert_eq!(record.tool, tool, "{case}");
+    assert_eq!(record.danger_level, "REFUSED", "{case}");
+    assert_eq!(record.decision, AuditDecision::Blocked, "{case}");
+    assert_eq!(record.outcome, AuditOutcome::Failed, "{case}");
+    assert!(record.db_evidence.is_none(), "{case}");
+    assert_eq!(
+        serde_json::to_value(record).unwrap()["failure"],
+        json!({ "error_class": "INVALID_ARGUMENTS" }),
+        "{case}"
+    );
+    assert_eq!(
+        record.sql_sha256,
+        oraclemcp_audit::sha256_hex(statement.as_bytes()),
+        "{case}: the record binds the refused statement"
+    );
+    for part in std::iter::once(token).chain(token.split('.').filter(|p| p.len() > 4)) {
+        assert!(
+            !log.contains(part),
+            "{case}: token material {part:?} reached the audit log"
+        );
+    }
+}
+
+/// cwpir: the grant-token misuse wypfp audited on oracle_execute is refused
+/// the same way on execute_approved, deploy_ddl, oracle_create_or_replace,
+/// custom inline-SQL write tools and oracle_preview_dml. Each refusal keeps
+/// its class, message and not_started outcome, performs no database I/O and
+/// leaves exactly one BLOCKED record (through the full dispatch path, so the
+/// post-dispatch observer cannot add a second one) without token material.
+#[test]
+fn refused_grant_token_misuse_on_other_write_tools_is_audited_once() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let sql = "UPDATE APP.ORDERS SET STATUS = 'SHIPPED' WHERE TENANT_ID = 7";
+        let ddl = "CREATE TABLE APP.CWPIR_T (ID NUMBER)";
+        let source = "CREATE OR REPLACE PROCEDURE APP.CWPIR_P AS BEGIN NULL; END;";
+        let custom_sql = "UPDATE app.orders SET status = 'SHIPPED' WHERE id = :id";
+        let replay_descriptor =
+            json!(["oraclemcp:statement-input:v1", "execute_approved", {}]).to_string();
+        let malformed = "sgr1.cwpir-not-a-grant-reference";
+        let confirm = "exg1.cwpir-preview-confirm-token-material";
+        // (case, tool, args with GRANT standing for a real grant reference,
+        //  statement the record binds, refusal code)
+        let cases: Vec<(&str, &str, Value, &str, &str)> = vec![
+            (
+                "approved_grant_as_token_with_sql",
+                "execute_approved",
+                json!({ "sql": sql, "token": "GRANT" }),
+                sql,
+                "GRANT_TOKEN_KIND_MISMATCH",
+            ),
+            (
+                "approved_grant_as_token_replay",
+                "execute_approved",
+                json!({ "token": "GRANT" }),
+                &replay_descriptor,
+                "GRANT_TOKEN_KIND_MISMATCH",
+            ),
+            (
+                "approved_malformed_scoped_grant",
+                "execute_approved",
+                json!({ "sql": sql, "scoped_grant": malformed }),
+                sql,
+                "GRANT_MISMATCH",
+            ),
+            (
+                "approved_confirm_as_scoped_grant",
+                "execute_approved",
+                json!({ "sql": sql, "scoped_grant": confirm }),
+                sql,
+                "GRANT_TOKEN_KIND_MISMATCH",
+            ),
+            (
+                "deploy_ddl_grant_as_confirm",
+                "deploy_ddl",
+                json!({ "ddl": ddl, "execute": true, "confirm": "GRANT" }),
+                ddl,
+                "GRANT_TOKEN_KIND_MISMATCH",
+            ),
+            (
+                "create_or_replace_grant_as_confirm",
+                "oracle_create_or_replace",
+                json!({ "source_code": source, "execute": true, "confirm": "GRANT" }),
+                source,
+                "GRANT_TOKEN_KIND_MISMATCH",
+            ),
+            (
+                "custom_write_grant_as_confirm",
+                "app_ship_order",
+                json!({ "id": 7, "confirm": "GRANT" }),
+                custom_sql,
+                "GRANT_TOKEN_KIND_MISMATCH",
+            ),
+            (
+                "preview_dml_scoped_grant",
+                "oracle_preview_dml",
+                json!({ "sql": sql, "scoped_grant": "GRANT" }),
+                sql,
+                "GRANT_MISMATCH",
+            ),
+        ];
+        let definitions = oraclemcp_core::parse_tools_file(&format!(
+            r#"
+            [[tool]]
+            name = "app_ship_order"
+            description = "Synthetic custom write"
+            sql = "{custom_sql}"
+
+            [[tool.params]]
+            name = "id"
+            type = "integer"
+            required = true
+            description = "Order id"
+            "#
+        ))
+        .unwrap();
+        for (case, tool, mut args, statement, code) in cases {
+            let audit = AuditFile::new();
+            let calls = Arc::new(Calls::default());
+            let mut d = dispatcher(Box::new(Recording(calls.clone())), &audit);
+            let loaded = oraclemcp_core::load_tools(
+                &definitions,
+                &DEFAULT_CLASSIFIER,
+                OperatingLevel::ReadWrite,
+            )
+            .unwrap();
+            d.state.get_mut().unwrap().custom_catalog =
+                ActiveCustomCatalog::new(1, CustomToolCatalog::new(loaded));
+            if tool == "oracle_preview_dml" {
+                // Below READ_WRITE the dry run answers not_applicable before
+                // it looks at the grant; elevate so the grant is examined.
+                d.state
+                    .get_mut()
+                    .unwrap()
+                    .level
+                    .set_current_level(OperatingLevel::ReadWrite)
+                    .unwrap();
+            }
+            let grant = {
+                let state = d.state.lock(&cx).await.unwrap();
+                let binding = grant_binding_for_context(&state, DispatchContext::default());
+                reference(
+                    &state,
+                    scoped(
+                        binding,
+                        fake_target(),
+                        ClosureFingerprints::new(),
+                        LastDdlTime::new("2026-01-01T00:00:00").unwrap(),
+                        false,
+                        tenant_predicate(),
+                    ),
+                )
+                .1
+            };
+            let mut token = String::new();
+            for field in ["token", "confirm", "scoped_grant"] {
+                if let Some(value) = args.get(field).and_then(Value::as_str) {
+                    token = if value == "GRANT" {
+                        grant.clone()
+                    } else {
+                        value.to_owned()
+                    };
+                    args[field] = token.clone().into();
+                }
+            }
+            let outcome =
+                ToolDispatch::dispatch(&d, &cx, DispatchContext::default(), tool, args).await;
+            let Outcome::Err(err) = outcome else {
+                panic!("{case}: grant-token misuse must be refused: {outcome:?}");
+            };
+            assert_eq!(
+                err.error_class,
+                ErrorClass::InvalidArguments,
+                "{case}: {err:?}"
+            );
+            assert_eq!(
+                err.message,
+                format!("{code}: scoped or session write authorization refused"),
+                "{case}"
+            );
+            assert_eq!(
+                err.statement_outcome,
+                Some(StatementOutcome::NotStarted),
+                "{case}"
+            );
+            assert!(
+                calls.events.lock().unwrap().is_empty(),
+                "{case}: no database I/O"
+            );
+            assert_single_blocked_grant_refusal(case, &audit, tool, statement, &token);
+        }
+    })
+}

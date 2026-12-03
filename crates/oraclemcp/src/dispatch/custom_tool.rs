@@ -1112,7 +1112,24 @@ impl OracleDispatcher {
             return Err(quarantined(detail));
         }
         let generation = profile.map_or(0, ProfileGenerationLease::generation);
-        let parsed = package_call_args(plan, args)?;
+        // cwpir: a grant reference passed as the confirmation token is
+        // refused before any database I/O. Record it; only the wrapper
+        // statement and the typed class enter the chain.
+        let grant_as_confirm = ["confirm", "token", "confirmation_token"]
+            .iter()
+            .any(|field| is_grant_reference(args.get(*field).and_then(Value::as_str)));
+        let parsed = package_call_args(plan, args).map_err(|error| {
+            if !grant_as_confirm {
+                return error;
+            }
+            audit_unobserved_write_auth_refusal(
+                ctx.audit.auditor,
+                ctx.audit.subject,
+                &plan.signed.definition().name,
+                Some(&plan.wrapper.sql),
+                error,
+            )
+        })?;
         if let Some(profile) = profile
             && profile.is_draining()
         {

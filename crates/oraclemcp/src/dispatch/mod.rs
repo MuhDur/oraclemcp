@@ -754,19 +754,32 @@ fn append_signed_refusal(
 /// Record it here as BLOCKED so every refused privileged attempt is
 /// auditable. Only the statement and the typed class enter the chain, never
 /// the submitted token. The refusal itself is returned unchanged.
+///
+/// cwpir: every write tool that refuses grant-token misuse before an Attempt
+/// exists (oracle_execute, execute_approved, deploy_ddl,
+/// oracle_create_or_replace, custom write tools, oracle_preview_dml) records
+/// through here. Without a literal statement (execute_approved replaying a
+/// token) the tagged statement-input descriptor stands in for it.
 fn audit_unobserved_write_auth_refusal(
     auditor: Option<&Auditor>,
     subject: &AuditSubject,
     tool: &str,
-    sql: &str,
+    sql: Option<&str>,
     refusal: ErrorEnvelope,
 ) -> ErrorEnvelope {
     if let Some(auditor) = auditor
         && !observer_audits_refusal(&refusal)
     {
-        append_signed_refusal(auditor, subject, tool, &json!({ "sql": sql }), &refusal);
+        let inputs = sql.map_or_else(|| json!({}), |sql| json!({ "sql": sql }));
+        append_signed_refusal(auditor, subject, tool, &inputs, &refusal);
     }
     refusal
+}
+
+/// A grant reference (`sgr1.`) offered where a preview confirmation token is
+/// expected. Such a request is refused as GRANT_TOKEN_KIND_MISMATCH.
+fn is_grant_reference(token: Option<&str>) -> bool {
+    token.is_some_and(|token| token.starts_with("sgr1."))
 }
 
 impl OracleDispatcher {
@@ -7855,7 +7868,23 @@ impl OracleDispatcher {
                         .and_then(|token| state.execute_approved_tokens.get(token))
                 })
                 .flatten();
+            // cwpir: a grant reference passed as the execute_approved token is
+            // refused before any request exists; record it at its source.
+            // `save_output` is refused first, as a plain argument error.
+            let grant_as_token =
+                wrapper.save_output.is_none() && is_grant_reference(wrapper.token.as_deref());
+            let literal_sql = wrapper.sql.clone().filter(|sql| !sql.trim().is_empty());
             execute_approved_args(state, &session, wrapper).map_err(|error| {
+                if grant_as_token {
+                    let subject = audit_subject(context, &self.default_audit_subject);
+                    return write_not_started(audit_unobserved_write_auth_refusal(
+                        self.auditor.as_deref(),
+                        &subject,
+                        name,
+                        literal_sql.as_deref(),
+                        error,
+                    ));
+                }
                 if let Some(grant) = refusal_sql
                     && matches!(
                         error.error_class,
@@ -7913,16 +7942,15 @@ impl OracleDispatcher {
                 return Err(profile_draining_error(profile));
             }
         }
-        // wypfp: the scoped-grant reference is resolved and a grant reference
-        // passed as `confirm` is refused here, before any Attempt exists.
-        // Record such a refusal (a malformed reference, a non-grant token as
+        // wypfp/cwpir: the scoped-grant reference is resolved and a grant
+        // reference passed as `confirm` is refused here, before any Attempt
+        // exists, for every write tool routed through this preflight
+        // (oracle_execute, execute_approved, deploy_ddl,
+        // oracle_create_or_replace, custom inline-SQL write tools). Record
+        // such a refusal (a malformed reference, a non-grant token as
         // `scoped_grant`, a grant as `confirm`) instead of letting it vanish.
-        let grant_authorization = tool == "oracle_execute"
-            && (request.scoped_grant.is_some()
-                || request
-                    .confirm
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with("sgr1.")));
+        let grant_authorization =
+            request.scoped_grant.is_some() || is_grant_reference(request.confirm.as_deref());
         let approval = preflight_execute_confirmation(
             state,
             context,
@@ -7941,7 +7969,7 @@ impl OracleDispatcher {
                 self.auditor.as_deref(),
                 &subject,
                 name,
-                &request.sql,
+                Some(&request.sql),
                 error,
             )
         })?;
@@ -9696,7 +9724,15 @@ async fn preview_dml_inner(
         }));
     }
     if args.scoped_grant.is_some() {
-        return Err(write_auth_error(WriteAuthRefusal::GrantMismatch));
+        // cwpir: a dry run takes no scoped grant. Record the refused grant
+        // use; only the statement and the typed class enter the chain.
+        return Err(audit_unobserved_write_auth_refusal(
+            ctx.audit.auditor,
+            ctx.audit.subject,
+            "oracle_preview_dml",
+            Some(&args.sql),
+            write_auth_error(WriteAuthRefusal::GrantMismatch),
+        ));
     }
     let proof = ctx
         .profile_classifier
