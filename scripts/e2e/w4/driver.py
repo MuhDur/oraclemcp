@@ -4873,7 +4873,9 @@ def _run_lane(args, output):
                             config_path = work / f"{transport}-dependency-deadline.toml"
                             write_lab_config(config_path, args.lane, settings["dsn"], port,
                                              impact_dependency_timeout_ms=1, **fixture_options)
-                            case_env = {**client_env, "ORACLEMCP_CONFIG": str(config_path)}
+                            # Its own state home: a different config must not attach to the lane broker.
+                            case_env = {**client_env, "ORACLEMCP_CONFIG": str(config_path),
+                                        "XDG_STATE_HOME": str(work / f"{transport}-dependency-deadline-state")}
                         isolated = case.get("flashback_grant_owner") is True or timeout_case
                         if isolated:
                             client = fresh_client(client, case_env)
