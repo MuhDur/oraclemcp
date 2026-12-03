@@ -609,6 +609,255 @@ expression: rendered
       }
     },
     {
+      "name": "oracle_request_grant",
+      "title": "Oracle Request Grant",
+      "tier": "foundation_live_db",
+      "summary": "Request a temporary UPDATE or DELETE grant on one table. Preview checks the predicate and impact. Apply uses the caller's single-use self-confirmation. Status lists redacted scopes and drop revokes a grant.",
+      "input_schema": {
+        "additionalProperties": false,
+        "dependentSchemas": {
+          "action": {
+            "oneOf": [
+              {
+                "properties": {
+                  "action": {
+                    "const": "preview"
+                  },
+                  "confirm": false,
+                  "grant": false
+                },
+                "required": [
+                  "target",
+                  "verbs",
+                  "predicate",
+                  "max_rows_per_statement",
+                  "max_statements",
+                  "max_total_rows",
+                  "ttl_seconds"
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "maxProperties": 2
+                  },
+                  {
+                    "required": [
+                      "target",
+                      "verbs",
+                      "predicate",
+                      "max_rows_per_statement",
+                      "max_statements",
+                      "max_total_rows",
+                      "ttl_seconds"
+                    ]
+                  }
+                ],
+                "properties": {
+                  "action": {
+                    "const": "apply"
+                  },
+                  "grant": false
+                },
+                "required": [
+                  "confirm"
+                ]
+              },
+              {
+                "maxProperties": 1,
+                "properties": {
+                  "action": {
+                    "const": "status"
+                  }
+                }
+              },
+              {
+                "maxProperties": 2,
+                "properties": {
+                  "action": {
+                    "const": "drop"
+                  }
+                },
+                "required": [
+                  "grant"
+                ]
+              }
+            ]
+          }
+        },
+        "properties": {
+          "action": {
+            "enum": [
+              "preview",
+              "apply",
+              "status",
+              "drop"
+            ],
+            "type": "string"
+          },
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "commit_allowed": {
+            "type": "boolean"
+          },
+          "confirm": {
+            "type": "string"
+          },
+          "grant": {
+            "type": "string"
+          },
+          "max_rows_per_statement": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_statements": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_total_rows": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "predicate": {
+            "description": "An AND of typed comparisons on exact catalog column names. Use decimal strings for fractional or high-precision Oracle NUMBER values.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "column": {
+                  "type": "string"
+                },
+                "high": {},
+                "low": {},
+                "op": {
+                  "enum": [
+                    "eq",
+                    "ne",
+                    "lt",
+                    "le",
+                    "gt",
+                    "ge",
+                    "in",
+                    "between",
+                    "is_null",
+                    "is_not_null"
+                  ]
+                },
+                "value": {},
+                "values": {
+                  "items": {},
+                  "type": "array"
+                }
+              },
+              "required": [
+                "column",
+                "op"
+              ],
+              "type": "object"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "target": {
+            "additionalProperties": false,
+            "properties": {
+              "owner": {
+                "type": "string"
+              },
+              "table": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "owner",
+              "table"
+            ],
+            "type": "object"
+          },
+          "ttl_seconds": {
+            "maximum": 3600,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "verbs": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "properties": {
+          "action": {
+            "enum": [
+              "preview",
+              "apply",
+              "status",
+              "drop"
+            ]
+          },
+          "approval_mode": {
+            "const": "self_confirmation"
+          },
+          "approved_by": {
+            "const": "agent_self_confirmation"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "confirm": {
+            "type": "string"
+          },
+          "expires_at_unix_seconds": {
+            "description": "Wall-clock display of the monotonic grant expiry.",
+            "type": "integer"
+          },
+          "grant": {
+            "type": "string"
+          },
+          "grants": {
+            "type": "array"
+          },
+          "impact": {
+            "type": "object"
+          },
+          "limits": {
+            "type": "object"
+          },
+          "revoked": {
+            "type": "boolean"
+          },
+          "scope_digest": {
+            "type": "string"
+          },
+          "ttl_seconds": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action",
+          "approval_mode"
+        ],
+        "type": "object"
+      },
+      "destructive": true,
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
       "name": "oracle_query",
       "title": "Oracle Query",
       "tier": "foundation_live_db",
