@@ -51,6 +51,16 @@ pub enum DmlPlanError {
     GrantMismatch,
     PolicyPredicateInvalid,
     InvalidEffectivePlan,
+    /// A scoped grant never covers INSERT. Same code as the grant matcher.
+    InsertRefused,
+    /// A scoped grant never covers MERGE. Same code as the grant matcher.
+    MergeRefused,
+    /// An UPDATE sets a column the grant does not name. Same code as the
+    /// grant matcher; the column itself is not carried.
+    ColumnNotGranted,
+    /// An UPDATE sets a column the grant's row predicate filters on. Same code
+    /// as the grant matcher; the column itself is not carried.
+    SetPredicateColumn,
 }
 
 impl DmlPlanError {
@@ -70,6 +80,10 @@ impl DmlPlanError {
             Self::GrantMismatch => "DML_PLAN_GRANT_MISMATCH",
             Self::PolicyPredicateInvalid => "DML_PLAN_POLICY_PREDICATE_INVALID",
             Self::InvalidEffectivePlan => "DML_PLAN_EFFECTIVE_INVALID",
+            Self::InsertRefused => "GRANT_INSERT_REFUSED",
+            Self::MergeRefused => "GRANT_MERGE_REFUSED",
+            Self::ColumnNotGranted => "GRANT_COLUMN_NOT_GRANTED",
+            Self::SetPredicateColumn => "GRANT_SET_PREDICATE_COLUMN",
         }
     }
 }
@@ -287,6 +301,15 @@ impl DmlCallerStatementV1 {
                 check_target(&tables[0].relation, &target, current_schema)?;
                 (GrantVerb::Delete, delete.selection.as_ref())
             }
+            Statement::Insert(insert)
+                if insert.multi_table_insert_type.is_none()
+                    && insert.multi_table_into_clauses.is_empty()
+                    && insert.multi_table_when_clauses.is_empty()
+                    && insert.multi_table_else_clause.is_none() =>
+            {
+                return Err(DmlPlanError::InsertRefused);
+            }
+            Statement::Merge(_) => return Err(DmlPlanError::MergeRefused),
             _ => return Err(DmlPlanError::UnsupportedStatement),
         };
         let selection = selection.ok_or(DmlPlanError::UnsupportedPredicate)?;
@@ -766,12 +789,19 @@ impl EffectiveDmlPlanV1 {
                 .columns()
                 .iter()
                 .any(|column| !caller.resolved_columns.contains(*column))
-            || caller
-                .assignments()
-                .iter()
-                .any(|column| !grant.columns().contains(column))
         {
             return Err(DmlPlanError::GrantMismatch);
+        }
+        // Same precedence as the grant matcher: a predicate column is reported
+        // as such before the generic "not granted" refusal.
+        let predicate_columns = grant.row_predicate().columns();
+        for column in caller.assignments() {
+            if predicate_columns.contains(&column) {
+                return Err(DmlPlanError::SetPredicateColumn);
+            }
+            if !grant.columns().contains(column) {
+                return Err(DmlPlanError::ColumnNotGranted);
+            }
         }
         if matched_rule_ids.iter().any(String::is_empty)
             || matched_rule_ids.iter().collect::<BTreeSet<_>>().len() != matched_rule_ids.len()
@@ -1054,7 +1084,18 @@ fn match_caller_grant(
             .map(|(index, kind)| ((index + 1).to_string(), *kind))
             .collect(),
     };
-    match_statement(grant, &caller.statement, &resolved).map_err(|_| DmlPlanError::GrantMismatch)
+    match_statement(grant, &caller.statement, &resolved).map_err(|mismatch| match mismatch {
+        crate::scoped_grant::GrantMismatch::InsertRefused => DmlPlanError::InsertRefused,
+        crate::scoped_grant::GrantMismatch::MergeRefused => DmlPlanError::MergeRefused,
+        crate::scoped_grant::GrantMismatch::ColumnNotGranted { .. } => {
+            DmlPlanError::ColumnNotGranted
+        }
+        crate::scoped_grant::GrantMismatch::SetPredicateColumn { .. } => {
+            DmlPlanError::SetPredicateColumn
+        }
+        crate::scoped_grant::GrantMismatch::ReservedBindName => DmlPlanError::ReservedBindName,
+        _ => DmlPlanError::GrantMismatch,
+    })
 }
 
 fn bind_layout(

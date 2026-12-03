@@ -845,3 +845,83 @@ fn exec_grant_effective_plan_drift_is_non_consuming() {
         );
     }
 }
+
+fn verified(sql: &str) -> Result<EffectiveDmlPlanV1, DmlPlanError> {
+    let binds = BindEnvelope::from_binds(&[7; 32], &[]);
+    let caller = DmlCallerStatementV1::parse_for_grant(sql, target(), "APP", &columns(), &binds)?;
+    let envelope = ActionEnvelopeV1 {
+        version: 1,
+        action_kind: ActionKind::ExecuteDml,
+        statement_digest: ActionEnvelopeV1::statement_digest(sql),
+        binds,
+        commit: false,
+        hold: false,
+        output: OutputCapture {
+            capture_dbms_output: false,
+            max_lines: 0,
+            max_chars: 0,
+        },
+        limits: ExecLimits {
+            timeout_seconds: Some(5),
+        },
+        scoped_grant_ref: Some([4; 32]),
+    };
+    EffectiveDmlPlanV1::from_verified_rewrite(
+        caller,
+        &envelope,
+        [1; 32],
+        [2; 32],
+        Vec::new(),
+        [3; 32],
+        None,
+        &grant(),
+        5,
+    )
+}
+
+/// xgxom: the plan builder reports the grant matcher's specific refusal, in
+/// the matcher's own vocabulary, instead of a generic mismatch.
+#[test]
+fn grant_shape_refusals_keep_the_matcher_reason() {
+    use oraclemcp_guard::scoped_grant::GrantMismatch;
+    for (sql, expected, matcher) in [
+        (
+            "INSERT INTO APP.ORDERS (ID, STATUS) VALUES (11, 'x')",
+            DmlPlanError::InsertRefused,
+            GrantMismatch::InsertRefused,
+        ),
+        (
+            "MERGE INTO APP.ORDERS D USING (SELECT 11 AS ID FROM DUAL) S ON (D.ID = S.ID) \
+             WHEN MATCHED THEN UPDATE SET D.STATUS = 'x'",
+            DmlPlanError::MergeRefused,
+            GrantMismatch::MergeRefused,
+        ),
+        (
+            "UPDATE APP.ORDERS SET CREATED_AT = DATE '2024-01-01' WHERE ID = 11",
+            DmlPlanError::ColumnNotGranted,
+            GrantMismatch::ColumnNotGranted {
+                column: String::new(),
+            },
+        ),
+        (
+            "UPDATE APP.ORDERS SET ID = 12 WHERE ID = 11",
+            DmlPlanError::SetPredicateColumn,
+            GrantMismatch::SetPredicateColumn {
+                column: String::new(),
+            },
+        ),
+        (
+            "UPDATE APP.ORDERS SET STATUS = 'x' WHERE ID = :OMCP_G0",
+            DmlPlanError::ReservedBindName,
+            GrantMismatch::ReservedBindName,
+        ),
+    ] {
+        let error = verified(sql).expect_err(sql);
+        assert_eq!(error, expected, "{sql}");
+        if expected != DmlPlanError::ReservedBindName {
+            assert_eq!(error.code(), matcher.code(), "{sql}");
+        }
+    }
+    // A statement inside the grant still plans.
+    verified("UPDATE APP.ORDERS SET STATUS = 'x' WHERE ID = 11").unwrap();
+}

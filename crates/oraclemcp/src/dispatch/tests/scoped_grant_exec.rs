@@ -1215,3 +1215,147 @@ fn request_grant_live_lifecycle_and_bound_use() {
         });
     });
 }
+
+/// xgxom: a caller-actionable grant-shape refusal reports the matcher's code
+/// first and keeps the GRANT_MISMATCH class; every other plan error stays the
+/// generic mismatch.
+#[test]
+fn grant_use_plan_refusal_reports_the_specific_reason() {
+    use oraclemcp_guard::effective_dml_plan::DmlPlanError;
+    for (error, code) in [
+        (DmlPlanError::InsertRefused, "GRANT_INSERT_REFUSED"),
+        (DmlPlanError::MergeRefused, "GRANT_MERGE_REFUSED"),
+        (DmlPlanError::ColumnNotGranted, "GRANT_COLUMN_NOT_GRANTED"),
+        (
+            DmlPlanError::SetPredicateColumn,
+            "GRANT_SET_PREDICATE_COLUMN",
+        ),
+        (DmlPlanError::ReservedBindName, "GRANT_RESERVED_BIND_NAME"),
+    ] {
+        let envelope = plan_refusal(error);
+        assert_eq!(envelope.error_class, ErrorClass::InvalidArguments);
+        assert_eq!(
+            envelope.statement_outcome,
+            Some(StatementOutcome::NotStarted)
+        );
+        assert_eq!(
+            envelope.message,
+            format!("{code}: the scoped grant does not cover this statement (GRANT_MISMATCH)")
+        );
+    }
+    for error in [
+        DmlPlanError::Parse,
+        DmlPlanError::UnsupportedStatement,
+        DmlPlanError::GrantMismatch,
+        DmlPlanError::InvalidEffectivePlan,
+        DmlPlanError::BindCountMismatch,
+    ] {
+        let envelope = plan_refusal(error);
+        assert_eq!(envelope.error_class, ErrorClass::InvalidArguments);
+        assert_eq!(
+            envelope.message,
+            "GRANT_MISMATCH: scoped or session write authorization refused"
+        );
+    }
+}
+
+/// xgxom, through the dispatcher against FREE23: each refused grant use names
+/// its specific reason, and none of the candidate statements reaches Oracle.
+#[test]
+#[ignore = "uses the serialized 1523 Free23 lab"]
+fn grant_exec_live_refusal_names_the_specific_reason() {
+    live_case(3, |live| {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let audit = AuditFile::new();
+            let d = dispatcher(Box::new(live.connect(&cx).await), &audit);
+            let observer = live.connect(&cx).await;
+            let (_, reference) = live.issue(&cx, &d, true).await;
+            let owner = &live.owner;
+            let cases = [
+                (
+                    format!(
+                        "INSERT INTO {owner}.ORDERS (ID, TENANT_ID, STATUS) VALUES (99, 7, 'x') /* XGXOM_INS */"
+                    ),
+                    json!([]),
+                    "GRANT_INSERT_REFUSED",
+                    "XGXOM_INS",
+                ),
+                (
+                    format!(
+                        "MERGE INTO {owner}.ORDERS D USING (SELECT 1 AS ID FROM DUAL) S ON (D.ID = S.ID) WHEN MATCHED THEN UPDATE SET D.STATUS = 'x' /* XGXOM_MRG */"
+                    ),
+                    json!([]),
+                    "GRANT_MERGE_REFUSED",
+                    "XGXOM_MRG",
+                ),
+                (
+                    format!("UPDATE {owner}.ORDERS SET PRICE = 1 WHERE ID = 1 /* XGXOM_COL */"),
+                    json!([]),
+                    "GRANT_COLUMN_NOT_GRANTED",
+                    "XGXOM_COL",
+                ),
+                (
+                    format!("UPDATE {owner}.ORDERS SET TENANT_ID = 8 WHERE ID = 1 /* XGXOM_SPC */"),
+                    json!([]),
+                    "GRANT_SET_PREDICATE_COLUMN",
+                    "XGXOM_SPC",
+                ),
+                (
+                    format!(
+                        "UPDATE {owner}.ORDERS SET STATUS = 'x' WHERE TENANT_ID = :OMCP_G0 /* XGXOM_BND */"
+                    ),
+                    json!([8]),
+                    "GRANT_RESERVED_BIND_NAME",
+                    "XGXOM_BND",
+                ),
+            ];
+            for (sql, binds, code, tag) in cases {
+                let error = call(
+                    &cx,
+                    &d,
+                    json!({"sql": sql, "binds": binds, "scoped_grant": reference, "commit": true}),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(error.error_class, ErrorClass::InvalidArguments, "{error:?}");
+                assert!(error.message.starts_with(&format!("{code}: ")), "{error:?}");
+                assert!(error.message.contains("GRANT_MISMATCH"), "{error:?}");
+                assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+                let parsed = live
+                    .count(
+                        &cx,
+                        &observer,
+                        "SELECT COUNT(*) AS n FROM SYS.V_$SQL WHERE INSTR(sql_text, :1 || :2) > 0",
+                        &[tag[..6].to_owned().into(), tag[6..].to_owned().into()],
+                    )
+                    .await;
+                assert_eq!(parsed, 0, "{tag} reached Oracle");
+            }
+            assert_eq!(live.executions(&cx, &observer).await, 0);
+            assert_eq!(
+                live.count(
+                    &cx,
+                    &observer,
+                    "SELECT COUNT(*) AS n FROM ORDERS WHERE TENANT_ID = 7 AND STATUS = 'initial' AND PRICE IS NULL",
+                    &[],
+                )
+                .await,
+                3
+            );
+            assert_eq!(
+                live.count(&cx, &observer, "SELECT COUNT(*) AS n FROM ORDERS", &[])
+                    .await,
+                3
+            );
+            let usages = audit.usages();
+            assert!(
+                usages
+                    .iter()
+                    .all(|usage| usage.rows_affected.unwrap_or(0) == 0)
+            );
+            observer.close(&cx).await.unwrap();
+            live.finish(&cx, &d).await;
+        });
+    });
+}

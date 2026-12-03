@@ -2018,13 +2018,17 @@ impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::effective_dml_plan::D
 pub fn oraclemcp_guard::effective_dml_plan::DmlPlanBindV1::vzip(self) -> V
 pub enum oraclemcp_guard::effective_dml_plan::DmlPlanError
 pub oraclemcp_guard::effective_dml_plan::DmlPlanError::BindCountMismatch
+pub oraclemcp_guard::effective_dml_plan::DmlPlanError::ColumnNotGranted
 pub oraclemcp_guard::effective_dml_plan::DmlPlanError::GrantMismatch
+pub oraclemcp_guard::effective_dml_plan::DmlPlanError::InsertRefused
 pub oraclemcp_guard::effective_dml_plan::DmlPlanError::InvalidBind
 pub oraclemcp_guard::effective_dml_plan::DmlPlanError::InvalidEffectivePlan
+pub oraclemcp_guard::effective_dml_plan::DmlPlanError::MergeRefused
 pub oraclemcp_guard::effective_dml_plan::DmlPlanError::Parse
 pub oraclemcp_guard::effective_dml_plan::DmlPlanError::PolicyPredicateInvalid
 pub oraclemcp_guard::effective_dml_plan::DmlPlanError::PredicateTooComplex
 pub oraclemcp_guard::effective_dml_plan::DmlPlanError::ReservedBindName
+pub oraclemcp_guard::effective_dml_plan::DmlPlanError::SetPredicateColumn
 pub oraclemcp_guard::effective_dml_plan::DmlPlanError::TargetMismatch
 pub oraclemcp_guard::effective_dml_plan::DmlPlanError::UnresolvedColumn
 pub oraclemcp_guard::effective_dml_plan::DmlPlanError::UnsupportedAssignment
@@ -16207,13 +16211,17 @@ impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::policy::DefaultMode w
 pub fn oraclemcp_guard::policy::DefaultMode::vzip(self) -> V
 pub enum oraclemcp_guard::DmlPlanError
 pub oraclemcp_guard::DmlPlanError::BindCountMismatch
+pub oraclemcp_guard::DmlPlanError::ColumnNotGranted
 pub oraclemcp_guard::DmlPlanError::GrantMismatch
+pub oraclemcp_guard::DmlPlanError::InsertRefused
 pub oraclemcp_guard::DmlPlanError::InvalidBind
 pub oraclemcp_guard::DmlPlanError::InvalidEffectivePlan
+pub oraclemcp_guard::DmlPlanError::MergeRefused
 pub oraclemcp_guard::DmlPlanError::Parse
 pub oraclemcp_guard::DmlPlanError::PolicyPredicateInvalid
 pub oraclemcp_guard::DmlPlanError::PredicateTooComplex
 pub oraclemcp_guard::DmlPlanError::ReservedBindName
+pub oraclemcp_guard::DmlPlanError::SetPredicateColumn
 pub oraclemcp_guard::DmlPlanError::TargetMismatch
 pub oraclemcp_guard::DmlPlanError::UnresolvedColumn
 pub oraclemcp_guard::DmlPlanError::UnsupportedAssignment

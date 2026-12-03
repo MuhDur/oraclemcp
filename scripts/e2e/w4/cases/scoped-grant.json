@@ -185,7 +185,7 @@
     "call": {
       "arguments": {"sql": "UPDATE ${owner}.GO_OOC_${run_id} SET UPDATED_AT = DATE '2026-02-02' WHERE ID = 101 /* W4G_OOC_${run_id} */", "scoped_grant": "${cap:grant}"}
     },
-    "expect": {"json_subset": {"error_class": "INVALID_ARGUMENTS", "isError": true, "statement_outcome": "not_started", "message": "GRANT_MISMATCH: scoped or session write authorization refused"}},
+    "expect": {"json_subset": {"error_class": "INVALID_ARGUMENTS", "isError": true, "statement_outcome": "not_started", "message": "GRANT_COLUMN_NOT_GRANTED: the scoped grant does not cover this statement (GRANT_MISMATCH)"}},
     "db_reread": [
       {"sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_OOC_${run_id} ORDER BY ID", "rows": [[101, 7, "NEW", "2026-01-01T00:00:00"], [102, 7, "NEW", "2026-01-01T00:00:00"], [103, 7, "NEW", "2026-01-01T00:00:00"], [201, 8, "NEW", "2026-01-01T00:00:00"]]},
       {"sql": "SELECT COUNT(*) FROM V$SQL WHERE INSTR(SQL_TEXT, 'W4G_' || 'OOC_${run_id}') > 0", "rows": [[0]]},
@@ -231,7 +231,7 @@
     "call": {
       "arguments": {"sql": "UPDATE ${owner}.GO_SPC_${run_id} SET TENANT_ID = 8 WHERE ID = 101 /* W4G_SPC_${run_id} */", "scoped_grant": "${cap:grant}"}
     },
-    "expect": {"json_subset": {"error_class": "INVALID_ARGUMENTS", "isError": true, "statement_outcome": "not_started", "message": "GRANT_MISMATCH: scoped or session write authorization refused"}},
+    "expect": {"json_subset": {"error_class": "INVALID_ARGUMENTS", "isError": true, "statement_outcome": "not_started", "message": "GRANT_SET_PREDICATE_COLUMN: the scoped grant does not cover this statement (GRANT_MISMATCH)"}},
     "db_reread": [
       {"sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_SPC_${run_id} ORDER BY ID", "rows": [[101, 7, "NEW", "2026-01-01T00:00:00"], [102, 7, "NEW", "2026-01-01T00:00:00"], [103, 7, "NEW", "2026-01-01T00:00:00"], [201, 8, "NEW", "2026-01-01T00:00:00"]]},
       {"sql": "SELECT COUNT(*) FROM V$SQL WHERE INSTR(SQL_TEXT, 'W4G_' || 'SPC_${run_id}') > 0", "rows": [[0]]},
@@ -277,7 +277,7 @@
     "call": {
       "arguments": {"sql": "INSERT INTO ${owner}.GO_INS_${run_id} (ID, TENANT_ID, STATUS) VALUES (301, 7, 'NEW') /* W4G_INS_${run_id} */", "scoped_grant": "${cap:grant}"}
     },
-    "expect": {"json_subset": {"error_class": "INVALID_ARGUMENTS", "isError": true, "statement_outcome": "not_started", "message": "GRANT_MISMATCH: scoped or session write authorization refused"}},
+    "expect": {"json_subset": {"error_class": "INVALID_ARGUMENTS", "isError": true, "statement_outcome": "not_started", "message": "GRANT_INSERT_REFUSED: the scoped grant does not cover this statement (GRANT_MISMATCH)"}},
     "db_reread": [
       {"sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_INS_${run_id} ORDER BY ID", "rows": [[101, 7, "NEW", "2026-01-01T00:00:00"], [102, 7, "NEW", "2026-01-01T00:00:00"], [103, 7, "NEW", "2026-01-01T00:00:00"], [201, 8, "NEW", "2026-01-01T00:00:00"]]},
       {"sql": "SELECT COUNT(*) FROM V$SQL WHERE INSTR(SQL_TEXT, 'W4G_' || 'INS_${run_id}') > 0", "rows": [[0]]},
@@ -322,7 +322,7 @@
     "call": {
       "arguments": {"sql": "MERGE INTO ${owner}.GO_MRG_${run_id} D USING (SELECT 101 AS ID FROM DUAL) S ON (D.ID = S.ID) WHEN MATCHED THEN UPDATE SET D.STATUS = 'SHIPPED' /* W4G_MRG_${run_id} */", "scoped_grant": "${cap:grant}"}
     },
-    "expect": {"json_subset": {"error_class": "INVALID_ARGUMENTS", "isError": true, "statement_outcome": "not_started", "message": "GRANT_MISMATCH: scoped or session write authorization refused"}},
+    "expect": {"json_subset": {"error_class": "INVALID_ARGUMENTS", "isError": true, "statement_outcome": "not_started", "message": "GRANT_MERGE_REFUSED: the scoped grant does not cover this statement (GRANT_MISMATCH)"}},
     "db_reread": [
       {"sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_MRG_${run_id} ORDER BY ID", "rows": [[101, 7, "NEW", "2026-01-01T00:00:00"], [102, 7, "NEW", "2026-01-01T00:00:00"], [103, 7, "NEW", "2026-01-01T00:00:00"], [201, 8, "NEW", "2026-01-01T00:00:00"]]},
       {"sql": "SELECT COUNT(*) FROM V$SQL WHERE INSTR(SQL_TEXT, 'W4G_' || 'MRG_${run_id}') > 0", "rows": [[0]]},
@@ -367,7 +367,7 @@
     "call": {
       "arguments": {"sql": "UPDATE ${owner}.GO_CPB_${run_id} SET STATUS = 'SHIPPED' WHERE TENANT_ID = :OMCP_G0 /* W4G_CPB_${run_id} */", "scoped_grant": "${cap:grant}", "binds": [8]}
     },
-    "expect": {"json_subset": {"error_class": "INVALID_ARGUMENTS", "isError": true, "statement_outcome": "not_started", "message": "GRANT_MISMATCH: scoped or session write authorization refused"}},
+    "expect": {"json_subset": {"error_class": "INVALID_ARGUMENTS", "isError": true, "statement_outcome": "not_started", "message": "GRANT_RESERVED_BIND_NAME: the scoped grant does not cover this statement (GRANT_MISMATCH)"}},
     "db_reread": [
       {"sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_CPB_${run_id} ORDER BY ID", "rows": [[101, 7, "NEW", "2026-01-01T00:00:00"], [102, 7, "NEW", "2026-01-01T00:00:00"], [103, 7, "NEW", "2026-01-01T00:00:00"], [201, 8, "NEW", "2026-01-01T00:00:00"]]},
       {"sql": "SELECT COUNT(*) FROM V$SQL WHERE INSTR(SQL_TEXT, 'W4G_' || 'CPB_${run_id}') > 0", "rows": [[0]]},

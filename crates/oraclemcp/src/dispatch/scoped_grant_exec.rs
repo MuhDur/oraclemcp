@@ -32,6 +32,32 @@ fn mismatch() -> ErrorEnvelope {
     write_auth_error(WriteAuthRefusal::GrantMismatch)
 }
 
+/// A grant-shape refusal the caller can act on keeps the matcher's specific
+/// code in front of the GRANT_MISMATCH class it has always had. Every other
+/// plan error stays the generic mismatch. Only the reported reason differs;
+/// the statement is refused either way.
+fn plan_refusal(error: oraclemcp_guard::effective_dml_plan::DmlPlanError) -> ErrorEnvelope {
+    use oraclemcp_guard::effective_dml_plan::DmlPlanError;
+    let code = match error {
+        DmlPlanError::InsertRefused
+        | DmlPlanError::MergeRefused
+        | DmlPlanError::ColumnNotGranted
+        | DmlPlanError::SetPredicateColumn => error.code(),
+        DmlPlanError::ReservedBindName => {
+            oraclemcp_guard::scoped_grant::GrantMismatch::ReservedBindName.code()
+        }
+        _ => return mismatch(),
+    };
+    ErrorEnvelope::new(
+        ErrorClass::InvalidArguments,
+        format!(
+            "{code}: the scoped grant does not cover this statement ({})",
+            WriteAuthRefusal::GrantMismatch.code()
+        ),
+    )
+    .with_statement_outcome(StatementOutcome::NotStarted)
+}
+
 fn envelope<'a>(
     args: &'a ExecuteArgs,
     binds: &'a [OracleBind],
@@ -839,7 +865,7 @@ fn verified_plan(
         cols,
         &env.binds,
     )
-    .map_err(|_| mismatch())?;
+    .map_err(plan_refusal)?;
     EffectiveDmlPlanV1::from_verified_rewrite(
         caller,
         &env,
@@ -851,7 +877,7 @@ fn verified_plan(
         grant,
         grant.limits().max_rows_per_statement,
     )
-    .map_err(|_| mismatch())
+    .map_err(plan_refusal)
 }
 
 async fn prepare<'a>(
