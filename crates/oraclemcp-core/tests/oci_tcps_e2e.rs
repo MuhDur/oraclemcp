@@ -59,11 +59,31 @@ fn synthetic_dn() -> rcgen::DistinguishedName {
     dn
 }
 
+/// Each synthetic CA gets its own subject name. Two CAs sharing one DN make an
+/// untrusted chain look like it names a trusted issuer: webpki then finds that
+/// issuer by name, fails its signature check and reports
+/// InvalidSignatureForPublicKey instead of UnknownIssuer (B5).
+fn ca_dn() -> rcgen::DistinguishedName {
+    static NEXT_CA: AtomicUsize = AtomicUsize::new(0);
+    let mut dn = rcgen::DistinguishedName::new();
+    dn.push(
+        rcgen::DnType::CommonName,
+        format!(
+            "oraclemcp synthetic test CA {}-{}",
+            std::process::id(),
+            NEXT_CA.fetch_add(1, Ordering::Relaxed)
+        ),
+    );
+    dn.push(rcgen::DnType::OrganizationName, "Oracle Synthetic Test");
+    dn.push(rcgen::DnType::CountryName, "US");
+    dn
+}
+
 fn ca_cert() -> (rcgen::Certificate, rcgen::KeyPair) {
     let mut params =
         rcgen::CertificateParams::new(vec!["oraclemcp-test-ca".to_owned()]).expect("CA params");
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    params.distinguished_name = synthetic_dn();
+    params.distinguished_name = ca_dn();
     let key = rcgen::KeyPair::generate().expect("CA key");
     let cert = params.self_signed(&key).expect("self-signed CA");
     (cert, key)
