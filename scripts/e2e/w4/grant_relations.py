@@ -37,6 +37,13 @@ OWNER_REFERENCE = re.compile(r"\$\{owner\}\.(?!GO_[A-Z]{3}_\$\{run_id\}(?![A-Za-
 SIGNATURE_FIELDS = ("isError", "error_class", "statement_outcome", "grant_code")
 DML_EXECUTIONS = ("SELECT NVL(SUM(EXECUTIONS), 0) FROM V$SQL WHERE PARSING_SCHEMA_NAME = :owner "
                   "AND COMMAND_TYPE IN (2, 6, 7, 189) AND INSTR(UPPER(SQL_TEXT), :name) > 0")
+# A statement Oracle rejects at parse leaves no V$SQL row, but it still counts
+# as a parse failure on the session that sent it. Per owner session, so a
+# forwarded statement that never parsed is visible too.
+OWNER_PARSE_FAILURES = ("SELECT S.SID, S.SERIAL#, T.VALUE FROM V$SESSION S "
+                        "JOIN V$SESSTAT T ON T.SID = S.SID "
+                        "JOIN V$STATNAME N ON N.STATISTIC# = T.STATISTIC# "
+                        "WHERE S.USERNAME = :owner AND N.NAME = 'parse count (failures)'")
 
 
 class RelationError(ValueError):
@@ -310,6 +317,24 @@ def dml_executions(d, connection, owner, names):
         DML_EXECUTIONS, {"owner": owner, "name": name}).fetchone()[0]) for name in names}
 
 
+def owner_parse_failures(connection, owner):
+    """Parse failures per live (SID, SERIAL#) session of the owner."""
+    return {(int(sid), int(serial)): int(value) for sid, serial, value in connection.cursor().execute(
+        OWNER_PARSE_FAILURES, {"owner": owner}).fetchall()}
+
+
+def parse_failure_delta(before, after):
+    """New parse failures across the owner's sessions between two snapshots.
+
+    A session that ended in between took its counters with it, so that window
+    proves nothing and is refused; a session that started in between counts in full.
+    """
+    check(set(before) <= set(after),
+          f"owner session(s) {sorted(set(before) - set(after))} ended during the item; "
+          "their parse-failure counters are lost")
+    return sum(after[key] - before.get(key, 0) for key in after)
+
+
 def open_other_session(d, client, binary, env, lane):
     """A second MCP session on the same run-owned profile; returns (rpc, close)."""
     profile = lane + "_owner_rw"
@@ -402,22 +427,31 @@ def race(d, client, case, step, index, captures, connection, binary, env, lane, 
 def run_item(d, client, connection, audit_path, owner, watch, tool, arguments):
     start = len(d.audit_records(audit_path))
     executions = dml_executions(d, connection, owner, watch)
+    failures = owner_parse_failures(connection, owner)
     reply = client.rpc("tools/call", {"name": tool, "arguments": arguments})
     d.verify_envelope(reply)
     payload = d.tool_payload(reply)
     records = d.audit_records(audit_path)[start:]
     after = dml_executions(d, connection, owner, watch)
     delta = sum(after[name] - executions[name] for name in watch)
-    return payload, records, delta
+    return payload, records, {"executions": delta, "parse_failures": (failures, owner_parse_failures(connection, owner))}
 
 
 def refused_item(d, connection, payload, records, delta, tool, tag):
+    """Refused before Oracle: typed refusal, one blocked audit record and no trace in Oracle.
+
+    No trace means no DML execution on a watched table, no V$SQL row carrying the
+    item's tag, and no parse failure on any owner session (a statement Oracle
+    rejects at parse leaves no V$SQL row, so the V$SQL checks alone would pass).
+    """
     check(payload.get("isError") is True
           and (payload.get("structuredContent") or {}).get("statement_outcome") == "not_started",
           "statement was admitted: " + d.compact(d.scrub(payload))[:300])
     refused_audit(records, tool)
-    check(delta == 0, f"a refused statement added {delta} DML executions in V$SQL")
+    check(delta["executions"] == 0, f"a refused statement added {delta['executions']} DML executions in V$SQL")
     check(d.vsql_marker_count(connection, tag) == 0, f"refused statement tag {tag} reached V$SQL")
+    failed = parse_failure_delta(*delta["parse_failures"])
+    check(failed == 0, f"a refused statement left {failed} parse failure(s) on owner sessions")
 
 
 def battery(d, client, case, step, index, captures, connection, audit_path, binary, env, phases, observed):
@@ -455,7 +489,8 @@ def battery(d, client, case, step, index, captures, connection, audit_path, bina
                               "control statement was not admitted with its exact row count: "
                               + d.compact(d.scrub(payload))[:300])
                         admitted_audit(records, spec["control"]["rows_affected"], "ROLLED_BACK")
-                        check(delta == 1, f"admitted control ran {delta} DML executions, not 1")
+                        check(delta["executions"] == 1,
+                              f"admitted control ran {delta['executions']} DML executions, not 1")
                     else:
                         refused_item(d, connection, payload, records, delta, "oracle_execute", item["tag"])
                         check(result["signature"]["grant_code"] == item["grant_code"],
@@ -504,7 +539,8 @@ def battery(d, client, case, step, index, captures, connection, audit_path, bina
                               "admitted statement did not commit exactly its changed rows: "
                               + d.compact(d.scrub(payload))[:300])
                         admitted_audit(records, len(changed), "SUCCEEDED")
-                        check(delta == 1, f"admitted statement ran {delta} DML executions, not 1")
+                        check(delta["executions"] == 1,
+                              f"admitted statement ran {delta['executions']} DML executions, not 1")
                         subset_verdict(changed, allowed, expected)
                 except RelationError as exc:
                     failed(f"rewrite_subset WHERE {where!r}", exc, result)
@@ -658,6 +694,16 @@ def selftest(d):
             raise AssertionError(f"subset verdict accepted planted {name}")
         except RelationError:
             pass
+
+    check(parse_failure_delta({(1, 1): 4}, {(1, 1): 4}) == 0
+          and parse_failure_delta({(1, 1): 4}, {(1, 1): 5}) == 1
+          and parse_failure_delta({(1, 1): 4}, {(1, 1): 4, (2, 9): 2}) == 2,
+          "parse-failure delta must count growth on old sessions and all failures of new ones")
+    try:
+        parse_failure_delta({(1, 1): 4, (2, 9): 0}, {(1, 1): 4})
+        raise AssertionError("parse-failure delta accepted a session that ended mid-item")
+    except RelationError:
+        pass
 
     refusal = {"isError": True, "structuredContent": {
         "error_class": "POLICY_DENIED", "statement_outcome": "not_started",
