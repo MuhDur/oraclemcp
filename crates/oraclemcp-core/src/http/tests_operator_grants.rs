@@ -8,9 +8,25 @@ fn scoped_grant_fixture(
     binding: oraclemcp_guard::ExecGrantBinding,
 ) -> oraclemcp_guard::ScopedGrant {
     use oraclemcp_guard::{
-        CatalogGeneration, ClosureFingerprints, ColumnIdent, EffectiveCeiling, GrantComparison,
-        GrantContainer, GrantLimits, GrantOp, GrantOperand, GrantPredicateV1, GrantTargetIdentity,
-        GrantValue, LastDdlTime, ScopedGrant, ScopedGrantRequest,
+        ColumnIdent, GrantComparison, GrantOp, GrantOperand, GrantPredicateV1, GrantValue,
+    };
+    scoped_grant_fixture_with(
+        binding,
+        GrantPredicateV1::new(vec![GrantComparison {
+            column: ColumnIdent::new("TENANT").unwrap(),
+            op: GrantOp::Eq,
+            operand: GrantOperand::Single(GrantValue::text(GRANT_CANARY).unwrap()),
+        }]),
+    )
+}
+
+fn scoped_grant_fixture_with(
+    binding: oraclemcp_guard::ExecGrantBinding,
+    row_predicate: oraclemcp_guard::GrantPredicateV1,
+) -> oraclemcp_guard::ScopedGrant {
+    use oraclemcp_guard::{
+        CatalogGeneration, ClosureFingerprints, ColumnIdent, EffectiveCeiling, GrantContainer,
+        GrantLimits, GrantTargetIdentity, LastDdlTime, ScopedGrant, ScopedGrantRequest,
     };
     let request = ScopedGrantRequest {
         profile: "dev".into(),
@@ -30,11 +46,7 @@ fn scoped_grant_fixture(
             resolved_via: None,
         },
         columns: std::collections::BTreeSet::from([ColumnIdent::new("STATUS").unwrap()]),
-        row_predicate: GrantPredicateV1::new(vec![GrantComparison {
-            column: ColumnIdent::new("TENANT").unwrap(),
-            op: GrantOp::Eq,
-            operand: GrantOperand::Single(GrantValue::text(GRANT_CANARY).unwrap()),
-        }]),
+        row_predicate,
         limits: GrantLimits {
             max_rows_per_statement: 2,
             max_statements: 3,
@@ -214,6 +226,78 @@ fn operator_grants_list_redacted() {
     });
     assert_eq!(response_json(&unavailable)["data"]["source"], "unavailable");
     assert_eq!(response_json(&unavailable)["data"]["grants"], json!([]));
+}
+
+/// Bead a4h1c: the operator list redacts every operand kind (None, Single, a
+/// multi-value IN list, both Range bounds) and keeps the predicate structure.
+#[test]
+fn operator_grants_list_redacts_every_operand_kind() {
+    use oraclemcp_guard::{
+        ColumnIdent, GrantComparison, GrantOp, GrantOperand, GrantPredicateV1, GrantValue,
+    };
+    const SINGLE: &str = "OMCP-SGL-CANARY-4417";
+    const LIST: [&str; 3] = [
+        "OMCP-LST-CANARY-A1",
+        "OMCP-LST-CANARY-B2",
+        "OMCP-LST-CANARY-C3",
+    ];
+    const LOW: &str = "2093-01-02T03:04:05";
+    const HIGH: &str = "2094-02-03T04:05:06";
+    let text = |v: &str| GrantValue::text(v).unwrap();
+    let col = |name: &str| ColumnIdent::new(name).unwrap();
+    let predicate = GrantPredicateV1::new(vec![
+        GrantComparison {
+            column: col("DELETED_AT"),
+            op: GrantOp::IsNull,
+            operand: GrantOperand::None,
+        },
+        GrantComparison {
+            column: col("TENANT"),
+            op: GrantOp::Eq,
+            operand: GrantOperand::Single(text(SINGLE)),
+        },
+        GrantComparison {
+            column: col("REGION"),
+            op: GrantOp::In,
+            operand: GrantOperand::List(LIST.iter().map(|v| text(v)).collect()),
+        },
+        GrantComparison {
+            column: col("CREATED"),
+            op: GrantOp::Between,
+            operand: GrantOperand::Range(
+                GrantValue::date(LOW).unwrap(),
+                GrantValue::date(HIGH).unwrap(),
+            ),
+        },
+    ]);
+    let registry = Arc::new(ScopedGrantRegistry::default());
+    let store = Arc::new(oraclemcp_guard::ScopedGrantStore::new());
+    registry.register(&store, "self_confirmation");
+    let binding =
+        oraclemcp_guard::ExecGrantBinding::new(GRANT_SESSION_SECRET, "lane-7", "oauth:alice", 1);
+    store
+        .issue(scoped_grant_fixture_with(binding, predicate))
+        .unwrap();
+    let cfg = HttpTransportConfig {
+        operator_auditor: Some(operator_auditor().0),
+        scoped_grants: Some(registry),
+        ..Default::default()
+    };
+    let response = grants_get(&cfg);
+    assert_eq!(response.status, 200);
+    let raw = String::from_utf8_lossy(&response.body).into_owned();
+    for canary in [SINGLE, LOW, HIGH, "CANARY"].into_iter().chain(LIST) {
+        assert!(!raw.contains(canary), "{canary} leaked into {raw}");
+    }
+    let body = response_json(&response);
+    let grants = body["data"]["grants"].as_array().expect("grants array");
+    assert_eq!(grants.len(), 1, "{grants:?}");
+    assert_eq!(
+        grants[0]["predicate"],
+        "DELETED_AT IS NULL AND TENANT = <redacted:TEXT> AND REGION IN \
+         (<redacted:TEXT>, <redacted:TEXT>, <redacted:TEXT>) AND CREATED BETWEEN \
+         <redacted:DATE> AND <redacted:DATE>"
+    );
 }
 
 #[test]

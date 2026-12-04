@@ -549,6 +549,149 @@ fn scoped_grant_value_canary_absent_from_debug_status_serde() {
     assert!(renderings[2].contains("<redacted:TEXT>"));
 }
 
+/// One distinctive canary per operand slot (bead a4h1c): the single value,
+/// every IN-list member, and both range bounds.
+const SINGLE_CANARY: &str = "731911";
+const LIST_CANARIES: [&str; 3] = ["LSTCANARY-A71", "LSTCANARY-B72", "LSTCANARY-C73"];
+const RANGE_LOW_CANARY: &str = "2091-07-13T04:05:06";
+const RANGE_HIGH_CANARY: &str = "2092-08-14T05:06:07";
+
+/// A predicate carrying every operand kind: None, Single, a multi-value List
+/// and a Range, each value a distinct canary.
+fn every_operand_kind_predicate() -> GrantPredicateV1 {
+    GrantPredicateV1::new(vec![
+        GrantComparison {
+            column: col("DELETED_AT"),
+            op: GrantOp::IsNull,
+            operand: GrantOperand::None,
+        },
+        GrantComparison {
+            column: col("TENANT_ID"),
+            op: GrantOp::Eq,
+            operand: GrantOperand::Single(num(SINGLE_CANARY)),
+        },
+        GrantComparison {
+            column: col("REGION"),
+            op: GrantOp::In,
+            operand: GrantOperand::List(
+                LIST_CANARIES
+                    .iter()
+                    .map(|v| GrantValue::text(*v).unwrap())
+                    .collect(),
+            ),
+        },
+        GrantComparison {
+            column: col("CREATED"),
+            op: GrantOp::Between,
+            operand: GrantOperand::Range(
+                GrantValue::date(RANGE_LOW_CANARY).unwrap(),
+                GrantValue::date(RANGE_HIGH_CANARY).unwrap(),
+            ),
+        },
+    ])
+}
+
+fn assert_no_operand_canary(rendering: &str) {
+    for canary in [SINGLE_CANARY, RANGE_LOW_CANARY, RANGE_HIGH_CANARY]
+        .into_iter()
+        .chain(LIST_CANARIES)
+    {
+        assert!(
+            !rendering.contains(canary),
+            "operand canary {canary} leaked into: {rendering}"
+        );
+    }
+    assert!(
+        !rendering.contains("LSTCANARY"),
+        "list canary leaked: {rendering}"
+    );
+}
+
+#[test]
+fn scoped_grant_every_operand_kind_canary_absent_from_every_rendering() {
+    const STRUCTURE: &str = "DELETED_AT IS NULL AND TENANT_ID = <redacted:NUMBER> AND REGION IN \
+        (<redacted:TEXT>, <redacted:TEXT>, <redacted:TEXT>) AND CREATED BETWEEN \
+        <redacted:DATE> AND <redacted:DATE>";
+    let predicate = every_operand_kind_predicate();
+    let mut req = request();
+    req.row_predicate = predicate.clone();
+    let granted = grant(req.clone());
+    let store = ScopedGrantStore::new();
+    let id = store.issue(granted.clone()).unwrap();
+    let status = granted.status();
+
+    // Display: the exact redacted structure, operand by operand and whole.
+    let displays: Vec<String> = predicate
+        .conjuncts()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        displays,
+        [
+            "DELETED_AT IS NULL",
+            "TENANT_ID = <redacted:NUMBER>",
+            "REGION IN (<redacted:TEXT>, <redacted:TEXT>, <redacted:TEXT>)",
+            "CREATED BETWEEN <redacted:DATE> AND <redacted:DATE>",
+        ]
+    );
+    assert_eq!(predicate.to_string(), STRUCTURE);
+    assert_eq!(granted.row_predicate().to_string(), STRUCTURE);
+    // The status view (MCP `oracle_request_grant` status `scope`, operator list).
+    assert_eq!(status.row_predicate, STRUCTURE);
+    let status_json = serde_json::to_value(&status).unwrap();
+    assert_eq!(status_json["row_predicate"], STRUCTURE);
+
+    // Serialize: every operand kind keeps its shape, values stay redacted.
+    assert_eq!(
+        serde_json::to_value(&predicate).unwrap(),
+        serde_json::json!([
+            {"column": "DELETED_AT", "op": "IsNull", "operand": "None"},
+            {"column": "TENANT_ID", "op": "Eq", "operand": {"Single": "<redacted:NUMBER>"}},
+            {"column": "REGION", "op": "In", "operand": {"List": [
+                "<redacted:TEXT>", "<redacted:TEXT>", "<redacted:TEXT>"
+            ]}},
+            {"column": "CREATED", "op": "Between", "operand": {"Range": [
+                "<redacted:DATE>", "<redacted:DATE>"
+            ]}},
+        ])
+    );
+
+    let mut renderings = vec![
+        format!("{granted:?}"),
+        format!("{req:?}"),
+        format!("{predicate:?}"),
+        format!("{predicate:#?}"),
+        serde_json::to_string(&predicate).unwrap(),
+        serde_json::to_string_pretty(&predicate).unwrap(),
+        serde_json::to_string(&status).unwrap(),
+        format!("{status:?}"),
+        format!("{:?}", store.list_for_binding(&binding())),
+        format!("{:?}", store.list_live()),
+        format!("{:?}", store.get(&id, &binding()).unwrap()),
+    ];
+    for comparison in predicate.conjuncts() {
+        renderings.push(comparison.to_string());
+        renderings.push(format!("{comparison:?}"));
+        renderings.push(format!("{:?}", comparison.operand));
+        renderings.push(serde_json::to_string(comparison).unwrap());
+        renderings.push(serde_json::to_string(&comparison.operand).unwrap());
+    }
+    for rendering in &renderings {
+        assert_no_operand_canary(rendering);
+    }
+    // Debug keeps the list length and the range shape visible.
+    let list_debug = format!("{:?}", predicate.conjuncts()[2].operand);
+    assert_eq!(
+        list_debug,
+        "List([<redacted:TEXT>, <redacted:TEXT>, <redacted:TEXT>])"
+    );
+    assert_eq!(
+        format!("{:?}", predicate.conjuncts()[3].operand),
+        "Range(<redacted:DATE>, <redacted:DATE>)"
+    );
+}
+
 #[test]
 fn scoped_grant_dies_on_generation_change_drop_and_ttl() {
     let store = ScopedGrantStore::new();

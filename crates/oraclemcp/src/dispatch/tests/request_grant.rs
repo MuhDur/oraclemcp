@@ -204,6 +204,45 @@ fn request_grant_preview_apply_status_drop_self_confirmation() {
     assert_eq!(actions, ["preview", "apply", "drop"]);
 }
 
+/// Bead a4h1c: the MCP status reply redacts every operand kind (None, Single,
+/// a multi-value IN list, both Range bounds) and keeps the predicate structure.
+#[test]
+fn request_grant_status_redacts_every_operand_kind() {
+    const LIST: [&str; 3] = [
+        "tenant-list-canary-a31",
+        "tenant-list-canary-b32",
+        "tenant-list-canary-c33",
+    ];
+    const LOW: &str = "tenant-range-canary-lo41";
+    const HIGH: &str = "tenant-range-canary-up42";
+    let f = Fixture::new();
+    let mut args = request();
+    args["predicate"] = json!([
+        {"column":"TENANT_ID","op":"is_not_null"},
+        {"column":"TENANT_ID","op":"eq","value":CANARY},
+        {"column":"TENANT_ID","op":"in","values":LIST},
+        {"column":"TENANT_ID","op":"between","low":LOW,"high":HIGH},
+    ]);
+    let preview = f.call(args).unwrap();
+    let token = preview["confirm"].as_str().unwrap();
+    let applied = f.call(json!({"action":"apply","confirm":token})).unwrap();
+    let status = f.call(json!({"action":"status"})).unwrap();
+    for reply in [&preview, &applied, &status] {
+        let raw = reply.to_string();
+        for canary in [CANARY, LOW, HIGH, "canary"].into_iter().chain(LIST) {
+            assert!(!raw.contains(canary), "{canary} leaked into {raw}");
+        }
+    }
+    assert_eq!(
+        status["grants"][0]["scope"]["row_predicate"],
+        "TENANT_ID IS NOT NULL AND TENANT_ID = <redacted:TEXT> AND TENANT_ID IN \
+         (<redacted:TEXT>, <redacted:TEXT>, <redacted:TEXT>) AND TENANT_ID BETWEEN \
+         <redacted:TEXT> AND <redacted:TEXT>"
+    );
+    let audit = std::fs::read_to_string(&f.log).unwrap();
+    assert!(!audit.contains("canary"), "{audit}");
+}
+
 /// The dashboard path end to end inside one process: a real dispatcher issues
 /// a grant through `oracle_request_grant`, the operator lists and revokes it
 /// over the operator HTTP API, and the agent's next use is refused.
