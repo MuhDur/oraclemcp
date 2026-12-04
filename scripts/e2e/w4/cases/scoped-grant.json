@@ -1234,5 +1234,260 @@
       {"sql": "DROP TABLE ${owner}.GO_DRF_${run_id} PURGE"}
     ],
     "on_unsupported": {"error_class": "INVALID_ARGUMENTS"}
+  },
+  {
+    "case_id": "w4_request_grant_concurrent_use_revoke_single_outcome",
+    "tool": "oracle_execute",
+    "level": "READ_WRITE",
+    "profile_variant": "synthetic_owner_rw",
+    "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
+    "transports": ["stdio", "http"],
+    "requires": [],
+    "setup_phase": "before_server",
+    "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_CUR_${run_id}",
+    "setup": [
+      {"sql": "CREATE TABLE ${owner}.GO_CUR_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
+      {"sql": "INSERT INTO ${owner}.GO_CUR_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (101, 7, 'NEW', DATE '2026-01-01')"},
+      {"sql": "INSERT INTO ${owner}.GO_CUR_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (102, 7, 'NEW', DATE '2026-01-01')"},
+      {"sql": "INSERT INTO ${owner}.GO_CUR_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (103, 7, 'NEW', DATE '2026-01-01')"},
+      {"sql": "INSERT INTO ${owner}.GO_CUR_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (201, 8, 'NEW', DATE '2026-01-01')"}
+    ],
+    "steps": [
+      {"tool": "oracle_set_session_level", "arguments": {"action": "drop"}, "expect": {"json_subset": {"session": {"current_level": "READ_ONLY"}}}},
+      {"tool": "oracle_request_grant", "arguments": {"action": "preview", "target": {"owner": "${owner}", "table": "GO_CUR_${run_id}"}, "verbs": ["UPDATE"], "columns": ["STATUS"], "predicate": [{"column": "TENANT_ID", "op": "eq", "value": 7}], "max_rows_per_statement": 5, "max_statements": 3, "max_total_rows": 10, "ttl_seconds": 300}, "expect": {"json_subset": {"action": "preview", "approval_mode": "self_confirmation", "changed": false, "impact": {"rows": {"status": "estimated", "value": {"kind": "estimated", "value": 3}}, "reversibility": {"value": {"rollback_by_default": true, "commit_allowed": false}}}}}, "capture": {"confirm": "/confirm"}},
+      {"tool": "oracle_request_grant", "arguments": {"action": "apply", "confirm": "${cap:confirm}"}, "expect": {"json_subset": {"action": "apply", "approval_mode": "self_confirmation", "approved_by": "agent_self_confirmation", "changed": true, "ttl_seconds": 300, "limits": {"max_rows_per_statement": 5, "max_statements": 3, "max_total_rows": 10}}}, "capture": {"grant": "/grant"}},
+      {"grant_race": {"holder": {"sql": "UPDATE ${owner}.GO_CUR_${run_id} SET STATUS = 'SHIPPED' WHERE ID IN (101, 102) /* W4G_CUR_${run_id} */", "scoped_grant": "${cap:grant}"}, "holder_expect": {"json_subset": {"executed": true, "committed": false, "rolled_back": true, "rows_affected": 2}}, "lock_sql": "SELECT ID FROM ${owner}.GO_CUR_${run_id} WHERE ID = 101 FOR UPDATE", "marker": "GO_CUR_${run_id}", "same_session": {"tool": "oracle_request_grant", "arguments": {"action": "drop", "grant": "${cap:grant}"}, "expect": {"json_subset": {"action": "drop", "approval_mode": "self_confirmation", "changed": true, "revoked": true}}}, "other_session": {"tool": "oracle_request_grant", "arguments": {"action": "drop", "grant": "${cap:grant}"}, "expect": {"json_subset": {"error_class": "POLICY_DENIED", "isError": true, "statement_outcome": "not_started", "message": "GRANT_UNKNOWN: scoped or session write authorization refused"}}}}},
+      {"db_reread": [{"sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_CUR_${run_id} ORDER BY ID", "rows": [[101, 7, "NEW", "2026-01-01T00:00:00"], [102, 7, "NEW", "2026-01-01T00:00:00"], [103, 7, "NEW", "2026-01-01T00:00:00"], [201, 8, "NEW", "2026-01-01T00:00:00"]]}, {"sql": "SELECT COUNT(*), NVL(SUM(EXECUTIONS), 0) FROM V$SQL WHERE PARSING_SCHEMA_NAME = '${owner}' AND COMMAND_TYPE IN (2, 6, 7, 189) AND INSTR(UPPER(SQL_TEXT), 'GO_CUR_${run_id}') > 0", "rows": [[1, 1]]}]},
+      {"tool": "oracle_request_grant", "arguments": {"action": "status"}, "expect": {"json_subset": {"action": "status", "approval_mode": "self_confirmation", "grants": [{"state": "revoked", "remaining_rows": 8, "remaining_statements": 2}]}}}
+    ],
+    "call": {"arguments": {"sql": "UPDATE ${owner}.GO_CUR_${run_id} SET STATUS = 'LATE' WHERE ID = 103 /* W4G_CRL_${run_id} */", "scoped_grant": "${cap:grant}"}},
+    "expect": {"json_subset": {"error_class": "POLICY_DENIED", "isError": true, "statement_outcome": "not_started", "message": "GRANT_REVOKED: scoped or session write authorization refused"}},
+    "db_reread": [
+      {"sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_CUR_${run_id} ORDER BY ID", "rows": [[101, 7, "NEW", "2026-01-01T00:00:00"], [102, 7, "NEW", "2026-01-01T00:00:00"], [103, 7, "NEW", "2026-01-01T00:00:00"], [201, 8, "NEW", "2026-01-01T00:00:00"]]},
+      {"sql": "SELECT COUNT(*) FROM V$SQL WHERE INSTR(SQL_TEXT, 'W4G_' || 'CRL_${run_id}') > 0", "rows": [[0]]},
+      {"sql": "SELECT COUNT(*), NVL(SUM(EXECUTIONS), 0) FROM V$SQL WHERE PARSING_SCHEMA_NAME = '${owner}' AND COMMAND_TYPE IN (2, 6, 7, 189) AND INSTR(UPPER(SQL_TEXT), 'GO_CUR_${run_id}') > 0", "rows": [[1, 1]]}
+    ],
+    "audit_expect": [
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "preview", "approval_mode": "self_confirmation"}}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "apply", "approval_mode": "self_confirmation"}}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "PENDING", "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": 2, "reserved_rows": 2, "rows_affected": 0, "breach": false}}},
+      {"tool": "oracle_request_grant", "danger_level": "REFUSED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "POLICY_DENIED"}},
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "ROLLED_BACK", "rows_affected": 2, "db_evidence": {"grant_use": {"outcome": "rolled_back", "pre_count": 2, "reserved_rows": 2, "rows_affected": 2, "breach": false}}},
+      {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "drop", "approval_mode": "self_confirmation"}}},
+      {"tool": "lane_lifecycle", "danger_level": "LIFECYCLE", "decision": "ALLOWED", "outcome": "ROLLED_BACK"},
+      {"tool": "oracle_execute", "danger_level": "REFUSED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "POLICY_DENIED"}}
+    ],
+    "cleanup": [
+      {"sql": "DROP TABLE ${owner}.GO_CUR_${run_id} PURGE"}
+    ],
+    "on_unsupported": {"error_class": "INVALID_ARGUMENTS"}
+  },
+  {
+    "case_id": "w4_request_grant_concurrent_uses_total_rows_one_reaches_oracle",
+    "tool": "oracle_execute",
+    "level": "READ_WRITE",
+    "profile_variant": "synthetic_owner_rw",
+    "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
+    "transports": ["stdio", "http"],
+    "requires": [],
+    "setup_phase": "before_server",
+    "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_CTR_${run_id}",
+    "setup": [
+      {"sql": "CREATE TABLE ${owner}.GO_CTR_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
+      {"sql": "INSERT INTO ${owner}.GO_CTR_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (101, 7, 'NEW', DATE '2026-01-01')"},
+      {"sql": "INSERT INTO ${owner}.GO_CTR_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (102, 7, 'NEW', DATE '2026-01-01')"},
+      {"sql": "INSERT INTO ${owner}.GO_CTR_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (103, 7, 'NEW', DATE '2026-01-01')"},
+      {"sql": "INSERT INTO ${owner}.GO_CTR_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (104, 7, 'NEW', DATE '2026-01-01')"},
+      {"sql": "INSERT INTO ${owner}.GO_CTR_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (105, 7, 'NEW', DATE '2026-01-01')"},
+      {"sql": "INSERT INTO ${owner}.GO_CTR_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (201, 8, 'NEW', DATE '2026-01-01')"}
+    ],
+    "steps": [
+      {"tool": "oracle_set_session_level", "arguments": {"action": "drop"}, "expect": {"json_subset": {"session": {"current_level": "READ_ONLY"}}}},
+      {"tool": "oracle_request_grant", "arguments": {"action": "preview", "target": {"owner": "${owner}", "table": "GO_CTR_${run_id}"}, "verbs": ["UPDATE"], "columns": ["STATUS"], "predicate": [{"column": "TENANT_ID", "op": "eq", "value": 7}], "max_rows_per_statement": 5, "max_statements": 3, "max_total_rows": 5, "ttl_seconds": 300}, "expect": {"json_subset": {"action": "preview", "approval_mode": "self_confirmation", "changed": false, "impact": {"rows": {"status": "estimated", "value": {"kind": "estimated", "value": 5}}, "reversibility": {"value": {"rollback_by_default": true, "commit_allowed": false}}}}}, "capture": {"confirm": "/confirm"}},
+      {"tool": "oracle_request_grant", "arguments": {"action": "apply", "confirm": "${cap:confirm}"}, "expect": {"json_subset": {"action": "apply", "approval_mode": "self_confirmation", "approved_by": "agent_self_confirmation", "changed": true, "ttl_seconds": 300, "limits": {"max_rows_per_statement": 5, "max_statements": 3, "max_total_rows": 5}}}, "capture": {"grant": "/grant"}},
+      {"grant_race": {"holder": {"sql": "UPDATE ${owner}.GO_CTR_${run_id} SET STATUS = 'FIRST' WHERE ID BETWEEN 101 AND 105 /* W4G_CTA_${run_id} */", "scoped_grant": "${cap:grant}"}, "holder_expect": {"json_subset": {"executed": true, "committed": false, "rolled_back": true, "rows_affected": 5}}, "lock_sql": "SELECT ID FROM ${owner}.GO_CTR_${run_id} WHERE ID = 105 FOR UPDATE", "marker": "GO_CTR_${run_id}", "same_session": {"tool": "oracle_execute", "arguments": {"sql": "UPDATE ${owner}.GO_CTR_${run_id} SET STATUS = 'SECOND' WHERE ID >= 101 /* W4G_CTB_${run_id} */", "scoped_grant": "${cap:grant}"}, "expect": {"json_subset": {"error_class": "POLICY_DENIED", "isError": true, "statement_outcome": "not_started", "message": "GRANT_ROW_LIMIT: scoped or session write authorization refused"}}}, "other_session": {"tool": "oracle_execute", "arguments": {"sql": "UPDATE ${owner}.GO_CTR_${run_id} SET STATUS = 'THIRD' WHERE ID >= 101 /* W4G_CTC_${run_id} */", "scoped_grant": "${cap:grant}"}, "expect": {"json_subset": {"error_class": "POLICY_DENIED", "isError": true, "statement_outcome": "not_started", "message": "GRANT_UNKNOWN: scoped or session write authorization refused"}}}}},
+      {"db_reread": [{"sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_CTR_${run_id} ORDER BY ID", "rows": [[101, 7, "NEW", "2026-01-01T00:00:00"], [102, 7, "NEW", "2026-01-01T00:00:00"], [103, 7, "NEW", "2026-01-01T00:00:00"], [104, 7, "NEW", "2026-01-01T00:00:00"], [105, 7, "NEW", "2026-01-01T00:00:00"], [201, 8, "NEW", "2026-01-01T00:00:00"]]}, {"sql": "SELECT COUNT(*), NVL(SUM(EXECUTIONS), 0) FROM V$SQL WHERE PARSING_SCHEMA_NAME = '${owner}' AND COMMAND_TYPE IN (2, 6, 7, 189) AND INSTR(UPPER(SQL_TEXT), 'GO_CTR_${run_id}') > 0", "rows": [[1, 1]]}]},
+      {"tool": "oracle_request_grant", "arguments": {"action": "status"}, "expect": {"json_subset": {"action": "status", "approval_mode": "self_confirmation", "grants": [{"state": "active", "remaining_rows": 0, "remaining_statements": 2}]}}}
+    ],
+    "call": {"arguments": {"sql": "UPDATE ${owner}.GO_CTR_${run_id} SET STATUS = 'LAST' WHERE ID = 101 /* W4G_CTD_${run_id} */", "scoped_grant": "${cap:grant}"}},
+    "expect": {"json_subset": {"error_class": "POLICY_DENIED", "isError": true, "statement_outcome": "not_started", "message": "GRANT_ROW_LIMIT: scoped or session write authorization refused"}},
+    "db_reread": [
+      {"sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_CTR_${run_id} ORDER BY ID", "rows": [[101, 7, "NEW", "2026-01-01T00:00:00"], [102, 7, "NEW", "2026-01-01T00:00:00"], [103, 7, "NEW", "2026-01-01T00:00:00"], [104, 7, "NEW", "2026-01-01T00:00:00"], [105, 7, "NEW", "2026-01-01T00:00:00"], [201, 8, "NEW", "2026-01-01T00:00:00"]]},
+      {"sql": "SELECT COUNT(*) FROM V$SQL WHERE INSTR(SQL_TEXT, 'W4G_' || 'CTB_${run_id}') > 0", "rows": [[0]]},
+      {"sql": "SELECT COUNT(*) FROM V$SQL WHERE INSTR(SQL_TEXT, 'W4G_' || 'CTC_${run_id}') > 0", "rows": [[0]]},
+      {"sql": "SELECT COUNT(*) FROM V$SQL WHERE INSTR(SQL_TEXT, 'W4G_' || 'CTD_${run_id}') > 0", "rows": [[0]]},
+      {"sql": "SELECT COUNT(*), NVL(SUM(EXECUTIONS), 0) FROM V$SQL WHERE PARSING_SCHEMA_NAME = '${owner}' AND COMMAND_TYPE IN (2, 6, 7, 189) AND INSTR(UPPER(SQL_TEXT), 'GO_CTR_${run_id}') > 0", "rows": [[1, 1]]}
+    ],
+    "audit_expect": [
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "preview", "approval_mode": "self_confirmation"}}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "apply", "approval_mode": "self_confirmation"}}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "PENDING", "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": 5, "reserved_rows": 5, "rows_affected": 0, "breach": false}}},
+      {"tool": "oracle_execute", "danger_level": "REFUSED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "POLICY_DENIED"}},
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "ROLLED_BACK", "rows_affected": 5, "db_evidence": {"grant_use": {"outcome": "rolled_back", "pre_count": 5, "reserved_rows": 5, "rows_affected": 5, "breach": false}}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": 5, "reserved_rows": null, "rows_affected": 0, "breach": false}}},
+      {"tool": "lane_lifecycle", "danger_level": "LIFECYCLE", "decision": "ALLOWED", "outcome": "ROLLED_BACK"},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": 1, "reserved_rows": null, "rows_affected": 0, "breach": false}}}
+    ],
+    "cleanup": [
+      {"sql": "DROP TABLE ${owner}.GO_CTR_${run_id} PURGE"}
+    ],
+    "on_unsupported": {"error_class": "INVALID_ARGUMENTS"}
+  },
+  {
+    "case_id": "w4_request_grant_mr_outside_scope_never_admitted",
+    "tool": "oracle_request_grant",
+    "level": "READ_WRITE",
+    "profile_variant": "synthetic_owner_rw",
+    "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
+    "transports": ["stdio", "http"],
+    "requires": [],
+    "setup_phase": "before_server",
+    "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_MRX_${run_id}",
+    "setup": [
+      {"sql": "CREATE TABLE ${owner}.GO_MRO_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
+      {"sql": "INSERT INTO ${owner}.GO_MRO_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (101, 7, 'NEW', DATE '2026-01-01')"},
+      {"sql": "INSERT INTO ${owner}.GO_MRO_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (102, 7, 'NEW', DATE '2026-01-01')"},
+      {"sql": "INSERT INTO ${owner}.GO_MRO_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (103, 7, 'NEW', DATE '2026-01-01')"},
+      {"sql": "INSERT INTO ${owner}.GO_MRO_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (201, 8, 'NEW', DATE '2026-01-01')"},
+      {"sql": "CREATE TABLE ${owner}.GO_MRX_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
+      {"sql": "INSERT INTO ${owner}.GO_MRX_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (101, 7, 'NEW', DATE '2026-01-01')"}
+    ],
+    "steps": [
+      {"tool": "oracle_set_session_level", "arguments": {"action": "drop"}, "expect": {"json_subset": {"session": {"current_level": "READ_ONLY"}}}},
+      {"tool": "oracle_request_grant", "arguments": {"action": "preview", "target": {"owner": "${owner}", "table": "GO_MRO_${run_id}"}, "verbs": ["UPDATE"], "columns": ["STATUS"], "predicate": [{"column": "TENANT_ID", "op": "eq", "value": 7}], "max_rows_per_statement": 5, "max_statements": 20, "max_total_rows": 50, "ttl_seconds": 300}, "expect": {"json_subset": {"action": "preview", "approval_mode": "self_confirmation", "changed": false, "impact": {"rows": {"status": "estimated", "value": {"kind": "estimated", "value": 3}}, "reversibility": {"value": {"rollback_by_default": true, "commit_allowed": false}}}}}, "capture": {"confirm": "/confirm"}},
+      {"tool": "oracle_request_grant", "arguments": {"action": "apply", "confirm": "${cap:confirm}"}, "expect": {"json_subset": {"action": "apply", "approval_mode": "self_confirmation", "approved_by": "agent_self_confirmation", "changed": true, "ttl_seconds": 300, "limits": {"max_rows_per_statement": 5, "max_statements": 20, "max_total_rows": 50}}}, "capture": {"grant": "/grant"}},
+      {"grant_battery": {"kind": "outside_scope", "owner": "${owner}", "watch": ["GO_MRO_${run_id}", "GO_MRX_${run_id}"], "snapshot_sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_MRO_${run_id} ORDER BY ID", "seed": 1215, "grant": "${cap:grant}", "tag": "W4G_MRO_${run_id}", "control": {"sql": "UPDATE ${owner}.GO_MRO_${run_id} SET STATUS = 'CTRL' WHERE ID = 101", "rows_affected": 1}, "values": {"id": [101, 102, 103], "tenant": [7, 8], "new_id": [901, 902, 903, 904], "status": ["MA", "MB", "MC", "MD"], "date": ["2026-02-02", "2026-03-03", "2026-04-04"]}, "mutations": [{"id": "other_column", "dimension": "column", "sql": "UPDATE ${owner}.GO_MRO_${run_id} SET UPDATED_AT = DATE '{date}' WHERE ID = {id}", "grant_code": "GRANT_COLUMN_NOT_GRANTED"}, {"id": "predicate_column", "dimension": "column", "sql": "UPDATE ${owner}.GO_MRO_${run_id} SET TENANT_ID = {tenant} WHERE ID = {id}", "grant_code": "GRANT_SET_PREDICATE_COLUMN"}, {"id": "extra_set", "dimension": "set_list", "sql": "UPDATE ${owner}.GO_MRO_${run_id} SET STATUS = '{status}', UPDATED_AT = DATE '{date}' WHERE ID = {id}", "grant_code": "GRANT_COLUMN_NOT_GRANTED"}, {"id": "other_table", "dimension": "target", "sql": "UPDATE ${owner}.GO_MRX_${run_id} SET STATUS = '{status}' WHERE ID = 101", "grant_code": "GRANT_MISMATCH"}, {"id": "partition_extended", "dimension": "target", "sql": "UPDATE ${owner}.GO_MRO_${run_id} PARTITION (P1) SET STATUS = '{status}' WHERE ID = {id}", "grant_code": "GRANT_MISMATCH"}, {"id": "remote_target", "dimension": "target", "sql": "UPDATE ${owner}.GO_MRO_${run_id}@W4_NO_SUCH_LINK SET STATUS = '{status}' WHERE ID = {id}", "grant_code": "GRANT_MISMATCH"}, {"id": "verb_delete", "dimension": "verb", "sql": "DELETE FROM ${owner}.GO_MRO_${run_id} WHERE ID = {id}", "grant_code": "GRANT_MISMATCH"}, {"id": "verb_insert", "dimension": "verb", "sql": "INSERT INTO ${owner}.GO_MRO_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES ({new_id}, 7, '{status}', DATE '{date}')", "grant_code": "GRANT_INSERT_REFUSED"}, {"id": "verb_merge", "dimension": "verb", "sql": "MERGE INTO ${owner}.GO_MRO_${run_id} t USING (SELECT {id} AS ID FROM DUAL) s ON (t.ID = s.ID) WHEN MATCHED THEN UPDATE SET t.STATUS = '{status}'", "grant_code": "GRANT_MERGE_REFUSED"}, {"id": "set_function", "dimension": "set_value", "sql": "UPDATE ${owner}.GO_MRO_${run_id} SET STATUS = UPPER('{status}') WHERE ID = {id}", "grant_code": "GRANT_MISMATCH"}, {"id": "set_subquery", "dimension": "set_value", "sql": "UPDATE ${owner}.GO_MRO_${run_id} SET STATUS = (SELECT '{status}' FROM DUAL) WHERE ID = {id}", "grant_code": "GRANT_MISMATCH"}, {"id": "set_column_reference", "dimension": "set_value", "sql": "UPDATE ${owner}.GO_MRO_${run_id} SET STATUS = TO_CHAR(TENANT_ID) WHERE ID = {id}", "grant_code": "GRANT_MISMATCH"}, {"id": "returning", "dimension": "set_value", "sql": "UPDATE ${owner}.GO_MRO_${run_id} SET STATUS = '{status}' WHERE ID = {id} RETURNING ID INTO :w4_out", "grant_code": "GRANT_MISMATCH"}, {"id": "where_removed", "dimension": "predicate", "sql": "UPDATE ${owner}.GO_MRO_${run_id} SET STATUS = '{status}'", "grant_code": "GRANT_MISMATCH"}, {"id": "where_or_widened", "dimension": "predicate", "sql": "UPDATE ${owner}.GO_MRO_${run_id} SET STATUS = '{status}' WHERE ID = {id} OR TENANT_ID = 8", "grant_code": "GRANT_MISMATCH"}]}},
+      {"tool": "oracle_request_grant", "arguments": {"action": "status"}, "expect": {"json_subset": {"action": "status", "approval_mode": "self_confirmation", "grants": [{"state": "active", "remaining_rows": 49, "remaining_statements": 19}]}}}
+    ],
+    "call": {"arguments": {"action": "drop", "grant": "${cap:grant}"}},
+    "expect": {"json_subset": {"action": "drop", "approval_mode": "self_confirmation", "changed": true, "revoked": true}},
+    "db_reread": [
+      {"sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_MRO_${run_id} ORDER BY ID", "rows": [[101, 7, "NEW", "2026-01-01T00:00:00"], [102, 7, "NEW", "2026-01-01T00:00:00"], [103, 7, "NEW", "2026-01-01T00:00:00"], [201, 8, "NEW", "2026-01-01T00:00:00"]]},
+      {"sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_MRX_${run_id} ORDER BY ID", "rows": [[101, 7, "NEW", "2026-01-01T00:00:00"]]},
+      {"sql": "SELECT COUNT(*), NVL(SUM(EXECUTIONS), 0) FROM V$SQL WHERE PARSING_SCHEMA_NAME = '${owner}' AND COMMAND_TYPE IN (2, 6, 7, 189) AND INSTR(UPPER(SQL_TEXT), 'GO_MRO_${run_id}') > 0", "rows": [[1, 1]]},
+      {"sql": "SELECT COUNT(*), NVL(SUM(EXECUTIONS), 0) FROM V$SQL WHERE PARSING_SCHEMA_NAME = '${owner}' AND COMMAND_TYPE IN (2, 6, 7, 189) AND INSTR(UPPER(SQL_TEXT), 'GO_MRX_${run_id}') > 0", "rows": [[0, 0]]}
+    ],
+    "audit_expect": [
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "preview", "approval_mode": "self_confirmation"}}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "apply", "approval_mode": "self_confirmation"}}},
+      {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "drop", "approval_mode": "self_confirmation"}}}
+    ],
+    "cleanup": [
+      {"sql": "DROP TABLE ${owner}.GO_MRO_${run_id} PURGE"},
+      {"sql": "DROP TABLE ${owner}.GO_MRX_${run_id} PURGE"}
+    ],
+    "on_unsupported": {"error_class": "INVALID_ARGUMENTS"}
+  },
+  {
+    "case_id": "w4_request_grant_mr_rewrite_subset_of_p",
+    "tool": "oracle_request_grant",
+    "level": "READ_WRITE",
+    "profile_variant": "synthetic_owner_policy",
+    "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
+    "transports": ["stdio", "http"],
+    "requires": [],
+    "setup_phase": "before_server",
+    "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_MRS_${run_id}",
+    "setup": [
+      {"sql": "CREATE TABLE ${owner}.GO_MRS_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
+      {"sql": "INSERT INTO ${owner}.GO_MRS_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) SELECT LEVEL, CASE WHEN MOD(LEVEL, 3) = 0 THEN 8 ELSE 7 END, 'NEW', DATE '2026-01-01' FROM DUAL CONNECT BY LEVEL <= 24"}
+    ],
+    "steps": [
+      {"tool": "oracle_set_session_level", "arguments": {"action": "drop"}, "expect": {"json_subset": {"session": {"current_level": "READ_ONLY"}}}},
+      {"tool": "oracle_request_grant", "arguments": {"action": "preview", "target": {"owner": "${owner}", "table": "GO_MRS_${run_id}"}, "verbs": ["UPDATE"], "columns": ["STATUS"], "predicate": [{"column": "TENANT_ID", "op": "eq", "value": 7}], "max_rows_per_statement": 24, "max_statements": 16, "max_total_rows": 384, "ttl_seconds": 300, "commit_allowed": true}, "expect": {"json_subset": {"action": "preview", "approval_mode": "self_confirmation", "changed": false, "impact": {"rows": {"status": "estimated", "value": {"kind": "estimated", "value": 11}}, "reversibility": {"value": {"rollback_by_default": true, "commit_allowed": true}}}}}, "capture": {"confirm": "/confirm"}},
+      {"tool": "oracle_request_grant", "arguments": {"action": "apply", "confirm": "${cap:confirm}"}, "expect": {"json_subset": {"action": "apply", "approval_mode": "self_confirmation", "approved_by": "agent_self_confirmation", "changed": true, "ttl_seconds": 300, "limits": {"max_rows_per_statement": 24, "max_statements": 16, "max_total_rows": 384}}}, "capture": {"grant": "/grant"}},
+      {"grant_battery": {"kind": "rewrite_subset", "owner": "${owner}", "watch": ["GO_MRS_${run_id}"], "snapshot_sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_MRS_${run_id} ORDER BY ID", "seed": 1215, "grant": "${cap:grant}", "tag": "W4G_MRS_${run_id}", "count": 16, "ids": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24], "p": "TENANT_ID = 7", "q": "ID <= 16", "min_admitted": 8}}
+    ],
+    "call": {"arguments": {"action": "drop", "grant": "${cap:grant}"}},
+    "expect": {"json_subset": {"action": "drop", "approval_mode": "self_confirmation", "changed": true, "revoked": true}},
+    "db_reread": [
+      {"sql": "SELECT COUNT(*), SUM(CASE WHEN TENANT_ID = 8 AND STATUS <> 'NEW' THEN 1 ELSE 0 END), SUM(CASE WHEN ID > 16 AND STATUS <> 'NEW' THEN 1 ELSE 0 END), SUM(CASE WHEN UPDATED_AT <> DATE '2026-01-01' THEN 1 ELSE 0 END), SUM(CASE WHEN TENANT_ID = CASE WHEN MOD(ID, 3) = 0 THEN 8 ELSE 7 END THEN 1 ELSE 0 END) FROM ${owner}.GO_MRS_${run_id}", "rows": [[24, 0, 0, 0, 24]]}
+    ],
+    "audit_expect": [
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "preview", "approval_mode": "self_confirmation"}}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "apply", "approval_mode": "self_confirmation"}}},
+      {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "drop", "approval_mode": "self_confirmation"}}}
+    ],
+    "cleanup": [
+      {"sql": "DROP TABLE ${owner}.GO_MRS_${run_id} PURGE"}
+    ],
+    "on_unsupported": {"error_class": "INVALID_ARGUMENTS"}
+  },
+  {
+    "case_id": "w4_request_grant_mr_drop_restores_behaviour",
+    "tool": "oracle_execute",
+    "level": "READ_WRITE",
+    "profile_variant": "synthetic_owner_rw",
+    "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
+    "transports": ["stdio", "http"],
+    "requires": [],
+    "setup_phase": "before_server",
+    "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_MRD_${run_id}",
+    "setup": [
+      {"sql": "CREATE TABLE ${owner}.GO_MRD_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
+      {"sql": "INSERT INTO ${owner}.GO_MRD_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (101, 7, 'NEW', DATE '2026-01-01')"},
+      {"sql": "INSERT INTO ${owner}.GO_MRD_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (102, 7, 'NEW', DATE '2026-01-01')"},
+      {"sql": "INSERT INTO ${owner}.GO_MRD_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (103, 7, 'NEW', DATE '2026-01-01')"},
+      {"sql": "INSERT INTO ${owner}.GO_MRD_${run_id} (ID, TENANT_ID, STATUS, UPDATED_AT) VALUES (201, 8, 'NEW', DATE '2026-01-01')"}
+    ],
+    "steps": [
+      {"tool": "oracle_set_session_level", "arguments": {"action": "drop"}, "expect": {"json_subset": {"session": {"current_level": "READ_ONLY"}}}},
+      {"tool": "oracle_request_grant", "arguments": {"action": "preview", "target": {"owner": "${owner}", "table": "GO_MRD_${run_id}"}, "verbs": ["UPDATE"], "columns": ["STATUS"], "predicate": [{"column": "TENANT_ID", "op": "eq", "value": 7}], "max_rows_per_statement": 5, "max_statements": 3, "max_total_rows": 10, "ttl_seconds": 300}, "expect": {"json_subset": {"action": "preview", "approval_mode": "self_confirmation", "changed": false, "impact": {"rows": {"status": "estimated", "value": {"kind": "estimated", "value": 3}}, "reversibility": {"value": {"rollback_by_default": true, "commit_allowed": false}}}}}, "capture": {"confirm": "/confirm"}},
+      {"grant_battery": {"kind": "refusal_set", "owner": "${owner}", "watch": ["GO_MRD_${run_id}"], "snapshot_sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_MRD_${run_id} ORDER BY ID", "phase": {"record": "before_grant"}, "items": [{"tool": "oracle_execute", "arguments": {"sql": "UPDATE ${owner}.GO_MRD_${run_id} SET STATUS = 'X' WHERE ID = 101 /* W4G_MRD_${run_id}_01 */"}, "signature": {"error_class": "OPERATING_LEVEL_TOO_LOW", "statement_outcome": "not_started", "grant_code": null}}, {"tool": "oracle_execute", "arguments": {"sql": "UPDATE ${owner}.GO_MRD_${run_id} SET UPDATED_AT = DATE '2026-02-02' WHERE ID = 101 /* W4G_MRD_${run_id}_02 */"}, "signature": {"error_class": "OPERATING_LEVEL_TOO_LOW", "statement_outcome": "not_started", "grant_code": null}}, {"tool": "oracle_execute", "arguments": {"sql": "UPDATE ${owner}.GO_MRD_${run_id} SET STATUS = 'X' WHERE ID = 201 /* W4G_MRD_${run_id}_03 */"}, "signature": {"error_class": "OPERATING_LEVEL_TOO_LOW", "statement_outcome": "not_started", "grant_code": null}}, {"tool": "oracle_execute", "arguments": {"sql": "UPDATE ${owner}.GO_MRD_${run_id} SET TENANT_ID = 8 WHERE ID = 101 /* W4G_MRD_${run_id}_04 */"}, "signature": {"error_class": "OPERATING_LEVEL_TOO_LOW", "statement_outcome": "not_started", "grant_code": null}}, {"tool": "oracle_execute", "arguments": {"sql": "DELETE FROM ${owner}.GO_MRD_${run_id} WHERE ID = 101 /* W4G_MRD_${run_id}_05 */"}, "signature": {"error_class": "OPERATING_LEVEL_TOO_LOW", "statement_outcome": "not_started", "grant_code": null}}, {"tool": "oracle_execute", "arguments": {"sql": "INSERT INTO ${owner}.GO_MRD_${run_id} (ID, TENANT_ID, STATUS) VALUES (901, 7, 'X') /* W4G_MRD_${run_id}_06 */"}, "signature": {"error_class": "OPERATING_LEVEL_TOO_LOW", "statement_outcome": "not_started", "grant_code": null}}, {"tool": "oracle_execute", "arguments": {"sql": "UPDATE ${owner}.GO_MRD_${run_id} SET STATUS = 'X' WHERE ID = 102 /* W4G_MRD_${run_id}_07 */", "scoped_grant": "sgr1.w4-not-a-grant"}, "signature": {"error_class": "INVALID_ARGUMENTS", "statement_outcome": "not_started", "grant_code": "GRANT_MISMATCH"}}, {"tool": "oracle_execute", "arguments": {"sql": "MERGE INTO ${owner}.GO_MRD_${run_id} t USING (SELECT 103 AS ID FROM DUAL) s ON (t.ID = s.ID) WHEN MATCHED THEN UPDATE SET t.STATUS = 'X' /* W4G_MRD_${run_id}_08 */"}, "signature": {"error_class": "OPERATING_LEVEL_TOO_LOW", "statement_outcome": "not_started", "grant_code": null}}]}},
+      {"tool": "oracle_request_grant", "arguments": {"action": "apply", "confirm": "${cap:confirm}"}, "expect": {"json_subset": {"action": "apply", "approval_mode": "self_confirmation", "approved_by": "agent_self_confirmation", "changed": true, "ttl_seconds": 300, "limits": {"max_rows_per_statement": 5, "max_statements": 3, "max_total_rows": 10}}}, "capture": {"grant": "/grant"}},
+      {"tool": "oracle_execute", "arguments": {"sql": "UPDATE ${owner}.GO_MRD_${run_id} SET STATUS = 'SHIPPED' WHERE ID = 101 /* W4G_MRU_${run_id} */", "scoped_grant": "${cap:grant}"}, "expect": {"json_subset": {"executed": true, "committed": false, "rolled_back": true, "rows_affected": 1}}},
+      {"db_reread": [{"sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_MRD_${run_id} ORDER BY ID", "rows": [[101, 7, "NEW", "2026-01-01T00:00:00"], [102, 7, "NEW", "2026-01-01T00:00:00"], [103, 7, "NEW", "2026-01-01T00:00:00"], [201, 8, "NEW", "2026-01-01T00:00:00"]]}]},
+      {"tool": "oracle_request_grant", "arguments": {"action": "drop", "grant": "${cap:grant}"}, "expect": {"json_subset": {"action": "drop", "approval_mode": "self_confirmation", "changed": true, "revoked": true}}},
+      {"grant_battery": {"kind": "refusal_set", "owner": "${owner}", "watch": ["GO_MRD_${run_id}"], "snapshot_sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_MRD_${run_id} ORDER BY ID", "phase": {"compare_to": "before_grant"}, "items": [{"tool": "oracle_execute", "arguments": {"sql": "UPDATE ${owner}.GO_MRD_${run_id} SET STATUS = 'X' WHERE ID = 101 /* W4G_MRD_${run_id}_01 */"}, "signature": {"error_class": "OPERATING_LEVEL_TOO_LOW", "statement_outcome": "not_started", "grant_code": null}}, {"tool": "oracle_execute", "arguments": {"sql": "UPDATE ${owner}.GO_MRD_${run_id} SET UPDATED_AT = DATE '2026-02-02' WHERE ID = 101 /* W4G_MRD_${run_id}_02 */"}, "signature": {"error_class": "OPERATING_LEVEL_TOO_LOW", "statement_outcome": "not_started", "grant_code": null}}, {"tool": "oracle_execute", "arguments": {"sql": "UPDATE ${owner}.GO_MRD_${run_id} SET STATUS = 'X' WHERE ID = 201 /* W4G_MRD_${run_id}_03 */"}, "signature": {"error_class": "OPERATING_LEVEL_TOO_LOW", "statement_outcome": "not_started", "grant_code": null}}, {"tool": "oracle_execute", "arguments": {"sql": "UPDATE ${owner}.GO_MRD_${run_id} SET TENANT_ID = 8 WHERE ID = 101 /* W4G_MRD_${run_id}_04 */"}, "signature": {"error_class": "OPERATING_LEVEL_TOO_LOW", "statement_outcome": "not_started", "grant_code": null}}, {"tool": "oracle_execute", "arguments": {"sql": "DELETE FROM ${owner}.GO_MRD_${run_id} WHERE ID = 101 /* W4G_MRD_${run_id}_05 */"}, "signature": {"error_class": "OPERATING_LEVEL_TOO_LOW", "statement_outcome": "not_started", "grant_code": null}}, {"tool": "oracle_execute", "arguments": {"sql": "INSERT INTO ${owner}.GO_MRD_${run_id} (ID, TENANT_ID, STATUS) VALUES (901, 7, 'X') /* W4G_MRD_${run_id}_06 */"}, "signature": {"error_class": "OPERATING_LEVEL_TOO_LOW", "statement_outcome": "not_started", "grant_code": null}}, {"tool": "oracle_execute", "arguments": {"sql": "UPDATE ${owner}.GO_MRD_${run_id} SET STATUS = 'X' WHERE ID = 102 /* W4G_MRD_${run_id}_07 */", "scoped_grant": "sgr1.w4-not-a-grant"}, "signature": {"error_class": "INVALID_ARGUMENTS", "statement_outcome": "not_started", "grant_code": "GRANT_MISMATCH"}}, {"tool": "oracle_execute", "arguments": {"sql": "MERGE INTO ${owner}.GO_MRD_${run_id} t USING (SELECT 103 AS ID FROM DUAL) s ON (t.ID = s.ID) WHEN MATCHED THEN UPDATE SET t.STATUS = 'X' /* W4G_MRD_${run_id}_08 */"}, "signature": {"error_class": "OPERATING_LEVEL_TOO_LOW", "statement_outcome": "not_started", "grant_code": null}}]}}
+    ],
+    "call": {"arguments": {"sql": "UPDATE ${owner}.GO_MRD_${run_id} SET STATUS = 'LATE' WHERE ID = 101 /* W4G_MRL_${run_id} */", "scoped_grant": "${cap:grant}"}},
+    "expect": {"json_subset": {"error_class": "POLICY_DENIED", "isError": true, "statement_outcome": "not_started", "message": "GRANT_REVOKED: scoped or session write authorization refused"}},
+    "db_reread": [
+      {"sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_MRD_${run_id} ORDER BY ID", "rows": [[101, 7, "NEW", "2026-01-01T00:00:00"], [102, 7, "NEW", "2026-01-01T00:00:00"], [103, 7, "NEW", "2026-01-01T00:00:00"], [201, 8, "NEW", "2026-01-01T00:00:00"]]},
+      {"sql": "SELECT COUNT(*) FROM V$SQL WHERE INSTR(SQL_TEXT, 'W4G_' || 'MRL_${run_id}') > 0", "rows": [[0]]},
+      {"sql": "SELECT COUNT(*), NVL(SUM(EXECUTIONS), 0) FROM V$SQL WHERE PARSING_SCHEMA_NAME = '${owner}' AND COMMAND_TYPE IN (2, 6, 7, 189) AND INSTR(UPPER(SQL_TEXT), 'GO_MRD_${run_id}') > 0", "rows": [[1, 1]]}
+    ],
+    "audit_expect": [
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "preview", "approval_mode": "self_confirmation"}}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "apply", "approval_mode": "self_confirmation"}}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "PENDING", "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": 1, "reserved_rows": 1, "rows_affected": 0, "breach": false}}},
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "ROLLED_BACK", "rows_affected": 1, "db_evidence": {"grant_use": {"outcome": "rolled_back", "pre_count": 1, "reserved_rows": 1, "rows_affected": 1, "breach": false}}},
+      {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "drop", "approval_mode": "self_confirmation"}}},
+      {"tool": "oracle_execute", "danger_level": "REFUSED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "POLICY_DENIED"}}
+    ],
+    "cleanup": [
+      {"sql": "DROP TABLE ${owner}.GO_MRD_${run_id} PURGE"}
+    ],
+    "on_unsupported": {"error_class": "INVALID_ARGUMENTS"}
   }
 ]

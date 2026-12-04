@@ -36,6 +36,7 @@ from fixture import (admin_password, connect_admin, kill_session_sql, limited_na
 from scrub import scrub
 import aliases
 import custom_tools
+import grant_relations
 import impact
 import plsql
 
@@ -68,7 +69,8 @@ PROFILE_VARIANTS = {"masked", "synthetic_raw", "synthetic_owner", "synthetic_own
                     "trusted_views", "short_admin", "synthetic_owner_short", "synthetic_owner_policy"}
 # The run-owned sql_policy profile pins exact rules to these W13 cases' tables.
 POLICY_GRANT_CASES = {"w4_request_grant_policy_require_level_holds": "GO_PRL_",
-                      "w4_request_grant_policy_and_grant_predicates_conjoined": "GO_PPC_"}
+                      "w4_request_grant_policy_and_grant_predicates_conjoined": "GO_PPC_",
+                      "w4_request_grant_mr_rewrite_subset_of_p": "GO_MRS_"}
 # The one DDL a W13 drift case may run between grant apply and use.
 FIXTURE_TRIGGER_DDL = re.compile(
     r"\s*CREATE\s+TRIGGER\s+\$\{owner\}\.\w+_\$\{run_id\}\s.*\sON\s+\$\{owner\}\.\w+_\$\{run_id\}\s", re.I | re.S)
@@ -1238,6 +1240,17 @@ def validate_steps(case):
                     and case["case_id"].startswith("w4_request_grant_")
                     and case.get("profile_variant") == "synthetic_owner_rw",
                     "fixture_ddl is reserved for a run-owned trigger in a W13 grant case")
+        elif "grant_race" in step or "grant_battery" in step:
+            # W13 races and metamorphic relations: run-owned grant cases only.
+            try:
+                if "grant_race" in step:
+                    grant_relations.validate_race(case, step, index, steps)
+                else:
+                    grant_relations.validate_battery(case, step)
+            except grant_relations.RelationError as exc:
+                raise DriverError(str(exc)) from exc
+            for name in CAPTURE.findall(compact(step)):
+                require(name in known, f"step uses capture {name} before it is recorded")
         elif "wait_level" in step:
             require(set(step) == {"wait_level", "deadline_seconds"}
                     and step["wait_level"] in LEVELS
@@ -1267,6 +1280,10 @@ def validate_steps(case):
                     "audit_records step needs 1..4 exact records")
             for expected in step["audit_records"]:
                 validate_steps({**case, "steps": [{"audit_record": expected}]})
+    try:
+        grant_relations.validate_phases(steps)
+    except grant_relations.RelationError as exc:
+        raise DriverError(str(exc)) from exc
     for name in CAPTURE.findall(compact(case["call"]["arguments"])):
         require(name in known, f"call uses capture {name} that no step records")
 
@@ -2018,6 +2035,11 @@ effect = {{ kind = "require_level", level = "READ_WRITE" }}
 id = "w4-grant-q"
 match = {{ schema = "{owner}", object = "{POLICY_GRANT_CASES["w4_request_grant_policy_and_grant_predicates_conjoined"]}{run_owner_suffix}", verb = "update" }}
 effect = {{ kind = "require_predicate", sql_fragment = "ID <= 102" }}
+
+[[profiles.sql_policy.rules]]
+id = "w4-grant-mr-q"
+match = {{ schema = "{owner}", object = "{POLICY_GRANT_CASES["w4_request_grant_mr_rewrite_subset_of_p"]}{run_owner_suffix}", verb = "update" }}
+effect = {{ kind = "require_predicate", sql_fragment = "ID <= 16" }}
 '''
     if cross is not None:
         require(re.fullmatch(r"W4X_W4[0-9]{4}[A-F0-9]{6}", cross) is not None,
@@ -2714,7 +2736,7 @@ def session_level(client):
 
 def run_steps(client, case, row, binary, audit_path, env, connection, lane=None):
     """Run a multi-step case's steps in order; every step is verified, none is skipped."""
-    captures, observed = {}, []
+    captures, observed, phases = {}, [], {}
     audit_scope_start = len(audit_records(audit_path))
     for index, step in enumerate(case["steps"]):
         if "external_scn_capture" in step:
@@ -2771,6 +2793,16 @@ def run_steps(client, case, row, binary, audit_path, env, connection, lane=None)
                 time.sleep(0.25)
             observed.append({"step": index, "wait_grant_state": wanted["state"], "status_polls": polls})
             row["steps"] = observed
+        elif "grant_race" in step:
+            require(lane is not None, f"step {index}: a grant race needs the live lane")
+            row["steps"] = observed
+            grant_relations.race(sys.modules[__name__], client, case, step, index, captures,
+                                 connection, binary, env, lane, observed)
+        elif "grant_battery" in step:
+            # The battery records its observation in place, so a failing item stays in the JSONL row.
+            row["steps"] = observed
+            grant_relations.battery(sys.modules[__name__], client, case, step, index, captures,
+                                    connection, audit_path, binary, env, phases, observed)
         elif "tools_listed" in step:
             listed = list_tools(client)
             missing = [name for name in step["tools_listed"] if name not in listed]
@@ -3766,12 +3798,17 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
         if case["audit_expect"]:
             everything = audit_records(audit_path)
             records = everything[before:]
+            # A grant battery verified its own slice item by item; its exact records stand in the expectation.
+            expected_audit = grant_relations.with_battery_records(
+                case["audit_expect"], everything, before,
+                [step["audit_range"] for step in row.get("steps", []) if "grant_battery" in step],
+                case.get("audit_optional_prefix"))
             session_scn_denial = next((record for record in reversed(everything[:before])
                                        if record.get("tool") == "scn_capability_probe"), None)
             verified = audit_verify(binary, audit_path, env)
             row["audit"] = scrub(records)
             row["audit_verified"] = verified
-            records = verify_audit(case["audit_expect"], records, verified, case.get("audit_optional_prefix"),
+            records = verify_audit(expected_audit, records, verified, case.get("audit_optional_prefix"),
                                    session_scn_denial)
             if case.get("view_proof_audit"):
                 row["view_proof_audit"] = verify_view_proof_audit(
@@ -6763,6 +6800,7 @@ def selftest():
     independent_step_reread_selftest()
     killed_session_fixture_selftest()
     grant_step_selftest()
+    grant_relations.selftest(sys.modules[__name__])
     fixture_ddl_selftest()
     load_cases()
     expected_live_ids = {
