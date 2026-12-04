@@ -69,6 +69,9 @@ PROFILE_VARIANTS = {"masked", "synthetic_raw", "synthetic_owner", "synthetic_own
 # The run-owned sql_policy profile pins exact rules to these W13 cases' tables.
 POLICY_GRANT_CASES = {"w4_request_grant_policy_require_level_holds": "GO_PRL_",
                       "w4_request_grant_policy_and_grant_predicates_conjoined": "GO_PPC_"}
+# The one DDL a W13 drift case may run between grant apply and use.
+FIXTURE_TRIGGER_DDL = re.compile(
+    r"\s*CREATE\s+TRIGGER\s+\$\{owner\}\.\w+_\$\{run_id\}\s.*\sON\s+\$\{owner\}\.\w+_\$\{run_id\}\s", re.I | re.S)
 # OAuth scope strings the synthetic HTTP issuer may narrow a single request to.
 OAUTH_STEP_SCOPES = {"oracle:read", "oracle:read oracle:write", "oracle:read oracle:ddl",
                      "oracle:read oracle:admin"}
@@ -1225,6 +1228,16 @@ def validate_steps(case):
                     and case["case_id"].startswith("w4_request_grant_")
                     and case.get("profile_variant") == "synthetic_owner_rw",
                     "kill_served_sessions is reserved for run-owned W13 grant cases")
+        elif "fixture_ddl" in step:
+            # Mid-case drift injection: only a trigger on a run-owned table of a W13 grant case.
+            ddl = step["fixture_ddl"]
+            require(set(step) == {"fixture_ddl"} and isinstance(ddl, list) and 1 <= len(ddl) <= 2
+                    and all(isinstance(action, dict) and set(action) == {"sql"}
+                            and isinstance(action["sql"], str)
+                            and FIXTURE_TRIGGER_DDL.match(action["sql"]) for action in ddl)
+                    and case["case_id"].startswith("w4_request_grant_")
+                    and case.get("profile_variant") == "synthetic_owner_rw",
+                    "fixture_ddl is reserved for a run-owned trigger in a W13 grant case")
         elif "wait_level" in step:
             require(set(step) == {"wait_level", "deadline_seconds"}
                     and step["wait_level"] in LEVELS
@@ -2763,6 +2776,10 @@ def run_steps(client, case, row, binary, audit_path, env, connection, lane=None)
             missing = [name for name in step["tools_listed"] if name not in listed]
             require(not missing, f"step {index}: tools/list lacks {missing}")
             observed.append({"step": index, "tools_listed": step["tools_listed"]})
+        elif "fixture_ddl" in step:
+            apply_setup(connection, step["fixture_ddl"])
+            observed.append({"step": index, "fixture_ddl": len(step["fixture_ddl"])})
+            row["steps"] = observed
         elif "kill_served_sessions" in step:
             require(lane is not None, f"step {index}: session kill needs the live lane")
             evidence = kill_served_sessions(connection, step["kill_served_sessions"], lane_killer(lane))
@@ -6201,6 +6218,42 @@ def grant_step_selftest():
     print(compact({"selftest": "w13_grant_steps", "verdict": "pass"}))
 
 
+def fixture_ddl_selftest():
+    """The W13 drift step admits only a run-owned trigger DDL inside a writable grant case."""
+    ddl = ("CREATE TRIGGER ${owner}.GO_DRFT_${run_id} BEFORE UPDATE ON ${owner}.GO_DRF_${run_id} "
+           "FOR EACH ROW BEGIN :NEW.UPDATED_AT := SYSDATE; END;")
+    base = {"case_id": "w4_request_grant_selftest_drift", "tool": "oracle_request_grant", "level": "READ_WRITE",
+            "profile_variant": "synthetic_owner_rw", "transports": ["stdio", "http"], "requires": [], "setup": [],
+            "steps": [{"fixture_ddl": [{"sql": ddl}]}],
+            "call": {"arguments": {"action": "status"}},
+            "expect": {"json_subset": {"action": "status"}}, "db_reread": [], "audit_expect": [],
+            "on_unsupported": {"error_class": "INVALID_ARGUMENTS"}}
+    validate_case(json.loads(json.dumps(base)), "selftest")
+
+    def planted(label, change):
+        case = json.loads(json.dumps(base))
+        change(case)
+        try:
+            validate_case(case, "selftest")
+        except DriverError:
+            print(compact({"selftest": label, "verdict": "rejected"}))
+        else:
+            raise DriverError(f"selftest accepted planted {label}")
+
+    def sql(text):
+        return lambda c: c["steps"][0].__setitem__("fixture_ddl", [{"sql": text}])
+
+    planted("drift_ddl_alter_table", sql("ALTER TABLE ${owner}.GO_DRF_${run_id} ADD (X NUMBER)"))
+    planted("drift_ddl_foreign_table", sql(ddl.replace("ON ${owner}.GO_DRF_${run_id}", "ON SCOTT.EMP")))
+    planted("drift_ddl_replace_trigger", sql(ddl.replace("CREATE TRIGGER", "CREATE OR REPLACE TRIGGER")))
+    planted("drift_ddl_foreign_trigger_owner", sql(ddl.replace("TRIGGER ${owner}.", "TRIGGER SYSTEM.")))
+    planted("drift_ddl_outside_grant_case", lambda c: c.__setitem__("case_id", "w4_selftest_drift"))
+    planted("drift_ddl_read_only_profile", lambda c: c.__setitem__("profile_variant", "masked"))
+    planted("drift_ddl_empty", lambda c: c["steps"][0].__setitem__("fixture_ddl", []))
+    planted("drift_ddl_extra_key", lambda c: c["steps"][0].__setitem__("deadline_seconds", 5))
+    print(compact({"selftest": "w13_fixture_ddl_step", "verdict": "pass"}))
+
+
 def killed_session_fixture_selftest():
     user = "W4O_W4ABCDEF1234"
 
@@ -6710,6 +6763,7 @@ def selftest():
     independent_step_reread_selftest()
     killed_session_fixture_selftest()
     grant_step_selftest()
+    fixture_ddl_selftest()
     load_cases()
     expected_live_ids = {
         "w4_get_source_argument_class": "rel012_i38_argument_class",
