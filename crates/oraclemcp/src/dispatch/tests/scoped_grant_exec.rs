@@ -5,7 +5,8 @@ use oraclemcp_db::{OracleConnectOptions, RustOracleConnection};
 use oraclemcp_guard::scoped_grant::admission::admit_grant_target;
 use oraclemcp_guard::{
     ClosureFingerprints, EffectiveCeiling, GrantComparison, GrantLimits, GrantOp, GrantOperand,
-    GrantPredicateV1, GrantValue, GrantVerbs, LastDdlTime, ScopedGrantRequest,
+    GrantPredicateV1, GrantValue, GrantVerbs, LastDdlTime, ScopedGrantRequest, SqlPolicyConfig,
+    SqlPolicyEffectConfig, SqlPolicyMatchConfig, SqlPolicyRuleConfig, SqlPolicyVerb,
 };
 
 fn run<F: Future<Output = ()>>(future: F) {
@@ -157,6 +158,8 @@ fn fake_target() -> GrantTargetIdentity {
 #[derive(Default)]
 struct Calls {
     identity: SyncMutex<Option<OracleRow>>,
+    /// When set, the session-context catalog query answers this row.
+    session_context: SyncMutex<Option<OracleRow>>,
     events: SyncMutex<Vec<String>>,
     fail_clear: std::sync::atomic::AtomicBool,
     affected: u64,
@@ -195,6 +198,12 @@ impl OracleConnection for Recording {
                 .clone()
                 .into_iter()
                 .collect());
+        }
+        if sql == CatalogQueryId::SessionContext.spec().sql
+            && let Some(row) = self.0.session_context.lock().unwrap().clone()
+        {
+            self.0.events.lock().unwrap().push("session_context".into());
+            return Ok(vec![row]);
         }
         panic!("unexpected query")
     }
@@ -1760,5 +1769,272 @@ fn execute_approved_grant_token_keeps_guard_refusal_recording() {
                 assert!(!log.contains(token));
             }
         }
+    })
+}
+
+fn text_row(columns: &[(&str, &str)]) -> OracleRow {
+    OracleRow {
+        columns: columns
+            .iter()
+            .map(|(key, value)| {
+                (
+                    (*key).to_owned(),
+                    oraclemcp_db::OracleCell::new("VARCHAR2", Some((*value).to_owned())),
+                )
+            })
+            .collect(),
+    }
+}
+
+fn audit_records(audit: &AuditFile) -> (String, Vec<oraclemcp_audit::AuditRecord>) {
+    let log = std::fs::read_to_string(&audit.log).unwrap();
+    let records = log
+        .lines()
+        .map(|line| serde_json::from_str::<oraclemcp_audit::AuditRecord>(line).unwrap())
+        .collect();
+    (log, records)
+}
+
+/// z6286: a grant use refused AFTER the grant resolved already has its signed
+/// grant-use record (zero rows, BLOCKED). The post-dispatch observer must not
+/// sign a second POLICY_DENIED record for the same refused attempt. Driven
+/// through the full `ToolDispatch::dispatch` (observer included): the
+/// post-resolution refusals reachable without Oracle (a non-empty workspace
+/// via `hold` or a held checkpoint, a preview token beside the grant) keep
+/// exactly the grant-use record. Refusals before the grant resolves (an SQL
+/// policy deny or level floor, refused by the dispatch policy gate; a revoked
+/// grant at lookup) have no grant-use record and keep exactly the observer's.
+#[test]
+fn refused_post_resolution_grant_use_is_audited_once() {
+    run(async {
+        let cx = Cx::current().unwrap();
+        let identity_row = text_row(&[
+            ("DBID", "1"),
+            ("CON_DBID", "2"),
+            ("CON_ID", "3"),
+            ("CON_NAME", "FREEPDB1"),
+            ("DB_UNIQUE_NAME", "FREE"),
+            ("INSTANCE_NAME", "free"),
+            ("INSTANCE_NUMBER", "1"),
+        ]);
+        let identity =
+            oraclemcp_db::catalog_facts::execution_identity(std::slice::from_ref(&identity_row))
+                .unwrap();
+        let deny = |effect| SqlPolicyConfig {
+            version: 1,
+            rules: vec![SqlPolicyRuleConfig {
+                id: "z6286-rule".into(),
+                match_clause: SqlPolicyMatchConfig {
+                    schema: Some("APP".into()),
+                    object: Some("ORDERS".into()),
+                    verb: Some(SqlPolicyVerb::Update),
+                    principal: None,
+                },
+                effect,
+            }],
+        };
+        let sql = "UPDATE APP.ORDERS SET STATUS = :1 WHERE TENANT_ID = 7";
+        struct Case {
+            name: &'static str,
+            extra: Value,
+            held: bool,
+            policy: Option<SqlPolicyConfig>,
+            revoke: bool,
+            /// The refusal happens after the grant resolved, so the signed
+            /// grant-use record is the one record. Otherwise the observer's
+            /// signed refusal is.
+            grant_record: bool,
+            class: ErrorClass,
+            code: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "hold",
+                extra: json!({ "hold": true }),
+                held: false,
+                policy: None,
+                revoke: false,
+                grant_record: true,
+                class: ErrorClass::PolicyDenied,
+                code: "GRANT_WORKSPACE_NOT_EMPTY",
+            },
+            Case {
+                name: "held checkpoint",
+                extra: json!({}),
+                held: true,
+                policy: None,
+                revoke: false,
+                grant_record: true,
+                class: ErrorClass::PolicyDenied,
+                code: "GRANT_WORKSPACE_NOT_EMPTY",
+            },
+            Case {
+                name: "preview token beside the grant",
+                extra: json!({ "confirm": "z6286-preview-token" }),
+                held: false,
+                policy: None,
+                revoke: false,
+                grant_record: true,
+                class: ErrorClass::InvalidArguments,
+                code: "GRANT_TOKEN_KIND_MISMATCH",
+            },
+            Case {
+                name: "sql policy deny (before resolution)",
+                extra: json!({}),
+                held: false,
+                policy: Some(deny(SqlPolicyEffectConfig::Deny)),
+                revoke: false,
+                grant_record: false,
+                class: ErrorClass::PolicyDenied,
+                code: "",
+            },
+            Case {
+                name: "sql policy floor (before resolution)",
+                extra: json!({}),
+                held: false,
+                policy: Some(deny(SqlPolicyEffectConfig::RequireLevel {
+                    level: OperatingLevel::Admin,
+                })),
+                revoke: false,
+                grant_record: false,
+                class: ErrorClass::PolicyDenied,
+                code: "",
+            },
+        ];
+        let lookup = Case {
+            name: "revoked grant (lookup)",
+            extra: json!({}),
+            held: false,
+            policy: None,
+            revoke: true,
+            grant_record: false,
+            class: ErrorClass::PolicyDenied,
+            code: "",
+        };
+        for case in cases.into_iter().chain([lookup]) {
+            let name = case.name;
+            let audit = AuditFile::new();
+            let calls = Arc::new(Calls::default());
+            *calls.identity.lock().unwrap() = Some(identity_row.clone());
+            *calls.session_context.lock().unwrap() = Some(text_row(&[("CURRENT_SCHEMA", "APP")]));
+            let d =
+                dispatcher(Box::new(Recording(calls.clone())), &audit).with_sql_policy(case.policy);
+            let mut args = json!({ "sql": sql, "binds": ["z6286-bind-value"] });
+            for (key, value) in case.extra.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            {
+                let state = d.state.lock(&cx).await.unwrap();
+                if case.held {
+                    state.checkpoints.commit_open("BEFORE");
+                    state.checkpoints.note_held_statement();
+                }
+                let binding = grant_binding_for_context(&state, DispatchContext::default());
+                let (_id, signed) = reference(
+                    &state,
+                    scoped(
+                        binding,
+                        fake_target(),
+                        ClosureFingerprints::from_fingerprints([identity]),
+                        LastDdlTime::new("2026-01-01T00:00:00").unwrap(),
+                        false,
+                        tenant_predicate(),
+                    ),
+                );
+                if case.revoke {
+                    assert_eq!(state.scoped_grants.revoke_all(), 1, "{name}");
+                }
+                args["scoped_grant"] = signed.into();
+            }
+            let outcome =
+                ToolDispatch::dispatch(&d, &cx, DispatchContext::default(), "oracle_execute", args)
+                    .await;
+            let Outcome::Err(err) = outcome else {
+                panic!("{name}: the grant use must be refused: {outcome:?}");
+            };
+            assert_eq!(err.error_class, case.class, "{name}: {err:?}");
+            assert!(err.message.starts_with(case.code), "{name}: {err:?}");
+            assert_eq!(
+                err.statement_outcome,
+                Some(StatementOutcome::NotStarted),
+                "{name}"
+            );
+            let events = calls.events.lock().unwrap().clone();
+            assert!(
+                !events.iter().any(|event| event.starts_with("UPDATE")),
+                "{name}: the statement never reaches Oracle: {events:?}"
+            );
+            let (log, records) = audit_records(&audit);
+            assert_eq!(records.len(), 1, "{name}: exactly one record: {log}");
+            let record = &records[0];
+            assert!(record.hash_is_valid(), "{name}");
+            assert_eq!(record.tool, "oracle_execute", "{name}");
+            assert_eq!(record.decision, AuditDecision::Blocked, "{name}");
+            if !case.grant_record {
+                // No grant-use record exists: the observer's signed refusal
+                // is this attempt's one record.
+                assert!(record.db_evidence.is_none(), "{name}: {log}");
+                assert_eq!(
+                    serde_json::to_value(record).unwrap()["failure"]["error_class"],
+                    json!("POLICY_DENIED"),
+                    "{name}"
+                );
+            } else {
+                let usage = record
+                    .db_evidence
+                    .as_ref()
+                    .and_then(|evidence| evidence.grant_use.as_ref())
+                    .unwrap_or_else(|| panic!("{name}: the grant-use record remains: {log}"));
+                assert_eq!(usage.rows_affected, Some(0), "{name}");
+                assert_eq!(usage.outcome, StatementOutcome::NotStarted, "{name}");
+            }
+            assert!(!log.contains("z6286-bind-value"), "{name}");
+        }
+    })
+}
+
+/// z6286 on Oracle: GRANT_ROW_LIMIT is refused at reservation, after the
+/// grant resolved and the precount ran. Through the full
+/// `ToolDispatch::dispatch` the refused use has exactly one `oracle_execute`
+/// record, the grant-use record, and no second POLICY_DENIED refusal.
+#[test]
+#[ignore = "uses the serialized 1523 Free23 lab"]
+fn grant_exec_live_row_limit_refusal_audited_once() {
+    live_case(6, |live| {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let audit = AuditFile::new();
+            let d = dispatcher(Box::new(live.connect(&cx).await), &audit);
+            let (_, reference) = live.issue(&cx, &d, true).await;
+            let before = audit_records(&audit).1.len();
+            let outcome = ToolDispatch::dispatch(
+                &d,
+                &cx,
+                DispatchContext::default(),
+                "oracle_execute",
+                live.args(&reference, true),
+            )
+            .await;
+            let Outcome::Err(err) = outcome else {
+                panic!("six rows exceed the five-row grant: {outcome:?}");
+            };
+            assert_eq!(err.error_class, ErrorClass::PolicyDenied, "{err:?}");
+            assert!(err.message.contains("GRANT_ROW_LIMIT"), "{err:?}");
+            assert_eq!(err.statement_outcome, Some(StatementOutcome::NotStarted));
+            let (log, records) = audit_records(&audit);
+            let use_records: Vec<_> = records[before..]
+                .iter()
+                .filter(|record| record.tool == "oracle_execute")
+                .collect();
+            assert_eq!(use_records.len(), 1, "exactly one use record: {log}");
+            let usage = use_records[0]
+                .db_evidence
+                .as_ref()
+                .and_then(|evidence| evidence.grant_use.as_ref())
+                .expect("the grant-use record remains");
+            assert_eq!(use_records[0].decision, AuditDecision::Blocked);
+            assert_eq!((usage.pre_count, usage.rows_affected), (Some(6), Some(0)));
+            live.finish(&cx, &d).await;
+        })
     })
 }

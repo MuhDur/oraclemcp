@@ -796,6 +796,21 @@ impl OracleDispatcher {
         let Err(envelope) = result else {
             return;
         };
+        self.observe_refusal(context, tool, args, envelope, true);
+    }
+
+    /// The observer's work for one refusal. `signed` is false only when the
+    /// refused attempt already has its own signed record (a scoped-grant use
+    /// refused after resolution, z6286): the lease event and the opt-in
+    /// classifier corpus still see the refusal, the chain records it once.
+    fn observe_refusal(
+        &self,
+        context: DispatchContext<'_>,
+        tool: &str,
+        args: &Value,
+        envelope: &ErrorEnvelope,
+        signed: bool,
+    ) {
         if !observer_audits_refusal(envelope) {
             return;
         }
@@ -805,7 +820,7 @@ impl OracleDispatcher {
             emit_lease_event("guard.refused", "classifier_or_level_refusal");
         }
         let submitted_sql = refusal_submitted_sql(args);
-        if let Some(auditor) = &self.auditor {
+        if signed && let Some(auditor) = &self.auditor {
             let subject = audit_subject(context, &self.default_audit_subject);
             append_signed_refusal(auditor, &subject, tool, args, envelope);
         }
@@ -14898,6 +14913,7 @@ impl OracleDispatcher {
                 &request_subject,
                 name,
                 args,
+                refusal_recorded,
             ))
             .await;
         }

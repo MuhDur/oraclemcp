@@ -1154,6 +1154,7 @@ pub(super) async fn execute(
     subject: &AuditSubject,
     tool: &str,
     args: ExecuteArgs,
+    refusal_recorded: &std::cell::Cell<bool>,
 ) -> Result<Value, ErrorEnvelope> {
     let request = ValidatedUse::resolve(state, context, &args)?;
     let auditor = dispatcher.auditor.as_deref().ok_or_else(|| {
@@ -1196,6 +1197,13 @@ pub(super) async fn execute(
     attempt
         .finish(result.is_ok())
         .map_err(|e| e.with_statement_outcome(attempt.usage.outcome))?;
+    // z6286: the signed grant-use record just written is this refusal's one
+    // audit record; it carries the grant and scope evidence. The post-dispatch
+    // observer must not sign a second record for the same refused attempt.
+    if let Err(error) = &result {
+        dispatcher.observe_refusal(context, tool, &json!({ "sql": args.sql }), error, false);
+        refusal_recorded.set(true);
+    }
     result.map_err(|e| e.with_statement_outcome(attempt.usage.outcome))
 }
 
