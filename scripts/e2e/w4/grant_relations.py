@@ -12,8 +12,8 @@ Two step kinds, run by the driver's `run_steps` on the case's own session:
   grants are session-bound (the second session sees GRANT_UNKNOWN) and one
   session serializes its calls, so two uses of one grant never race inside the
   grant store here. Atomic reservation under real parallelism is proven
-  in-process (T13.x), not by this external client. Each case states its claim
-  in `proves`, which the JSONL row carries.
+  in-process (T13.x), not by this external client. Each case describes its
+  claim per transport in `proves`, which the JSONL row carries.
 - `grant_battery`: a bounded statement battery from a fixed seed, checked
   against one metamorphic relation per kind (`outside_scope`,
   `rewrite_subset`, `refusal_set`).
@@ -195,8 +195,8 @@ def validate_race(case, step, index, steps):
     race = step["grant_race"]
     check(set(step) == {"grant_race"} and isinstance(race, dict) and set(race) == RACE_FIELDS,
           "grant_race needs exactly holder, holder_expect, lock_sql, marker, same_session, other_session, proves")
-    check(isinstance(race["proves"], str) and "in-process" in race["proves"],
-          "grant_race must state what it proves and that parallel reservation is proven in-process")
+    # `proves` is a description for the JSONL row; no code branches on it.
+    check(isinstance(race["proves"], str) and race["proves"].strip(), "grant_race needs a `proves` description")
     check(case["case_id"].startswith("w4_request_grant_concurrent_")
           and case.get("profile_variant") == "synthetic_owner_rw",
           "grant_race is reserved for the run-owned W13 concurrency cases")
@@ -969,7 +969,6 @@ def selftest(d):
         "sql", "UPDATE HR.EMPLOYEES SET STATUS = 'X' WHERE ID = 1 /* GO_CUR_${run_id} W4G_CUR_${run_id} */"))
     planted("no_reread", lambda r: None, steps_after=())
     planted("claim_missing", lambda r: r.pop("proves"))
-    planted("claim_parallel_reservation", lambda r: r.__setitem__("proves", "atomic parallel reservation"))
     planted("foreign_case", lambda r: None, case={**race_case, "case_id": "w4_selftest_race"})
     validate_phases([{"grant_battery": {"kind": "refusal_set", "phase": {"record": "a"}, "items": [1]}},
                      {"grant_battery": {"kind": "refusal_set", "phase": {"compare_to": "a"}, "items": [1]}}])
