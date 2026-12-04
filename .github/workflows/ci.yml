@@ -32,6 +32,19 @@ concurrency:
   # caches cold and made the heavy plsql/ANTLR compile take hours every time.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Rust build caches (Swatinem/rust-cache, 6wyus). The repository has 10 GB of
+# cache; past that GitHub evicts entries and every job builds cold.
+# - rust-cache hashes `rustc -vV` of EVERY installed rustup toolchain into the
+#   key (src/config.ts getRustVersions), so the runner image's preinstalled
+#   stable changed the key of every nightly job whenever the image updated.
+#   Each nightly job therefore removes all toolchains except RUST_TOOLCHAIN
+#   before rust-cache runs; the key then follows the pinned nightly only.
+# - Only a few jobs save, and only from main: test (shared-key linux-dev),
+#   clippy (linux-check), the W4 release build, and stable-toolchain on macOS.
+#   The other Linux nightly jobs restore linux-dev or linux-check without
+#   saving; fuzz-build restores the nightly Fuzz Campaign's per-crate cache.
+#   PRs restore but never save (merge-ref caches would evict main's).
+
 jobs:
   web-build:
     name: web bundle (npm ci + vite build)
@@ -96,10 +109,13 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
+      - name: Keep only the pinned toolchain (stable rust-cache key)
+        shell: bash
+        run: rustup toolchain list --quiet | awk -v keep="${RUST_TOOLCHAIN}-" 'index($1, keep) != 1 {print $1}' | xargs -r -n1 rustup toolchain uninstall
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          # PRs restore the main cache but never save (their short-lived
-          # merge-ref caches would evict the useful main population).
+          shared-key: linux-check
+          # The one saver of linux-check (docs, api-lock and feature-powerset restore it).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p oraclemcp-core --all-targets --features dashboard-bundle -- -D warnings
@@ -121,10 +137,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Keep only the pinned toolchain (stable rust-cache key)
+        shell: bash
+        run: rustup toolchain list --quiet | awk -v keep="${RUST_TOOLCHAIN}-" 'index($1, keep) != 1 {print $1}' | xargs -r -n1 rustup toolchain uninstall
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          # PRs restore the main cache but never save (their short-lived
-          # merge-ref caches would evict the useful main population).
+          shared-key: linux-dev
+          # The one saver of linux-dev; the other dev-profile jobs restore it.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Fetch locked dependencies for offline trybuild tests
         run: cargo fetch --locked
@@ -217,11 +236,13 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
+      - name: Keep only the pinned toolchain (stable rust-cache key)
+        shell: bash
+        run: rustup toolchain list --quiet | awk -v keep="${RUST_TOOLCHAIN}-" 'index($1, keep) != 1 {print $1}' | xargs -r -n1 rustup toolchain uninstall
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          # PRs restore the main cache but never save (their short-lived
-          # merge-ref caches would evict the useful main population).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: linux-check
+          save-if: false
       - uses: taiki-e/install-action@07b4745e0c39a41822af610387492e3e53aa222b # v2
         with:
           tool: cargo-hack
@@ -243,11 +264,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Keep only the pinned toolchain (stable rust-cache key)
+        shell: bash
+        run: rustup toolchain list --quiet | awk -v keep="${RUST_TOOLCHAIN}-" 'index($1, keep) != 1 {print $1}' | xargs -r -n1 rustup toolchain uninstall
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          # PRs restore the main cache but never save (their short-lived
-          # merge-ref caches would evict the useful main population).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: linux-dev
+          save-if: false
       - run: bash scripts/oraclemcp_ergonomics_lint.sh
 
   installer:
@@ -267,11 +290,13 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: x86_64-unknown-linux-musl
+      - name: Keep only the pinned toolchain (stable rust-cache key)
+        shell: bash
+        run: rustup toolchain list --quiet | awk -v keep="${RUST_TOOLCHAIN}-" 'index($1, keep) != 1 {print $1}' | xargs -r -n1 rustup toolchain uninstall
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          # PRs restore the main cache but never save (their short-lived
-          # merge-ref caches would evict the useful main population).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: linux-dev
+          save-if: false
       - name: Install installer lint tools
         run: |
           sudo apt-get update
@@ -389,18 +414,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      # This job previously had NO cache, so every run cold-compiled the whole
-      # workspace and eventually exceeded the timeout. Cache like the Linux jobs
-      # (separate key: rust-cache keys include the OS/target, so no collision).
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          # rust-cache defaults to cache-on-failure:false. While a Windows test
-          # is red the job fails, so the cache would never save and every run
-          # would cold-compile (~60-70 min) and time out — a vicious cycle.
-          # Save the compiled artifacts even on test failure so the NEXT run is
-          # warm and fast; this is what lets us iterate on Windows test fixes.
-          cache-on-failure: true
       - name: Windows proof tier
         env:
           CARGO_PROFILE_TEST_DEBUG: "0"
@@ -453,9 +466,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          workspaces: . -> target/broker-ipc
       - name: Linux local sockets
         if: runner.os == 'Linux'
         run: cargo test -p oraclemcp --no-default-features --lib -- broker::tests
@@ -489,11 +499,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Keep only the pinned toolchain (stable rust-cache key)
+        shell: bash
+        run: rustup toolchain list --quiet | awk -v keep="${RUST_TOOLCHAIN}-" 'index($1, keep) != 1 {print $1}' | xargs -r -n1 rustup toolchain uninstall
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          # PRs restore the main cache but never save (their short-lived
-          # merge-ref caches would evict the useful main population).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: linux-dev
+          save-if: false
       - run: bash scripts/release_acceptance_ci_suite.sh --skip-feature-powerset
 
   # Linux/macOS build on stable with nightly-outcome-try disabled.
@@ -525,7 +537,9 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           key: stable-${{ matrix.os }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Only macOS saves: it is the slowest cold job (~35-40 min); the Linux
+          # stable build is ~20 min cold and not worth ~0.9 GB of the 10 GB limit.
+          save-if: ${{ github.ref == 'refs/heads/main' && runner.os == 'macOS' }}
       - name: Use the isolated macOS runner without the Linux compiler interceptor
         if: runner.os == 'macOS'
         run: echo 'RUSTC_WRAPPER=' >> "$GITHUB_ENV"
@@ -583,11 +597,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Keep only the pinned toolchain (stable rust-cache key)
+        shell: bash
+        run: rustup toolchain list --quiet | awk -v keep="${RUST_TOOLCHAIN}-" 'index($1, keep) != 1 {print $1}' | xargs -r -n1 rustup toolchain uninstall
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          # PRs restore the main cache but never save (their short-lived
-          # merge-ref caches would evict the useful main population).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: linux-dev
+          save-if: false
       - run: cargo build --workspace
       - run: cargo build -p oraclemcp --features dashboard-bundle
 
@@ -627,12 +643,6 @@ jobs:
         with:
           toolchain: ${{ matrix.toolchain }}
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          key: ${{ matrix.toolchain }}
-          # PRs restore the main cache but never save (their short-lived
-          # merge-ref caches would evict the useful main population).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo +${{ matrix.toolchain }} build --workspace
       - run: cargo +${{ matrix.toolchain }} test --workspace --all-targets
 
@@ -647,11 +657,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Keep only the pinned toolchain (stable rust-cache key)
+        shell: bash
+        run: rustup toolchain list --quiet | awk -v keep="${RUST_TOOLCHAIN}-" 'index($1, keep) != 1 {print $1}' | xargs -r -n1 rustup toolchain uninstall
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          # PRs restore the main cache but never save (their short-lived
-          # merge-ref caches would evict the useful main population).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: linux-check
+          save-if: false
       # Ensure the docs build; intra-doc-link lints are not gated (some target
       # feature-gated items that are absent in the default-feature doc build).
       - run: cargo doc --workspace --no-deps
@@ -683,10 +695,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Keep only the pinned toolchain (stable rust-cache key)
+        shell: bash
+        run: rustup toolchain list --quiet | awk -v keep="${RUST_TOOLCHAIN}-" 'index($1, keep) != 1 {print $1}' | xargs -r -n1 rustup toolchain uninstall
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          # Never save from the boundary job: keep cache ownership on the
-          # test/clippy jobs so a docs-only build cannot evict a warm population.
+          shared-key: linux-dev
           save-if: false
       # Generated-docs drift: the README tool/alias tables and the config field
       # reference are rendered from the registry/config types, never hand-written
@@ -795,11 +809,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Keep only the pinned toolchain (stable rust-cache key)
+        shell: bash
+        run: rustup toolchain list --quiet | awk -v keep="${RUST_TOOLCHAIN}-" 'index($1, keep) != 1 {print $1}' | xargs -r -n1 rustup toolchain uninstall
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          # PRs restore the main cache but never save (their short-lived
-          # merge-ref caches would evict the useful main population).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: linux-check
+          save-if: false
       - uses: taiki-e/install-action@07b4745e0c39a41822af610387492e3e53aa222b # v2
         with:
           tool: cargo-public-api,cargo-semver-checks
@@ -860,11 +876,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          # PRs restore the main cache but never save (their short-lived
-          # merge-ref caches would evict the useful main population).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test -p oraclemcp --all-targets
       - name: Build engine-free opt-out binary
         run: cargo build -p oraclemcp --no-default-features
@@ -918,11 +929,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Keep only the pinned toolchain (stable rust-cache key)
+        shell: bash
+        run: rustup toolchain list --quiet | awk -v keep="${RUST_TOOLCHAIN}-" 'index($1, keep) != 1 {print $1}' | xargs -r -n1 rustup toolchain uninstall
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          # PRs restore the main cache but never save (their short-lived
-          # merge-ref caches would evict the useful main population).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: linux-dev
+          save-if: false
       # CI supplies a prebuilt binary to the harness. Local execution keeps the
       # harness on omcpb, which owns target isolation, memory caps, and the pin.
       - run: cargo build -p oraclemcp --bin oraclemcp --features dashboard-bundle
@@ -1077,10 +1090,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Keep only the pinned toolchain (stable rust-cache key)
+        shell: bash
+        run: rustup toolchain list --quiet | awk -v keep="${RUST_TOOLCHAIN}-" 'index($1, keep) != 1 {print $1}' | xargs -r -n1 rustup toolchain uninstall
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          # PRs restore the main cache but never save (their short-lived
-          # merge-ref caches would evict the useful main population).
+          # Release profile: its own cache, saved from main (critical path to the W4 shards).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # CI supplies a prebuilt binary to the harness. Local execution keeps the
       # harness on omcpb, which owns target isolation, memory caps, and the pin.
@@ -1289,9 +1304,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Keep only the pinned toolchain (stable rust-cache key)
+        shell: bash
+        run: rustup toolchain list --quiet | awk -v keep="${RUST_TOOLCHAIN}-" 'index($1, keep) != 1 {print $1}' | xargs -r -n1 rustup toolchain uninstall
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: linux-dev
+          save-if: false
       - run: cargo test -p oraclemcp-db --features oracledb,live-xe --test cross_backend_parity --no-run
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -1465,13 +1484,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Keep only the pinned toolchain (stable rust-cache key)
+        shell: bash
+        run: rustup toolchain list --quiet | awk -v keep="${RUST_TOOLCHAIN}-" 'index($1, keep) != 1 {print $1}' | xargs -r -n1 rustup toolchain uninstall
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           workspaces: crates/oraclemcp-${{ matrix.crate }}/fuzz -> target
-          shared-key: fuzz-build-${{ matrix.crate }}
-          # PRs restore the main cache but never save (their short-lived
-          # merge-ref caches would evict the useful main population).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Same key and environment as the nightly Fuzz Campaign, which is the
+          # only saver; this compile check restores it.
+          shared-key: fuzz-oraclemcp-${{ matrix.crate }}
+          save-if: false
       # The prebuilt install may flake; tolerate THAT step only. The bounded
       # retry below either makes cargo-fuzz available or fails the job
       # explicitly — it never lets a missing tool masquerade as a green build.

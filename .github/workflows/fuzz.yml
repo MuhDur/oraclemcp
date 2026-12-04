@@ -14,7 +14,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_BUILD_JOBS: "2"
   RUST_TOOLCHAIN: nightly-2026-05-11
   FUZZ_SECONDS: "300"
   # cargo-fuzz constructs RUSTFLAGS for instrumentation and appends this value.
@@ -96,11 +95,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # rust-cache hashes every installed toolchain into its key; drop the
+      # runner's preinstalled stable so the key follows the pinned nightly only.
+      - name: Keep only the pinned toolchain (stable rust-cache key)
+        shell: bash
+        run: rustup toolchain list --quiet | awk -v keep="${RUST_TOOLCHAIN}-" 'index($1, keep) != 1 {print $1}' | xargs -r -n1 rustup toolchain uninstall
+      # One build cache per fuzz crate (the targets share all dependencies),
+      # saved by one matrix entry per crate. ci.yml's fuzz-build restores the
+      # same key, so this job's environment at this step must match it: keep
+      # CARGO_BUILD_JOBS on the campaign step, not in the workflow env.
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           workspaces: crates/${{ matrix.crate }}/fuzz -> target
-          shared-key: fuzz-${{ matrix.crate }}-${{ matrix.target }}
-          save-if: ${{ github.event_name == 'schedule' }}
+          shared-key: fuzz-${{ matrix.crate }}
+          save-if: ${{ github.event_name == 'schedule' && (matrix.crate != 'oraclemcp-guard' || matrix.target == 'classify_fuzz') }}
       - uses: taiki-e/install-action@07b4745e0c39a41822af610387492e3e53aa222b # v2
         with:
           tool: cargo-fuzz
@@ -119,6 +127,8 @@ jobs:
             fuzz-corpus-v1-${{ matrix.crate }}-${{ matrix.target }}-shard-${{ matrix.shard }}-
       - name: Run bounded corpus campaign
         working-directory: crates/${{ matrix.crate }}/fuzz
+        env:
+          CARGO_BUILD_JOBS: "2"
         # The prebuilt cargo-fuzz binary is musl-linked, and cargo-fuzz
         # defaults --target to the triple IT was built for — which selects
         # x86_64-unknown-linux-musl here, where ASan is incompatible with
