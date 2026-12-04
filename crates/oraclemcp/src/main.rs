@@ -2166,6 +2166,9 @@ struct DispatcherWiring {
     write_intents: Option<Arc<WriteIntentLog>>,
     exports: Arc<ExportRegistry>,
     edition_creation_reservations: Arc<Mutex<HashSet<String>>>,
+    /// Operator grants view: every dispatcher built from this wiring registers
+    /// its own scoped-grant store here (weakly; stores are never shared).
+    scoped_grants: Arc<oraclemcp_core::ScopedGrantRegistry>,
     unsigned_refusal_log: bool,
 }
 
@@ -2222,6 +2225,7 @@ fn build_oracle_dispatcher(
     .with_profile_drain_state(wiring.profile_drain.clone())
     .with_edition_owner(wiring.edition_owner.clone())
     .with_edition_creation_reservations(Arc::clone(&wiring.edition_creation_reservations))
+    .with_scoped_grant_registry(&wiring.scoped_grants)
     .with_exports(Arc::clone(&wiring.exports));
     if let Some(query_cost_budgets) = &wiring.query_cost_budgets {
         dispatcher = dispatcher.with_query_cost_budget_store(Arc::clone(query_cost_budgets));
@@ -3301,6 +3305,7 @@ fn dispatcher_wiring(
         write_intents: options.write_intents,
         exports: Arc::clone(exports),
         edition_creation_reservations: Arc::new(Mutex::new(HashSet::new())),
+        scoped_grants: Arc::default(),
         unsigned_refusal_log: options.unsigned_refusal_log,
     }
 }
@@ -4055,6 +4060,8 @@ fn run_serve(
             let shared_intents = shared_http.shared.write_intents.clone();
             let shared_budgets = shared_http.shared.cost_budgets.clone();
             let shared_reservations = shared_http.shared.reservations.clone();
+            let shared_scoped_grants = shared_http.shared.scoped_grants.clone();
+            let opener_scoped_grants = Arc::clone(&shared_scoped_grants);
             let edition_owner = shared_http.shared.owner.clone();
             let opener_auditor = shared_http.shared.auditor.clone();
             let mut single_use = Some((connection_plan, custom_catalog, active_profile.clone()));
@@ -4106,6 +4113,7 @@ fn run_serve(
                     &opener_exports,
                 );
                 wiring.edition_creation_reservations = shared_reservations.clone();
+                wiring.scoped_grants = opener_scoped_grants.clone();
                 let (dispatcher, lifecycle) = transport_dispatcher(
                     connections.session,
                     connections.stateless,
@@ -4156,6 +4164,7 @@ fn run_serve(
                     .unwrap_or_else(default_audit_path)
             });
             transport.operator_auditor = auditor;
+            transport.scoped_grants = Some(shared_scoped_grants);
             if let Some(http_service_owner) = startup_owner.as_ref() {
                 let config_ops_backend =
                     match ConfigOpsBackend::open_with_owner(http_service_owner.clone()) {

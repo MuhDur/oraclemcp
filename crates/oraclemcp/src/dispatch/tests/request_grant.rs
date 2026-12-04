@@ -4,6 +4,7 @@ use oraclemcp_audit::{FileAuditSink, SigningKey};
 struct Fixture {
     state: Arc<ExecState>,
     dispatcher: OracleDispatcher,
+    auditor: Arc<Auditor>,
     log: PathBuf,
     _dir: tempfile::TempDir,
 }
@@ -99,10 +100,11 @@ impl Fixture {
             Some("dev".into()),
             SessionLevelState::new(OperatingLevel::ReadWrite, false),
         )
-        .with_auditor(auditor);
+        .with_auditor(Arc::clone(&auditor));
         Self {
             state,
             dispatcher,
+            auditor,
             log,
             _dir: dir,
         }
@@ -200,6 +202,137 @@ fn request_grant_preview_apply_status_drop_self_confirmation() {
         }
     }
     assert_eq!(actions, ["preview", "apply", "drop"]);
+}
+
+/// The dashboard path end to end inside one process: a real dispatcher issues
+/// a grant through `oracle_request_grant`, the operator lists and revokes it
+/// over the operator HTTP API, and the agent's next use is refused.
+#[test]
+fn operator_http_revoke_refuses_the_agents_next_use() {
+    use oraclemcp_core::{
+        HttpRequest, HttpTransportConfig, ScopedGrantRegistry, handle_http_request,
+    };
+    let registry = Arc::new(ScopedGrantRegistry::default());
+    let mut f = Fixture::new();
+    f.dispatcher = f.dispatcher.with_scoped_grant_registry(&registry);
+    let preview = f.call(request()).unwrap();
+    let applied = f
+        .call(json!({"action":"apply","confirm":preview["confirm"]}))
+        .unwrap();
+    let reference = applied["grant"].as_str().unwrap().to_owned();
+
+    let server = oraclemcp_core::OracleMcpServer::new(
+        "test",
+        crate::registry::tool_registry(),
+        oraclemcp_core::CapabilitiesReport::new(
+            "test",
+            Vec::new(),
+            OperatingLevel::ReadOnly,
+            oraclemcp_core::FeatureTiers {
+                live_db: true,
+                engine: false,
+                http_transport: true,
+            },
+        ),
+        Arc::new(OracleDispatcher::new_with_profile_level(
+            Box::new(ExecRecordingMock::new(Arc::new(ExecState::default()))),
+            Some("dev".into()),
+            SessionLevelState::new(OperatingLevel::ReadOnly, false),
+        )),
+    );
+    let config = HttpTransportConfig {
+        operator_auditor: Some(Arc::clone(&f.auditor)),
+        scoped_grants: Some(Arc::clone(&registry)),
+        ..Default::default()
+    };
+    let operator = |method: &str, path: &str, body: Value| {
+        let response = handle_http_request(
+            &server,
+            &config,
+            HttpRequest::new(
+                method,
+                path,
+                [
+                    ("host", "127.0.0.1"),
+                    ("content-type", "application/json"),
+                    ("accept", "application/json"),
+                ],
+                if method == "GET" {
+                    Vec::new()
+                } else {
+                    body.to_string().into_bytes()
+                },
+            )
+            .with_peer_loopback(true),
+        );
+        let text = String::from_utf8(response.body.clone()).unwrap();
+        (response.status, text)
+    };
+
+    let (status, listed) = operator("GET", "/operator/v1/grants", Value::Null);
+    assert_eq!(status, 200, "{listed}");
+    assert!(!listed.contains(CANARY), "{listed}");
+    assert!(
+        !listed.contains(&reference),
+        "signed reference leaked: {listed}"
+    );
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    let row = &listed["data"]["grants"][0];
+    assert_eq!(listed["data"]["grants"].as_array().unwrap().len(), 1);
+    assert_eq!(row["approval_mode"], "self_confirmation");
+    assert_eq!(row["target"]["owner"], "APP");
+    assert_eq!(row["columns"], json!(["STATUS"]));
+    assert!(row["predicate"].as_str().unwrap().contains("<redacted:"));
+    assert_eq!(row["scope_digest"], applied["scope_digest"]);
+
+    let (status, revoked) = operator(
+        "POST",
+        "/operator/v1/grants/revoke",
+        json!({"grant_id": row["grant_id"]}),
+    );
+    assert_eq!(status, 200, "{revoked}");
+
+    let e = f
+        .dispatcher
+        .dispatch(
+            "oracle_execute",
+            json!({"sql":"UPDATE APP.T SET STATUS='ok'","scoped_grant":reference}),
+        )
+        .unwrap_err();
+    assert!(e.message.contains("GRANT_REVOKED"), "{e:?}");
+    assert!(
+        f.state
+            .executed
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(sql, _)| !sql.contains("UPDATE APP.T"))
+    );
+    let status = f.call(json!({"action":"status"})).unwrap();
+    assert_eq!(status["grants"][0]["state"], "revoked");
+
+    let audit = std::fs::read_to_string(&f.log).unwrap();
+    assert!(!audit.contains(CANARY));
+    let mut drops = vec![];
+    for line in audit.lines() {
+        let record: oraclemcp_audit::AuditRecord = serde_json::from_str(line).unwrap();
+        assert!(record.hash_is_valid());
+        if let Some(req) = record
+            .db_evidence
+            .as_ref()
+            .and_then(|db| db.grant_request.as_ref())
+            && req.action == "drop"
+        {
+            drops.push((record.tool.clone(), req.clone()));
+        }
+    }
+    assert_eq!(drops.len(), 1);
+    assert_eq!(drops[0].0, "oracle_request_grant");
+    assert_eq!(drops[0].1.approval_mode, "self_confirmation");
+    assert_eq!(
+        drops[0].1.scope_digest,
+        applied["scope_digest"].as_str().unwrap()
+    );
 }
 
 #[test]

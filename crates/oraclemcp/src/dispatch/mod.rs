@@ -1046,6 +1046,20 @@ impl OracleDispatcher {
         self
     }
 
+    /// Register this dispatcher's scoped-grant store with the operator grants
+    /// view. The registry holds a weak reference; the store keeps its own
+    /// per-lane isolation and is never shared with another dispatcher.
+    #[must_use]
+    pub fn with_scoped_grant_registry(
+        mut self,
+        registry: &oraclemcp_core::ScopedGrantRegistry,
+    ) -> Self {
+        if let Ok(state) = self.state.get_mut() {
+            registry.register(&state.scoped_grants, request_grant::MODE);
+        }
+        self
+    }
+
     /// Share the acquired service-state owner with the edition board and operation journal.
     #[must_use]
     pub fn with_edition_owner(mut self, owner: Option<oraclemcp_core::ServiceOwner>) -> Self {

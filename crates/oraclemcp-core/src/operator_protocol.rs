@@ -266,6 +266,22 @@ pub const OPERATOR_ROUTE_SPECS: &[OperatorRouteSpec] = &[
         browser_post: true,
     },
     OperatorRouteSpec {
+        method: "GET",
+        path: "/operator/v1/grants",
+        schema: "scopedGrantsResponse",
+        sse: false,
+        mcp_tool: None,
+        browser_post: false,
+    },
+    OperatorRouteSpec {
+        method: "POST",
+        path: "/operator/v1/grants/revoke",
+        schema: "scopedGrantRevokeResponse",
+        sse: false,
+        mcp_tool: None,
+        browser_post: true,
+    },
+    OperatorRouteSpec {
         method: "POST",
         path: "/operator/v1/actions/preview",
         schema: "gatedActionResponse",
@@ -466,6 +482,8 @@ pub fn operator_schema_bundle() -> Value {
             "clientCredentialsResponse": { "$ref": "#/$defs/versionedResponse" },
             "clientCredentialRotateResponse": { "$ref": "#/$defs/versionedResponse" },
             "clientCredentialRevokeResponse": { "$ref": "#/$defs/versionedResponse" },
+            "scopedGrantsResponse": { "$ref": "#/$defs/versionedResponse" },
+            "scopedGrantRevokeResponse": { "$ref": "#/$defs/versionedResponse" },
             "gatedActionResponse": { "$ref": "#/$defs/versionedResponse" },
             "operatorSchemaBundle": {
                 "type": "object",

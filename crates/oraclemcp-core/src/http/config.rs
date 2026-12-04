@@ -351,6 +351,9 @@ pub struct HttpTransportConfig {
     /// operator API actions additionally fail closed rather than running
     /// unaudited.
     pub operator_auditor: Option<Arc<Auditor>>,
+    /// Live scoped-grant stores for `/operator/v1/grants` (list redacted,
+    /// revoke only). `None` serves an honest `"unavailable"` list.
+    pub scoped_grants: Option<Arc<super::ScopedGrantRegistry>>,
     /// Optional audit JSONL path used by `/operator/v1/audit-tail`. The route
     /// summarizes records and never exposes bind values or raw identities.
     pub operator_audit_tail_path: Option<PathBuf>,
@@ -419,6 +422,7 @@ impl std::fmt::Debug for HttpTransportConfig {
             .field("dashboard_auth", &self.dashboard_auth.is_some())
             .field("dashboard_workbench", &self.dashboard_workbench)
             .field("operator_auditor", &self.operator_auditor.is_some())
+            .field("scoped_grants", &self.scoped_grants.is_some())
             .field(
                 "operator_audit_tail_path",
                 &self
@@ -464,6 +468,7 @@ impl Default for HttpTransportConfig {
             dashboard_auth: None,
             dashboard_workbench: false,
             operator_auditor: None,
+            scoped_grants: None,
             operator_audit_tail_path: None,
             ci_lane_snapshot_path: None,
             ci_lane_polling_enabled: false,

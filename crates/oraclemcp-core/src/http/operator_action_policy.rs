@@ -136,6 +136,33 @@ pub(super) const OPERATOR_ACTION_TOOL_POLICIES: &[OperatorActionToolPolicy] = &[
     },
 ];
 
+/// Every scoped-grant route the operator API serves, browser included. Each
+/// one only reads redacted state or removes authority: revocation is a
+/// tightening class. There is deliberately no create, extend or widen entry,
+/// so no request path can resolve to a route that adds grant authority; grants
+/// are issued only by `oracle_request_grant` on the agent's own lane (and that
+/// tool has no browser action policy above, so the gated action routes refuse
+/// it too).
+pub(super) const OPERATOR_GRANT_ROUTES: &[(&str, OperatorRouteKind)] = &[
+    ("/operator/v1/grants", OperatorRouteKind::GrantsList),
+    ("/operator/v1/grants/revoke", OperatorRouteKind::GrantRevoke),
+];
+
+/// Resolve a path under `/operator/v1/grants`. Any other grants path is
+/// `NotFound`, never a fallback to another route.
+pub(super) fn operator_grant_route(path: &str) -> Option<OperatorRouteKind> {
+    let grants = OPERATOR_GRANT_ROUTES[0].0;
+    if path != grants && !path.starts_with("/operator/v1/grants/") {
+        return None;
+    }
+    Some(
+        OPERATOR_GRANT_ROUTES
+            .iter()
+            .find(|(candidate, _)| *candidate == path)
+            .map_or(OperatorRouteKind::NotFound, |(_, route)| *route),
+    )
+}
+
 pub(super) fn operator_action_tool_policy(tool: &str) -> Option<OperatorActionToolPolicy> {
     OPERATOR_ACTION_TOOL_POLICIES
         .iter()

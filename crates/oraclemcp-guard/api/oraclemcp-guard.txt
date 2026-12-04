@@ -13865,9 +13865,11 @@ pub fn oraclemcp_guard::ScopedGrantStore::invalidate_generation(&self, &str, &st
 pub fn oraclemcp_guard::ScopedGrantStore::issue(&self, oraclemcp_guard::scoped_grant::ScopedGrant) -> core::result::Result<alloc::string::String, oraclemcp_guard::ScopedGrantLookupError>
 pub fn oraclemcp_guard::ScopedGrantStore::issue_after<E: core::convert::From<oraclemcp_guard::ScopedGrantLookupError>>(&self, oraclemcp_guard::scoped_grant::ScopedGrant, impl core::ops::function::FnOnce() -> core::result::Result<(), E>) -> core::result::Result<alloc::string::String, E>
 pub fn oraclemcp_guard::ScopedGrantStore::list_for_binding(&self, &oraclemcp_guard::exec_grant::ExecGrantBinding) -> alloc::vec::Vec<oraclemcp_guard::scoped_grant::ScopedGrantSummary>
+pub fn oraclemcp_guard::ScopedGrantStore::list_live(&self) -> alloc::vec::Vec<(oraclemcp_guard::exec_grant::ExecGrantBinding, oraclemcp_guard::scoped_grant::ScopedGrantSummary)>
 pub fn oraclemcp_guard::ScopedGrantStore::new() -> Self
 pub fn oraclemcp_guard::ScopedGrantStore::purge_expired(&self) -> usize
 pub fn oraclemcp_guard::ScopedGrantStore::reserve<'a>(&'a self, &str, &oraclemcp_guard::exec_grant::ExecGrantBinding, u64) -> core::result::Result<oraclemcp_guard::scoped_grant::GrantReservation<'a>, oraclemcp_guard::ScopedGrantLookupError>
+pub async fn oraclemcp_guard::ScopedGrantStore::revoke_after<E: core::convert::From<oraclemcp_guard::ScopedGrantLookupError>>(&self, &str, impl core::ops::function::FnOnce(&str) -> core::result::Result<(), E>) -> core::result::Result<(), E>
 pub fn oraclemcp_guard::ScopedGrantStore::revoke_all(&self) -> usize
 pub fn oraclemcp_guard::ScopedGrantStore::suspend(&self, &str, oraclemcp_guard::scoped_grant::SuspendReason) -> core::result::Result<(), oraclemcp_guard::ScopedGrantLookupError>
 impl core::default::Default for oraclemcp_guard::ScopedGrantStore
@@ -23148,9 +23150,11 @@ pub fn oraclemcp_guard::ScopedGrantStore::invalidate_generation(&self, &str, &st
 pub fn oraclemcp_guard::ScopedGrantStore::issue(&self, oraclemcp_guard::scoped_grant::ScopedGrant) -> core::result::Result<alloc::string::String, oraclemcp_guard::ScopedGrantLookupError>
 pub fn oraclemcp_guard::ScopedGrantStore::issue_after<E: core::convert::From<oraclemcp_guard::ScopedGrantLookupError>>(&self, oraclemcp_guard::scoped_grant::ScopedGrant, impl core::ops::function::FnOnce() -> core::result::Result<(), E>) -> core::result::Result<alloc::string::String, E>
 pub fn oraclemcp_guard::ScopedGrantStore::list_for_binding(&self, &oraclemcp_guard::exec_grant::ExecGrantBinding) -> alloc::vec::Vec<oraclemcp_guard::scoped_grant::ScopedGrantSummary>
+pub fn oraclemcp_guard::ScopedGrantStore::list_live(&self) -> alloc::vec::Vec<(oraclemcp_guard::exec_grant::ExecGrantBinding, oraclemcp_guard::scoped_grant::ScopedGrantSummary)>
 pub fn oraclemcp_guard::ScopedGrantStore::new() -> Self
 pub fn oraclemcp_guard::ScopedGrantStore::purge_expired(&self) -> usize
 pub fn oraclemcp_guard::ScopedGrantStore::reserve<'a>(&'a self, &str, &oraclemcp_guard::exec_grant::ExecGrantBinding, u64) -> core::result::Result<oraclemcp_guard::scoped_grant::GrantReservation<'a>, oraclemcp_guard::ScopedGrantLookupError>
+pub async fn oraclemcp_guard::ScopedGrantStore::revoke_after<E: core::convert::From<oraclemcp_guard::ScopedGrantLookupError>>(&self, &str, impl core::ops::function::FnOnce(&str) -> core::result::Result<(), E>) -> core::result::Result<(), E>
 pub fn oraclemcp_guard::ScopedGrantStore::revoke_all(&self) -> usize
 pub fn oraclemcp_guard::ScopedGrantStore::suspend(&self, &str, oraclemcp_guard::scoped_grant::SuspendReason) -> core::result::Result<(), oraclemcp_guard::ScopedGrantLookupError>
 impl core::default::Default for oraclemcp_guard::ScopedGrantStore

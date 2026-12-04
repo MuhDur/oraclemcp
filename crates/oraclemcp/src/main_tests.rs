@@ -401,6 +401,7 @@ fn fresh_stateful_lane_uses_reloaded_profile_ceiling_and_timeout() {
         exports: Arc::new(ExportRegistry::new()),
         unsigned_refusal_log: true,
         edition_creation_reservations: Arc::new(Mutex::new(HashSet::new())),
+        scoped_grants: Arc::default(),
     };
 
     apply_selected_profile_to_wiring(&mut wiring, selected);

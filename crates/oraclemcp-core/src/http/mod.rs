@@ -253,6 +253,7 @@ mod ci_lanes;
 mod config;
 mod operator;
 mod operator_action_policy;
+mod operator_grants;
 mod request_target;
 mod serve;
 mod sse;
@@ -338,6 +339,7 @@ use operator::{
 // Façade: the /operator/v1 surface moved to `operator`; `http::OperatorEventStore`
 // and the lib.rs re-exports resolve unchanged.
 pub use operator::{OperatorEventStore, OperatorIdempotencyLedger};
+pub use operator_grants::ScopedGrantRegistry;
 pub use stores::{HttpResultStore, HttpSessionStore};
 #[cfg(test)]
 use stores::{HttpResultStoreLimits, MAX_BUFFERED_MCP_EVENTS_PER_SESSION};

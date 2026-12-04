@@ -51,7 +51,10 @@ pub(super) use super::operator_action_policy::dashboard_workbench_release_gate;
 pub(super) use super::operator_action_policy::{
     BrowserApplyPolicy, OPERATOR_ACTION_TOOL_POLICIES, operator_action_tool_policy,
 };
-use super::operator_action_policy::{allowed_operator_action_tool, force_preview_mode};
+use super::operator_action_policy::{
+    allowed_operator_action_tool, force_preview_mode, operator_grant_route,
+};
+use super::operator_grants::{handle_operator_grant_revoke_route, operator_grants_data};
 
 pub(super) const MAX_OPERATOR_EVENTS_PER_STREAM: usize = 128;
 
@@ -756,6 +759,8 @@ pub(super) enum OperatorRouteKind {
     ActionExecute,
     SetLevel,
     SwitchProfile,
+    GrantsList,
+    GrantRevoke,
     NotFound,
 }
 
@@ -767,6 +772,9 @@ pub(super) struct OperatorRequestContext<'a> {
 }
 
 pub(super) fn operator_route_kind(path: &str) -> OperatorRouteKind {
+    if let Some(route) = operator_grant_route(path) {
+        return route;
+    }
     match path {
         OPERATOR_API_PREFIX => OperatorRouteKind::Index,
         "/operator/v1/schema" => OperatorRouteKind::Schema,
@@ -849,6 +857,7 @@ impl OperatorRouteKind {
             | Self::ClientCredentialRevoke
             | Self::SetLevel
             | Self::SwitchProfile
+            | Self::GrantRevoke
             | Self::LaneCancel => "POST",
             _ => "GET",
         }
@@ -894,6 +903,12 @@ pub(super) fn handle_operator_api_route(
             operator_json_response(200, &request.path, operator_ci_lane_health_data(config))
         }
         OperatorRouteKind::LaneCancel => handle_operator_lane_cancel_route(config, request),
+        OperatorRouteKind::GrantsList => {
+            operator_json_response(200, &request.path, operator_grants_data(config))
+        }
+        OperatorRouteKind::GrantRevoke => {
+            handle_operator_grant_revoke_route(config, request, operator_subject)
+        }
         OperatorRouteKind::Vsession => {
             operator_json_response(200, &request.path, operator_vsession_data())
         }

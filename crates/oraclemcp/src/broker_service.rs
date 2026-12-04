@@ -10,6 +10,7 @@ pub(super) struct SharedService {
     pub write_intents: Option<Arc<WriteIntentLog>>,
     pub cost_budgets: Option<Arc<QueryCostBudgetStore>>,
     pub reservations: Arc<Mutex<HashSet<String>>>,
+    pub scoped_grants: Arc<oraclemcp_core::ScopedGrantRegistry>,
 }
 
 pub(super) struct HttpService {
@@ -730,6 +731,7 @@ pub(super) fn run_broker(_allow_no_auth: bool, strict_custom_tools: bool) -> Exi
                     ErrorEnvelope::new(ErrorClass::Internal, format!("{code}: {message}"))
                 })?;
         let reservations = Arc::new(Mutex::new(HashSet::new()));
+        let scoped_grants = Arc::new(oraclemcp_core::ScopedGrantRegistry::default());
         let shared = SharedService {
             config: config.clone(),
             owner,
@@ -737,6 +739,7 @@ pub(super) fn run_broker(_allow_no_auth: bool, strict_custom_tools: bool) -> Exi
             write_intents: write_intents.clone(),
             cost_budgets: cost_budgets.clone(),
             reservations: reservations.clone(),
+            scoped_grants: scoped_grants.clone(),
         };
         let http_listener = Arc::new((
             Mutex::new(HttpListenerState::default()),
@@ -825,6 +828,7 @@ pub(super) fn run_broker(_allow_no_auth: bool, strict_custom_tools: bool) -> Exi
                     &exports,
                 );
                 wiring.edition_creation_reservations = reservations.clone();
+                wiring.scoped_grants = scoped_grants.clone();
                 let subject = AuditSubject::new(
                     "stdio-broker",
                     format!("{}:session:{}", peer.peer_identity, peer.session_id),

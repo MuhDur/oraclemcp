@@ -471,16 +471,74 @@ impl ScopedGrantStore {
         binding: &ExecGrantBinding,
         record: impl FnOnce() -> Result<(), E>,
     ) -> Result<(), E> {
+        self.revoke_entry_after(id, Some(binding), |_| record())
+            .await
+    }
+
+    /// Every live (active or suspended) grant with the binding that minted it,
+    /// for the authenticated operator view. Rows carry only the redacted scope;
+    /// the caller must not serialize the binding's session id.
+    #[must_use]
+    pub fn list_live(&self) -> Vec<(ExecGrantBinding, ScopedGrantSummary)> {
+        let mut entries = self.entries.lock().expect("poisoned");
+        let mut rows = entries
+            .iter_mut()
+            .filter_map(|(id, entry)| {
+                entry.settle();
+                entry.is_live().then(|| {
+                    (
+                        entry.binding.clone(),
+                        ScopedGrantSummary {
+                            id: id.clone(),
+                            state: entry.state.clone(),
+                            scope_digest: hex(&entry.scope_digest),
+                            generation: entry.binding.generation,
+                            scope: entry.redacted_scope.clone(),
+                            rows_left: entry.rows_left,
+                            statements_left: entry.statements_left,
+                            remaining: entry.deadline.remaining(),
+                        },
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|a, b| a.1.id.cmp(&b.1.id));
+        rows
+    }
+
+    /// Operator revocation of grant `id` regardless of which session holds it.
+    ///
+    /// This only ever removes authority: it runs the same tombstone path as
+    /// [`Self::drop_grant_after`] (serialized with reservations under the store
+    /// lock, then waiting for a running use to settle). `record` receives the
+    /// grant's scope digest and must durably record the revocation; if it
+    /// fails, the grant is left unchanged.
+    pub async fn revoke_after<E: From<ScopedGrantLookupError>>(
+        &self,
+        id: &str,
+        record: impl FnOnce(&str) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.revoke_entry_after(id, None, record).await
+    }
+
+    async fn revoke_entry_after<E: From<ScopedGrantLookupError>>(
+        &self,
+        id: &str,
+        binding: Option<&ExecGrantBinding>,
+        record: impl FnOnce(&str) -> Result<(), E>,
+    ) -> Result<(), E> {
         let executing = {
             let mut entries = self.entries.lock().expect("poisoned");
             let entry = entries.get_mut(id).ok_or(ScopedGrantLookupError::Unknown)?;
-            check_identity(&entry.binding, binding)?;
+            if let Some(binding) = binding {
+                check_identity(&entry.binding, binding)?;
+            }
             entry.settle();
             match entry.state {
                 GrantState::Expired => return Err(ScopedGrantLookupError::Expired.into()),
                 GrantState::Revoked => return Err(ScopedGrantLookupError::Revoked.into()),
                 GrantState::Active | GrantState::Suspended { .. } => {
-                    record()?;
+                    record(&hex(&entry.scope_digest))?;
                     entry.kill(GrantState::Revoked)
                 }
             }
@@ -564,6 +622,13 @@ impl ScopedGrantStore {
 mod tests {
     use super::*;
 
+    fn run<F: std::future::Future>(future: F) -> F::Output {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
     #[test]
     fn grant_exec_ttl_expiry_between_reserve_and_execute_refused() {
         let store = ScopedGrantStore::new();
@@ -584,5 +649,41 @@ mod tests {
             (0, 1, 1)
         );
         assert_eq!(entry.state, GrantState::Expired);
+    }
+
+    #[test]
+    fn operator_revoke_records_first_and_only_tightens() {
+        let store = ScopedGrantStore::new();
+        let grant = super::super::authorization::tests::grant();
+        let binding = grant.binding().clone();
+        let digest = hex(&grant.scope_digest());
+        let id = store.issue(grant).unwrap();
+        let live = store.list_live();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].0, binding);
+        assert_eq!(live[0].1.id, id);
+
+        // A failed durable record leaves the grant usable and unchanged.
+        let failed = run(store.revoke_after(&id, |_| {
+            Err::<(), ScopedGrantLookupError>(ScopedGrantLookupError::StoreFull)
+        }));
+        assert_eq!(failed, Err(ScopedGrantLookupError::StoreFull));
+        assert!(store.get(&id, &binding).is_ok());
+
+        let mut recorded = None;
+        run(store.revoke_after(&id, |scope_digest| {
+            recorded = Some(scope_digest.to_owned());
+            Ok::<(), ScopedGrantLookupError>(())
+        }))
+        .unwrap();
+        assert_eq!(recorded.as_deref(), Some(digest.as_str()));
+        let refused = store.get(&id, &binding).unwrap_err();
+        assert_eq!(refused.code(), "GRANT_REVOKED");
+        assert!(store.list_live().is_empty());
+        let again = run(store.revoke_after(&id, |_| Ok::<(), ScopedGrantLookupError>(())));
+        assert_eq!(again, Err(ScopedGrantLookupError::Revoked));
+        let unknown =
+            run(store.revoke_after("sgrant-none", |_| Ok::<(), ScopedGrantLookupError>(())));
+        assert_eq!(unknown, Err(ScopedGrantLookupError::Unknown));
     }
 }

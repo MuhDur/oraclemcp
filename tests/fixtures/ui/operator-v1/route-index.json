@@ -198,6 +198,20 @@
         "sse": false
       },
       {
+        "mcp_tool": null,
+        "method": "GET",
+        "path": "/operator/v1/grants",
+        "schema": "scopedGrantsResponse",
+        "sse": false
+      },
+      {
+        "mcp_tool": null,
+        "method": "POST",
+        "path": "/operator/v1/grants/revoke",
+        "schema": "scopedGrantRevokeResponse",
+        "sse": false
+      },
+      {
         "mcp_tool": "operator-selected preview tool",
         "method": "POST",
         "path": "/operator/v1/actions/preview",

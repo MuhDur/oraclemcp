@@ -2284,3 +2284,83 @@ export function skinContractFixture(): {
     }
   };
 }
+
+/**
+ * Display projection of one listed scoped grant. Only these fields reach the
+ * DOM: any other field a server might add (including anything value-bearing)
+ * is dropped here, so the grants panel renders redacted structure only.
+ */
+export type ScopedGrantRowView = {
+  grantId: string;
+  state: "active" | "suspended";
+  stateLabel: string;
+  tone: DashboardTone;
+  approval: string;
+  profile: string;
+  lane: string;
+  subject: string;
+  target: string;
+  verbs: string;
+  columns: string;
+  predicate: string;
+  rows: string;
+  statements: string;
+  ttl: string;
+};
+
+export type ScopedGrantRowInput = {
+  grant_id: string;
+  state: "active" | "suspended";
+  suspend_reason: string | null;
+  approval_mode: string;
+  profile: string;
+  lane_id: string | null;
+  session_id_hash: string;
+  subject_id_hash: string;
+  target: { owner: string; object_name: string; edition: string | null };
+  verbs: string[];
+  columns: string[];
+  predicate: string;
+  limits: { max_rows_per_statement: number; max_statements: number; max_total_rows: number };
+  remaining_rows: number;
+  remaining_statements: number;
+  remaining_ttl_ms: number;
+};
+
+const APPROVAL_LABELS: Record<string, string> = {
+  self_confirmation: "Agent self-confirmed (no human approval)"
+};
+
+export function scopedGrantApprovalLabel(mode: string): string {
+  return APPROVAL_LABELS[mode] ?? mode;
+}
+
+function formatRemaining(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(seconds / 60);
+  return minutes > 0 ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
+}
+
+export function toScopedGrantRows(grants: readonly ScopedGrantRowInput[]): ScopedGrantRowView[] {
+  return grants.map((grant) => ({
+    grantId: grant.grant_id,
+    state: grant.state,
+    stateLabel:
+      grant.state === "suspended"
+        ? `suspended${grant.suspend_reason ? ` (${grant.suspend_reason})` : ""}`
+        : "active",
+    tone: grant.state === "active" ? "ok" : "warn",
+    approval: scopedGrantApprovalLabel(grant.approval_mode),
+    profile: grant.profile,
+    lane: grant.lane_id ?? grant.session_id_hash,
+    subject: grant.subject_id_hash,
+    target: [grant.target.owner, grant.target.object_name].join(".") +
+      (grant.target.edition ? ` (edition ${grant.target.edition})` : ""),
+    verbs: grant.verbs.join(", "),
+    columns: grant.columns.length > 0 ? grant.columns.join(", ") : "none",
+    predicate: grant.predicate,
+    rows: `${grant.remaining_rows} of ${grant.limits.max_total_rows} rows left (max ${grant.limits.max_rows_per_statement} per statement)`,
+    statements: `${grant.remaining_statements} of ${grant.limits.max_statements} statements left`,
+    ttl: formatRemaining(grant.remaining_ttl_ms)
+  }));
+}
