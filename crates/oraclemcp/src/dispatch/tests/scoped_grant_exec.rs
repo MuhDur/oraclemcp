@@ -975,7 +975,9 @@ async fn after_count(
     let count = prepared.count;
     between.await;
     let result = apply(cx, d, &mut state, context, budget, prepared, &mut attempt).await;
-    attempt.finish(result.is_ok()).unwrap();
+    attempt
+        .finish(result.is_ok(), result.as_ref().err())
+        .unwrap();
     (result, count)
 }
 
@@ -1796,8 +1798,9 @@ fn audit_records(audit: &AuditFile) -> (String, Vec<oraclemcp_audit::AuditRecord
 }
 
 /// z6286: a grant use refused AFTER the grant resolved already has its signed
-/// grant-use record (zero rows, BLOCKED). The post-dispatch observer must not
-/// sign a second POLICY_DENIED record for the same refused attempt. Driven
+/// grant-use record (zero rows, BLOCKED), which also carries the refusal's
+/// typed cause. The post-dispatch observer must not sign a second
+/// POLICY_DENIED record for the same refused attempt. Driven
 /// through the full `ToolDispatch::dispatch` (observer included): the
 /// post-resolution refusals reachable without Oracle (a non-empty workspace
 /// via `hold` or a held checkpoint, a preview token beside the grant) keep
@@ -1970,15 +1973,16 @@ fn refused_post_resolution_grant_use_is_audited_once() {
             assert!(record.hash_is_valid(), "{name}");
             assert_eq!(record.tool, "oracle_execute", "{name}");
             assert_eq!(record.decision, AuditDecision::Blocked, "{name}");
+            // Either way the one record carries the refusal's typed cause.
+            assert_eq!(
+                serde_json::to_value(record).unwrap()["failure"]["error_class"],
+                serde_json::to_value(case.class).unwrap(),
+                "{name}: {log}"
+            );
             if !case.grant_record {
                 // No grant-use record exists: the observer's signed refusal
                 // is this attempt's one record.
                 assert!(record.db_evidence.is_none(), "{name}: {log}");
-                assert_eq!(
-                    serde_json::to_value(record).unwrap()["failure"]["error_class"],
-                    json!("POLICY_DENIED"),
-                    "{name}"
-                );
             } else {
                 let usage = record
                     .db_evidence
@@ -2033,6 +2037,11 @@ fn grant_exec_live_row_limit_refusal_audited_once() {
                 .and_then(|evidence| evidence.grant_use.as_ref())
                 .expect("the grant-use record remains");
             assert_eq!(use_records[0].decision, AuditDecision::Blocked);
+            assert_eq!(
+                serde_json::to_value(use_records[0]).unwrap()["failure"]["error_class"],
+                json!("POLICY_DENIED"),
+                "the grant-use record carries the refusal's typed cause: {log}"
+            );
             assert_eq!((usage.pre_count, usage.rows_affected), (Some(6), Some(0)));
             live.finish(&cx, &d).await;
         })

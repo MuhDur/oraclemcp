@@ -498,6 +498,15 @@ impl<'a> Attempt<'a> {
     }
 
     fn record(&self, outcome: AuditOutcome, decision: AuditDecision) -> Result<(), ErrorEnvelope> {
+        self.record_with_failure(outcome, decision, None)
+    }
+
+    fn record_with_failure(
+        &self,
+        outcome: AuditOutcome,
+        decision: AuditDecision,
+        failure: Option<oraclemcp_audit::AuditFailureCause>,
+    ) -> Result<(), ErrorEnvelope> {
         let evidence = DbEvidence {
             grant_request: (self.terminal
                 && matches!(
@@ -537,8 +546,19 @@ impl<'a> Attempt<'a> {
                 true,
                 impact.clone(),
                 None,
-                None,
+                failure,
             )
+        } else if let Some(failure) = failure {
+            self.auditor
+                .append_correlated_with_observed_scn_and_verdict_certificate_and_failure(
+                    &draft,
+                    audit_timestamp(),
+                    true,
+                    None,
+                    None,
+                    None,
+                    failure,
+                )
         } else {
             self.auditor.append_correlated_with_observed_scn(
                 &draft,
@@ -550,7 +570,14 @@ impl<'a> Attempt<'a> {
         };
         result.map(|_| ()).map_err(audit_error_to_envelope)
     }
-    fn finish(&mut self, allowed: bool) -> Result<(), ErrorEnvelope> {
+    /// Sign the terminal grant-use record. A refused use that never changed
+    /// data (`Failed`) carries the refusal's typed cause, and `Ok(true)` says
+    /// so: that record is then the refusal's one signed record (z6286).
+    fn finish(
+        &mut self,
+        allowed: bool,
+        refusal: Option<&ErrorEnvelope>,
+    ) -> Result<bool, ErrorEnvelope> {
         let outcome = match self.usage.outcome {
             StatementOutcome::Committed => AuditOutcome::Succeeded,
             StatementOutcome::CommitUnknown => AuditOutcome::CommitInDoubt,
@@ -559,20 +586,29 @@ impl<'a> Attempt<'a> {
             _ => AuditOutcome::Failed,
         };
         self.terminal = true;
-        self.record(
+        // The audit chain admits a typed cause only on a FAILED record. A
+        // refusal after execution (rolled back, in doubt) keeps its own
+        // observer record instead, so its cause is never lost.
+        let failure = refusal
+            .filter(|_| outcome == AuditOutcome::Failed)
+            .and_then(|error| audit_failure_cause(error).ok());
+        let carried = failure.is_some();
+        self.record_with_failure(
             outcome,
             if allowed {
                 AuditDecision::Allowed
             } else {
                 AuditDecision::Blocked
             },
-        )
+            failure,
+        )?;
+        Ok(carried)
     }
 }
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
         if !self.terminal
-            && let Err(error) = self.finish(false)
+            && let Err(error) = self.finish(false, None)
         {
             tracing::error!(error=%error.message,"interrupted scoped grant audit failed");
         }
@@ -1194,13 +1230,13 @@ pub(super) async fn execute(
         .await
     }
     .await;
-    attempt
-        .finish(result.is_ok())
+    let cause_recorded = attempt
+        .finish(result.is_ok(), result.as_ref().err())
         .map_err(|e| e.with_statement_outcome(attempt.usage.outcome))?;
-    // z6286: the signed grant-use record just written is this refusal's one
-    // audit record; it carries the grant and scope evidence. The post-dispatch
-    // observer must not sign a second record for the same refused attempt.
-    if let Err(error) = &result {
+    // z6286: the signed grant-use record just written carries this refusal's
+    // typed cause beside the grant and scope evidence, so it is the refusal's
+    // one audit record. The post-dispatch observer must not sign a second.
+    if cause_recorded && let Err(error) = &result {
         dispatcher.observe_refusal(context, tool, &json!({ "sql": args.sql }), error, false);
         refusal_recorded.set(true);
     }
