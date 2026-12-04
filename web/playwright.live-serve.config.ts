@@ -2,7 +2,7 @@ import { defineConfig, devices } from "@playwright/test";
 
 export default defineConfig({
   testDir: "./e2e",
-  testMatch: "live-serve-browser.spec.ts",
+  testMatch: ["live-serve-browser.spec.ts", "grants-revoke.spec.ts"],
   outputDir: "../target/playwright/live-serve",
   fullyParallel: false,
   workers: 1,
