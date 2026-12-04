@@ -65,7 +65,13 @@ FLASHBACK_OWNER_PROFILES = {
 PROFILE_VARIANTS = {"masked", "synthetic_raw", "synthetic_owner", "synthetic_owner_rw", "synthetic_owner_compile", "synthetic_cross_rw",
                     "synthetic_cross_rw_no_dictionary", "synthetic_cross_rw_strict", "synthetic_cross_security",
                     "synthetic_cross_security_strict", "protected", "capped_rw", "synthetic_licensed",
-                    "trusted_views", "short_admin", "synthetic_owner_short"}
+                    "trusted_views", "short_admin", "synthetic_owner_short", "synthetic_owner_policy"}
+# The run-owned sql_policy profile pins exact rules to these W13 cases' tables.
+POLICY_GRANT_CASES = {"w4_request_grant_policy_require_level_holds": "GO_PRL_",
+                      "w4_request_grant_policy_and_grant_predicates_conjoined": "GO_PPC_"}
+# OAuth scope strings the synthetic HTTP issuer may narrow a single request to.
+OAUTH_STEP_SCOPES = {"oracle:read", "oracle:read oracle:write", "oracle:read oracle:ddl",
+                     "oracle:read oracle:admin"}
 DEPENDENCY_TIMEOUT_CASE = "w4_impact_decisive_timeout_ddl_refused"
 LEVELS = ("READ_ONLY", "READ_WRITE", "DDL", "ADMIN")
 # A multi-step case captures structured values from one step and feeds them
@@ -827,6 +833,9 @@ def validate_case(case, filename):
     if case.get("profile_variant") == "synthetic_owner_rw":
         require(case["level"] == "READ_WRITE",
                 "synthetic owner write profile is restricted to explicit READ_WRITE cases")
+    if case.get("profile_variant") == "synthetic_owner_policy":
+        require(case["level"] == "READ_WRITE" and case["case_id"] in POLICY_GRANT_CASES,
+                "the run-owned sql_policy profile is restricted to its declared W13 policy cases")
     if case.get("profile_variant") == "synthetic_owner_compile":
         require(case["level"] == "DDL" and case["tool"] == "oracle_compile_object"
                 and case["case_id"] in {
@@ -894,8 +903,9 @@ def validate_case(case, filename):
         # W13 grant previews and uses count rows on the run-owned owner session;
         # its first count audits the session's SCN denial only when it is cold.
         prefix_consumer = prefix_consumer or (
-            case["case_id"].startswith("w4_request_grant_")
-            and case.get("profile_variant") == "synthetic_owner_rw"
+            (case["case_id"].startswith("w4_request_grant_")
+             or case["case_id"] == "w4_execute_read_only_visible_without_grant_refused")
+            and case.get("profile_variant") in {"synthetic_owner_rw", "synthetic_owner_policy"}
             and any(item.get("tool") == "impact_probe" for item in case["audit_expect"]))
         require(prefix_consumer
                 and isinstance(prefix, dict) and set(prefix) == {"record", "max_count", "reason"}
@@ -935,8 +945,10 @@ def validate_case(case, filename):
                 "setup action needs exact nonempty sql field")
     require(isinstance(case["call"], dict) and isinstance(case["call"].get("arguments"), dict),
             "call.arguments must be an object")
-    require(set(case["call"]) <= {"arguments", "raw_arguments", "retry", "retry_expect", "repeat_count", "repeat_expect", "parallel", "mutation", "baseline_arguments", "contract_baseline", "vsql_absent_marker", "cancel_marker", "cancel_barrier", "progress_token", "reuse_after_cancel", "cancel_audit", "lock_sql", "cancel_mutation_audit", "cancel_after_completion", "kill_served_session_user", "kill_served_session_dml_user", "scn_cache_expect", "session_busy", "queued_read", "generated_sampler_absent", "impact_probe_audit", "zero_db_roundtrips"},
+    require(set(case["call"]) <= {"arguments", "raw_arguments", "retry", "retry_expect", "repeat_count", "repeat_expect", "parallel", "mutation", "baseline_arguments", "contract_baseline", "vsql_absent_marker", "cancel_marker", "cancel_barrier", "progress_token", "reuse_after_cancel", "cancel_audit", "lock_sql", "cancel_mutation_audit", "cancel_after_completion", "kill_served_session_user", "kill_served_session_dml_user", "scn_cache_expect", "session_busy", "queued_read", "generated_sampler_absent", "impact_probe_audit", "zero_db_roundtrips", "oauth_scope"},
             "unknown call field")
+    if "oauth_scope" in case["call"]:
+        validate_oauth_scope(case, case["call"]["oauth_scope"])
     for call in [case["call"], *case.get("steps", [])]:
         if "impact_probe_audit" in call:
             require(call["impact_probe_audit"] in ("only", "after_scn_denial", "before_write"),
@@ -1156,9 +1168,11 @@ def validate_steps(case):
     for index, step in enumerate(steps):
         require(isinstance(step, dict), "step must be an object")
         if "tool" in step:
-            require(set(step) <= {"tool", "arguments", "expect", "capture", "impact_probe_audit"}
+            require(set(step) <= {"tool", "arguments", "expect", "capture", "impact_probe_audit", "oauth_scope"}
                     and {"tool", "arguments", "expect"} <= step.keys(),
                     "tool step needs tool, arguments, expect and optional capture")
+            if "oauth_scope" in step:
+                validate_oauth_scope(case, step["oauth_scope"])
             require(isinstance(step["tool"], str) and step["tool"]
                     and isinstance(step["arguments"], dict), "tool step needs a name and arguments")
             verify_expect_shape(step["expect"])
@@ -1190,6 +1204,27 @@ def validate_steps(case):
                     and re.fullmatch(r"[a-z][a-z0-9_]{0,31}", step["external_scn_capture"]),
                     "external_scn_capture needs one stable capture name")
             known.add(step["external_scn_capture"])
+        elif "wait_grant_state" in step:
+            wanted = step["wait_grant_state"]
+            require(set(step) == {"wait_grant_state", "deadline_seconds"}
+                    and isinstance(wanted, dict) and set(wanted) == {"scope_digest", "state"}
+                    and wanted["state"] in {"expired", "revoked", "suspended"}
+                    and isinstance(wanted["scope_digest"], str)
+                    and CAPTURE.fullmatch(wanted["scope_digest"])
+                    and CAPTURE.fullmatch(wanted["scope_digest"]).group(1) in known
+                    and type(step["deadline_seconds"]) is int and 1 <= step["deadline_seconds"] <= 120,
+                    "wait_grant_state needs a captured scope digest, a terminal state and a 1..120 s deadline")
+        elif "tools_listed" in step:
+            require(set(step) == {"tools_listed"} and isinstance(step["tools_listed"], list)
+                    and step["tools_listed"]
+                    and all(isinstance(name, str) and name for name in step["tools_listed"]),
+                    "tools_listed needs a nonempty list of tool names")
+        elif "kill_served_sessions" in step:
+            # Fault injection is confined to the exact run-owned owner's sessions.
+            require(set(step) == {"kill_served_sessions"} and step["kill_served_sessions"] == "${owner}"
+                    and case["case_id"].startswith("w4_request_grant_")
+                    and case.get("profile_variant") == "synthetic_owner_rw",
+                    "kill_served_sessions is reserved for run-owned W13 grant cases")
         elif "wait_level" in step:
             require(set(step) == {"wait_level", "deadline_seconds"}
                     and step["wait_level"] in LEVELS
@@ -1221,6 +1256,40 @@ def validate_steps(case):
                 validate_steps({**case, "steps": [{"audit_record": expected}]})
     for name in CAPTURE.findall(compact(case["call"]["arguments"])):
         require(name in known, f"call uses capture {name} that no step records")
+
+
+def validate_oauth_scope(case, scope):
+    # OAuth exists only on Streamable HTTP; a stdio case cannot narrow a bearer.
+    require(case["transports"] == ["http"] and scope in OAUTH_STEP_SCOPES,
+            "oauth_scope needs an HTTP-only case and a known synthetic scope string")
+
+
+@contextlib.contextmanager
+def oauth_scope(client, scope):
+    if scope is None:
+        yield
+        return
+    require(isinstance(client, HttpClient) or hasattr(client, "request_scope"),
+            "oauth_scope needs the HTTP client")
+    client.request_scope = scope
+    try:
+        yield
+    finally:
+        client.request_scope = None
+
+
+def grant_state_reached(structured, scope_digest, target):
+    """One status observation of a captured grant: True at `target`, False while still active."""
+    grants = structured.get("grants") if isinstance(structured, dict) else None
+    require(isinstance(grants, list), "grant status returned no grants list")
+    matching = [grant for grant in grants
+                if isinstance(grant, dict) and grant.get("scope_digest") == scope_digest]
+    require(len(matching) == 1, f"grant status lists {len(matching)} entries for the captured scope")
+    state = matching[0].get("state")
+    if state == target:
+        return True
+    require(state == "active", f"grant became {state!r}, never {target!r}")
+    return False
 
 
 def verify_expect_shape(expect):
@@ -1570,7 +1639,11 @@ class HttpClient:
     def _b64(value):
         return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
 
-    def token(self, scope="oracle:read oracle:admin", expires_in=900):
+    request_scope = None
+
+    def token(self, scope=None, expires_in=900):
+        if scope is None:
+            scope = self.request_scope or "oracle:read oracle:admin"
         header = self._b64(b'{"alg":"HS256","typ":"at+jwt"}')
         now = int(time.time())
         claims = {"iss": "https://synthetic-w4.invalid", "aud": self.audience,
@@ -1910,6 +1983,28 @@ username = "{owner}"
 credential_ref = "env:W4_OWNER_PASSWORD"
 max_level = "ADMIN"
 default_level = "READ_ONLY"
+
+[[profiles]]
+name = "{lane}_owner_policy"
+description = "run-owned W13 sql_policy profile: a level floor and a row predicate on exact fixture tables"
+connect_string = "{dsn}"
+username = "{owner}"
+credential_ref = "env:W4_OWNER_PASSWORD"
+max_level = "ADMIN"
+default_level = "READ_ONLY"
+
+[profiles.sql_policy]
+version = 1
+
+[[profiles.sql_policy.rules]]
+id = "w4-grant-floor"
+match = {{ schema = "{owner}", object = "{POLICY_GRANT_CASES["w4_request_grant_policy_require_level_holds"]}{run_owner_suffix}", verb = "update" }}
+effect = {{ kind = "require_level", level = "READ_WRITE" }}
+
+[[profiles.sql_policy.rules]]
+id = "w4-grant-q"
+match = {{ schema = "{owner}", object = "{POLICY_GRANT_CASES["w4_request_grant_policy_and_grant_predicates_conjoined"]}{run_owner_suffix}", verb = "update" }}
+effect = {{ kind = "require_predicate", sql_fragment = "ID <= 102" }}
 '''
     if cross is not None:
         require(re.fullmatch(r"W4X_W4[0-9]{4}[A-F0-9]{6}", cross) is not None,
@@ -2604,7 +2699,7 @@ def session_level(client):
     return status.get("structuredContent", {}).get("session", {}).get("current_level")
 
 
-def run_steps(client, case, row, binary, audit_path, env, connection):
+def run_steps(client, case, row, binary, audit_path, env, connection, lane=None):
     """Run a multi-step case's steps in order; every step is verified, none is skipped."""
     captures, observed = {}, []
     audit_scope_start = len(audit_records(audit_path))
@@ -2623,8 +2718,9 @@ def run_steps(client, case, row, binary, audit_path, env, connection):
             phase = step.get("impact_probe_audit")
             if phase:
                 phase_start = aliases.audit_offset(audit_path)
-            reply = client.rpc("tools/call", {"name": step["tool"],
-                                               "arguments": fill_captures(step["arguments"], captures)})
+            with oauth_scope(client, step.get("oauth_scope")):
+                reply = client.rpc("tools/call", {"name": step["tool"],
+                                                   "arguments": fill_captures(step["arguments"], captures)})
             verify_envelope(reply)
             observed.append({"step": index, "tool": step["tool"], "actual": scrub(tool_payload(reply))})
             row["steps"] = observed
@@ -2644,6 +2740,34 @@ def run_steps(client, case, row, binary, audit_path, env, connection):
             verify_case_rereads(connection, {
                 "case_id": f"{case['case_id']} step {index}", "db_reread": step["db_reread"]
             }, observation)
+        elif "wait_grant_state" in step:
+            # An event barrier on the server's own grant lifecycle; never a bare sleep.
+            wanted = fill_captures(step["wait_grant_state"], captures)
+            deadline = time.monotonic() + step["deadline_seconds"]
+            polls = 0
+            while True:
+                status = tool_payload(client.rpc("tools/call", {
+                    "name": "oracle_request_grant", "arguments": {"action": "status"}}))
+                polls += 1
+                require(status.get("isError") is not True, f"step {index}: grant status refused")
+                if grant_state_reached(status.get("structuredContent", {}),
+                                       wanted["scope_digest"], wanted["state"]):
+                    break
+                require(time.monotonic() < deadline,
+                        f"step {index}: grant never reached {wanted['state']}")
+                time.sleep(0.25)
+            observed.append({"step": index, "wait_grant_state": wanted["state"], "status_polls": polls})
+            row["steps"] = observed
+        elif "tools_listed" in step:
+            listed = list_tools(client)
+            missing = [name for name in step["tools_listed"] if name not in listed]
+            require(not missing, f"step {index}: tools/list lacks {missing}")
+            observed.append({"step": index, "tools_listed": step["tools_listed"]})
+        elif "kill_served_sessions" in step:
+            require(lane is not None, f"step {index}: session kill needs the live lane")
+            evidence = kill_served_sessions(connection, step["kill_served_sessions"], lane_killer(lane))
+            observed.append({"step": index, "killed_sessions": len(evidence), "kill_evidence": evidence})
+            row["steps"] = observed
         elif "wait_level" in step:
             audit_scope_start = len(audit_records(audit_path))
             deadline = time.monotonic() + step["deadline_seconds"]
@@ -3398,7 +3522,7 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
             served = level["db_evidence"]
             before_preview = served_roundtrips(connection, served)
         impact_before = impact.observe(case, connection) if supported else None
-        captures = (run_steps(client, case, row, binary, audit_path, env, connection)
+        captures = (run_steps(client, case, row, binary, audit_path, env, connection, lane)
                     if "steps" in case else {})
         if supported and case["case_id"].startswith("w4_impact_token_"):
             impact.between_preview_and_apply(sys.modules[__name__], connection, case, row)
@@ -3473,10 +3597,11 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
             require(transport == "http", "parallel case requires HTTP transport")
             reply = parallel_http_call(client, case, barriers)
         else:
-            reply = client.rpc("tools/call", {"name": case["tool"],
-                                               "arguments": fill_captures(case["call"]["arguments"],
-                                                                          captures)},
-                               raw_arguments=case["call"].get("raw_arguments"))
+            with oauth_scope(client, case["call"].get("oauth_scope")):
+                reply = client.rpc("tools/call", {"name": case["tool"],
+                                                   "arguments": fill_captures(case["call"]["arguments"],
+                                                                              captures)},
+                                   raw_arguments=case["call"].get("raw_arguments"))
         if check_roundtrips:
             delta = served_roundtrips(connection, served) - before_apply
             row["served_db_roundtrips"] = delta
@@ -4830,7 +4955,7 @@ def _run_lane(args, output):
                     wait_for_setup_ready(
                         settings, password,
                         f"SELECT ID FROM {owner}.T_PARENT_{fixture_id} WHERE ROWNUM <= 1")
-                    if any(case.get("profile_variant") in {"synthetic_owner", "synthetic_owner_rw", "synthetic_owner_compile", "synthetic_owner_short"}
+                    if any(case.get("profile_variant") in {"synthetic_owner", "synthetic_owner_rw", "synthetic_owner_compile", "synthetic_owner_short", "synthetic_owner_policy"}
                            for case in family_cases if transport in case["transports"]):
                         # The disposable owner needs the same FGA catalog proof
                         # that every served relation read requires.
@@ -4982,6 +5107,7 @@ def _run_lane(args, output):
                                        else args.lane + "_owner" if variant == "synthetic_owner"
                                        else args.lane + "_owner_short" if variant == "synthetic_owner_short"
                                        else args.lane + "_owner_rw" if variant in {"synthetic_owner_rw", "synthetic_owner_compile"}
+                                       else args.lane + "_owner_policy" if variant == "synthetic_owner_policy"
                                        else args.lane + "_cross_rw" if variant == "synthetic_cross_rw"
                                        else args.lane + "_cross_rw_no_dictionary" if variant == "synthetic_cross_rw_no_dictionary"
                                        else args.lane + "_cross_rw_strict" if variant == "synthetic_cross_rw_strict"
@@ -5041,7 +5167,14 @@ def _run_lane(args, output):
                     rows.append(row)
                     record_case_progress(base, row)
                     cancelled_mutation = case["call"].get("cancel_mutation_audit") is True
+                    # A killed wire, or a held workspace a failed case never undid, must not
+                    # leak into the next case's session.
+                    killed_in_steps = any("kill_served_sessions" in step
+                                          or (step.get("arguments", {}).get("hold") is True
+                                              and case["case_id"].startswith("w4_request_grant_"))
+                                          for step in case.get("steps", []))
                     if ("kill_served_session_dml_user" in case["call"] or cancelled_mutation
+                            or killed_in_steps
                             or isolated
                             or "queued_read" in case["call"]):
                         # A killed session, and every cancelled mutation whose wire outcome
@@ -6000,6 +6133,74 @@ def release_schedule_selftest():
     print(compact({"selftest": "release_schedule_and_proof_negatives", "verdict": "pass"}))
 
 
+def grant_step_selftest():
+    """New W13 step kinds: lifecycle barrier, OAuth narrowing and confined kill validation."""
+    digest = "ab" * 32
+    other = {"scope_digest": "cd" * 32, "state": "revoked"}
+    require(grant_state_reached({"grants": [other, {"scope_digest": digest, "state": "expired"}]},
+                                digest, "expired") is True, "expired grant not recognised")
+    require(grant_state_reached({"grants": [{"scope_digest": digest, "state": "active"}]},
+                                digest, "expired") is False, "active grant treated as expired")
+    for label, structured in (
+            ("grant_revoked_instead_of_expired", {"grants": [{"scope_digest": digest, "state": "revoked"}]}),
+            ("grant_missing_from_status", {"grants": [other]}),
+            ("grant_listed_twice", {"grants": [{"scope_digest": digest, "state": "active"}] * 2}),
+            ("grant_status_without_list", {"action": "status"})):
+        try:
+            grant_state_reached(structured, digest, "expired")
+        except DriverError:
+            print(compact({"selftest": label, "verdict": "rejected"}))
+        else:
+            raise DriverError(f"selftest accepted planted {label}")
+    base = {"case_id": "w4_request_grant_selftest_steps", "tool": "oracle_execute", "level": "READ_WRITE",
+            "profile_variant": "synthetic_owner_rw", "transports": ["http"], "requires": [], "setup": [],
+            "steps": [{"tool": "oracle_request_grant", "arguments": {"action": "apply"},
+                       "expect": {"json_subset": {"action": "apply"}}, "capture": {"digest": "/scope_digest"}},
+                      {"wait_grant_state": {"scope_digest": "${cap:digest}", "state": "expired"},
+                       "deadline_seconds": 30},
+                      {"tools_listed": ["oracle_execute"]},
+                      {"kill_served_sessions": "${owner}"}],
+            "call": {"arguments": {}, "oauth_scope": "oracle:read"},
+            "expect": {"error_class": "POLICY_DENIED"}, "db_reread": [], "audit_expect": [],
+            "on_unsupported": {"error_class": "INVALID_ARGUMENTS"}}
+    validate_case(json.loads(json.dumps(base)), "selftest")
+
+    def planted(label, change):
+        case = json.loads(json.dumps(base))
+        change(case)
+        try:
+            validate_case(case, "selftest")
+        except DriverError:
+            print(compact({"selftest": label, "verdict": "rejected"}))
+        else:
+            raise DriverError(f"selftest accepted planted {label}")
+
+    planted("oauth_scope_on_stdio", lambda c: c.__setitem__("transports", ["stdio", "http"]))
+    planted("oauth_scope_unknown", lambda c: c["call"].__setitem__("oauth_scope", "oracle:everything"))
+    planted("grant_wait_uncaptured", lambda c: c["steps"][1]["wait_grant_state"].__setitem__(
+        "scope_digest", "${cap:other}"))
+    planted("grant_wait_active_target", lambda c: c["steps"][1]["wait_grant_state"].__setitem__("state", "active"))
+    planted("grant_wait_unbounded", lambda c: c["steps"][1].__setitem__("deadline_seconds", 600))
+    planted("kill_foreign_user", lambda c: c["steps"][3].__setitem__("kill_served_sessions", "SYSTEM"))
+    planted("kill_outside_grant_case", lambda c: c.__setitem__("case_id", "w4_selftest_kill"))
+    planted("policy_profile_foreign_case", lambda c: c.__setitem__("profile_variant", "synthetic_owner_policy"))
+
+    class ScopeStub:
+        request_scope = None
+        seen = []
+
+        def rpc(self, method, params):
+            self.seen.append(self.request_scope)
+            return {}
+
+    stub = ScopeStub()
+    with oauth_scope(stub, "oracle:read"):
+        stub.rpc("tools/call", {})
+    stub.rpc("tools/call", {})
+    require(stub.seen == ["oracle:read", None], "oauth scope leaked beyond its single request")
+    print(compact({"selftest": "w13_grant_steps", "verdict": "pass"}))
+
+
 def killed_session_fixture_selftest():
     user = "W4O_W4ABCDEF1234"
 
@@ -6508,6 +6709,7 @@ def selftest():
     level_expiry_audit_selftest()
     independent_step_reread_selftest()
     killed_session_fixture_selftest()
+    grant_step_selftest()
     load_cases()
     expected_live_ids = {
         "w4_get_source_argument_class": "rel012_i38_argument_class",
