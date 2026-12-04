@@ -1024,10 +1024,17 @@ mod tests {
             "browser-ticket paths must be unique"
         );
 
-        let client_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/src/app/operator-client.ts");
-        let client = fs::read_to_string(&client_path)
-            .unwrap_or_else(|err| panic!("read {}: {err}", client_path.display()));
+        let client = ["operator-client.ts", "grants-client.ts"]
+            .iter()
+            .map(|file| {
+                let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../web/src/app")
+                    .join(file);
+                fs::read_to_string(&path)
+                    .unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         let client_routes = client
             .split("operatorPost(\"")
             .skip(1)

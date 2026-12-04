@@ -1,8 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
+import { ConfirmDialog } from "./confirm-dialog";
 import {
-  ConfirmDialog,
   ExplorerObjectsPanel,
   optionalSearchString,
   type ExplorerObjectRow

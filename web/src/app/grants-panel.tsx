@@ -1,8 +1,13 @@
 import * as React from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { KeyRound } from "lucide-react";
 
 import { Badge, Button, Surface } from "../components/ui/primitives";
-import type { ScopedGrantsData } from "./operator-client";
+import { ConfirmDialog } from "./confirm-dialog";
+import { useDashboardAuthorityPurge } from "./dashboard-lifecycle";
+import { dashboardAuthorityIdentity } from "./dashboard-view-state";
+import { fetchScopedGrants, revokeScopedGrant, type ScopedGrantsData } from "./grants-client";
+import { fetchDashboardSession } from "./operator-client";
 import { toScopedGrantRows, type ScopedGrantRowView } from "./presentation-model";
 
 /**
@@ -156,5 +161,113 @@ function ScopedGrantCard({
         </Button>
       </div>
     </li>
+  );
+}
+
+/**
+ * Live scoped grants with a confirmed, revoke-only action. Revocation only
+ * removes authority; this section has no way to create, extend or widen a
+ * grant (the server exposes no such route).
+ */
+export function ScopedGrantsSection(): React.ReactElement {
+  const queryClient = useQueryClient();
+  const [pendingRevoke, setPendingRevoke] = React.useState<ScopedGrantRevokeRequest | null>(null);
+  const [notice, setNotice] = React.useState<string | null>(null);
+  const session = useQuery({
+    queryKey: ["dashboard-session"],
+    queryFn: fetchDashboardSession,
+    staleTime: 60_000,
+    refetchInterval: 60_000,
+    retry: 1
+  });
+  const grants = useQuery({
+    queryKey: ["scoped-grants"],
+    queryFn: () => fetchScopedGrants(),
+    refetchInterval: 5_000
+  });
+  const sessionAuthority = dashboardAuthorityIdentity(
+    session.status === "success" ? session.data : undefined
+  );
+  const purge = React.useCallback(() => {
+    setPendingRevoke(null);
+    setNotice(null);
+  }, []);
+  useDashboardAuthorityPurge(sessionAuthority, purge);
+  const grantData = grants.status === "success" ? grants.data.data : null;
+  const revokeMutation = useMutation({
+    mutationFn: async (request: ScopedGrantRevokeRequest) => {
+      if (!session.data || !sessionAuthority || request.authority !== sessionAuthority) {
+        throw new Error("dashboard session is not ready");
+      }
+      return revokeScopedGrant(session.data, request.grantId);
+    },
+    onSuccess: (response, request) => {
+      void queryClient.invalidateQueries({ queryKey: ["scoped-grants"] });
+      if (request.authority !== sessionAuthority) {
+        return;
+      }
+      setNotice(
+        response.data.status === "expired"
+          ? "That grant had already expired."
+          : "Grant revoked. The agent's next use of it is refused."
+      );
+    },
+    onError: (error, request) => {
+      if (request.authority !== sessionAuthority) {
+        return;
+      }
+      setNotice(error instanceof Error ? error.message : "Revoke failed.");
+    }
+  });
+  const canRevoke =
+    session.status === "success" && sessionAuthority !== null && !revokeMutation.isPending;
+  const confirmRevoke = (): void => {
+    const request = pendingRevoke;
+    setPendingRevoke(null);
+    if (request && scopedGrantRevokeReady(request, sessionAuthority, grantData)) {
+      revokeMutation.mutate(request);
+    } else if (request) {
+      setNotice("The grant list or dashboard session changed. Review the grant and revoke it again.");
+    }
+  };
+  return (
+    <>
+      {pendingRevoke ? (
+        <ConfirmDialog
+          id="grant-revoke"
+          title="Revoke scoped grant"
+          body={
+            <>
+              Revoke grant{" "}
+              <span className="font-mono font-semibold text-[var(--om-text-bright)]">
+                {pendingRevoke.grantId}
+              </span>
+              ? The agent's next statement that uses it is refused. This cannot be undone; the
+              agent has to request a new grant.
+            </>
+          }
+          confirmLabel="Revoke grant"
+          confirmVariant="danger"
+          busy={revokeMutation.isPending}
+          onCancel={() => setPendingRevoke(null)}
+          onConfirm={confirmRevoke}
+        />
+      ) : null}
+      <ScopedGrantsPanel
+        data={grantData}
+        pending={grants.status === "pending"}
+        error={grants.error}
+        canRevoke={canRevoke}
+        revokingGrantId={revokeMutation.isPending ? revokeMutation.variables?.grantId ?? null : null}
+        notice={notice}
+        onRevoke={(grantId) => {
+          if (!sessionAuthority) {
+            return;
+          }
+          setNotice(null);
+          setPendingRevoke({ grantId, authority: sessionAuthority });
+        }}
+      />
+    </>
   );
 }

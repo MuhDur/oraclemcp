@@ -2,12 +2,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ScopedGrantsPanel, scopedGrantRevokeReady } from "./grants-panel";
-import {
-  revokeScopedGrant,
-  type DashboardSession,
-  type ScopedGrantView,
-  type ScopedGrantsData
-} from "./operator-client";
+import { revokeScopedGrant, type ScopedGrantView, type ScopedGrantsData } from "./grants-client";
+import type { DashboardSession } from "./operator-client";
 
 const CANARY = "OMCP-CANARY-7731";
 
