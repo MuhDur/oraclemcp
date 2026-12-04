@@ -34,6 +34,8 @@ const PASSWORD_ENV: &str = "OMCP_DEMO_PASSWORD";
 const DOCKER_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const DEMO_UPDATE: &str = "UPDATE T_PARENT_DEMO SET LABEL = 'demo-change' WHERE ID = 1";
 const DEMO_REREAD: &str = "SELECT LABEL FROM T_PARENT_DEMO WHERE ID = 1";
+/// Shown in the plan in place of the host port when `--port 0` lets Docker choose.
+const DOCKER_CHOSEN_PORT: &str = "<port chosen by Docker>";
 
 #[derive(Args, Debug, Clone)]
 pub(crate) struct DemoCliArgs {
@@ -44,7 +46,8 @@ pub(crate) struct DemoCliArgs {
     /// Print the plan and make no mutating Docker call, even with --yes.
     #[arg(long)]
     pub(crate) dry_run: bool,
-    /// Host port for the container listener, bound on 127.0.0.1 only.
+    /// Host port for the container listener, bound on 127.0.0.1 only. With 0,
+    /// Docker binds a free port itself and the demo reads it back.
     #[arg(long, default_value_t = 1525)]
     pub(crate) port: u16,
     /// Keep the container after the demo instead of removing it.
@@ -214,6 +217,9 @@ pub(crate) struct Step {
 #[derive(Debug)]
 pub(crate) struct DemoReport {
     pub(crate) outcome: Outcome,
+    /// The requested host port; with `--port 0`, the port Docker bound once
+    /// the container is up.
+    pub(crate) port: u16,
     pub(crate) container: Option<OwnedContainer>,
     pub(crate) transcript: Vec<String>,
     pub(crate) steps: Vec<Step>,
@@ -225,7 +231,7 @@ impl DemoReport {
         self.transcript.push(text.into());
     }
 
-    fn json(&self, port: u16) -> Value {
+    fn json(&self) -> Value {
         let (outcome, reason) = match &self.outcome {
             Outcome::Planned => ("planned", None),
             Outcome::Completed => ("completed", None),
@@ -236,7 +242,7 @@ impl DemoReport {
             "outcome": outcome,
             "reason": reason,
             "image": DEMO_IMAGE,
-            "port": port,
+            "port": self.port,
             "container": self.container.as_ref().map(|c| c.name.clone()),
             "run_token": self.container.as_ref().map(|c| c.token.clone()),
             "transcript": self.transcript,
@@ -281,7 +287,7 @@ pub(crate) fn run(robot_json: bool, args: DemoCliArgs) -> ExitCode {
     };
     let report = run_with(&args, &DockerCli, &exe, &port_is_free);
     if robot_json {
-        println!("{}", report.json(args.port));
+        println!("{}", report.json());
     } else {
         for line in &report.transcript {
             println!("{line}");
@@ -298,7 +304,8 @@ pub(crate) fn run(robot_json: bool, args: DemoCliArgs) -> ExitCode {
 
 /// Plan, then (only with `--yes` and without `--dry-run`) start, seed, play
 /// the scripted session, and tear down. `port_free` answers whether the host
-/// port can be bound; production passes [`port_is_free`].
+/// port can be bound; production passes [`port_is_free`]. Port 0 is not
+/// probed: Docker binds a free port when it starts the container.
 pub(crate) fn run_with(
     args: &DemoCliArgs,
     docker: &dyn Docker,
@@ -309,6 +316,7 @@ pub(crate) fn run_with(
     let deadline = started + Duration::from_secs(args.timeout_secs);
     let mut report = DemoReport {
         outcome: Outcome::Planned,
+        port: args.port,
         container: None,
         transcript: Vec::new(),
         steps: Vec::new(),
@@ -345,7 +353,13 @@ pub(crate) fn run_with(
     report.line(format!(
         "  container  {name} (labels {DEMO_LABEL}=1, {RUN_LABEL}={token})"
     ));
-    report.line(format!("  listener   127.0.0.1:{} -> 1521", args.port));
+    if args.port == 0 {
+        report.line(format!(
+            "  listener   127.0.0.1:{DOCKER_CHOSEN_PORT} -> 1521"
+        ));
+    } else {
+        report.line(format!("  listener   127.0.0.1:{} -> 1521", args.port));
+    }
     report.line(format!("  limits     --cpus {CPUS} --memory {MEMORY} --memory-swap {MEMORY} --pids-limit {PIDS_LIMIT}"));
     report.line(format!(
         "  budget     {}s wall clock, including database start",
@@ -367,7 +381,7 @@ pub(crate) fn run_with(
             "stop and remove this run's container only"
         }
     ));
-    if !port_free(args.port) {
+    if args.port != 0 && !port_free(args.port) {
         let reason = format!(
             "port {} is in use on 127.0.0.1; pass --port <free port>",
             args.port
@@ -394,7 +408,13 @@ pub(crate) fn run_with(
     let system_password = one_time_password();
     let app_password = one_time_password();
     let secrets = [system_password.clone(), app_password.clone()];
-    let publish = format!("127.0.0.1:{}:1521", args.port);
+    // Port 0 leaves the host side empty (`127.0.0.1::1521`): Docker binds a
+    // free port atomically, so nothing can take it between choice and bind.
+    let publish = if args.port == 0 {
+        "127.0.0.1::1521".to_owned()
+    } else {
+        format!("127.0.0.1:{}:1521", args.port)
+    };
     let run_label = format!("{RUN_LABEL}={token}");
     let demo_label = format!("{DEMO_LABEL}=1");
     let step_started = Instant::now();
@@ -452,24 +472,37 @@ pub(crate) fn run_with(
         token,
     };
     report.container = Some(container.clone());
+    let bound = host_port(docker, &container, args.port, deadline);
     record(
         &mut report,
         "container",
         step_started,
-        Ok(format!("started {name}")),
+        bound
+            .clone()
+            .map(|port| format!("started {name} on 127.0.0.1:{port}")),
     );
 
-    let session = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        play(
-            &mut report,
-            args,
-            docker,
-            exe,
-            &container,
-            &app_password,
-            deadline,
-        )
-    }));
+    let session = match bound {
+        Ok(port) => {
+            report.port = port;
+            let args = DemoCliArgs {
+                port,
+                ..args.clone()
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                play(
+                    &mut report,
+                    &args,
+                    docker,
+                    exe,
+                    &container,
+                    &app_password,
+                    deadline,
+                )
+            }))
+        }
+        Err(reason) => Ok(Err(reason)),
+    };
     let failure = match session {
         Ok(Ok(())) => None,
         Ok(Err(reason)) => Some(redact(&reason, &secrets)),
@@ -491,10 +524,33 @@ pub(crate) fn run_with(
     if report.teardown == Teardown::Kept {
         report.line(format!(
             "kept: {name} on 127.0.0.1:{}; remove it with `docker stop {name} && docker container rm {name}`",
-            args.port
+            report.port
         ));
     }
     report
+}
+
+/// The host port the container listener is published on: the requested one,
+/// or with port 0 the one Docker bound, read back with `docker port`.
+fn host_port(
+    docker: &dyn Docker,
+    container: &OwnedContainer,
+    requested: u16,
+    deadline: Instant,
+) -> Result<u16, String> {
+    if requested != 0 {
+        return Ok(requested);
+    }
+    let mapping = docker.query(
+        &["port", &container.id, "1521/tcp"],
+        DOCKER_CALL_TIMEOUT.min(remaining(deadline, "port lookup")?),
+    )?;
+    mapping
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("127.0.0.1:"))
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .ok_or_else(|| format!("docker port reported no 127.0.0.1 binding for 1521: {mapping:?}"))
 }
 
 fn record(
@@ -1015,6 +1071,8 @@ mod tests {
     struct MockDocker {
         allow_mutation: bool,
         run_label: String,
+        /// What `docker port` prints for the started container.
+        port_mapping: String,
         calls: RefCell<Vec<(bool, Vec<String>)>>,
     }
 
@@ -1023,6 +1081,7 @@ mod tests {
             Self {
                 allow_mutation: false,
                 run_label: String::new(),
+                port_mapping: String::new(),
                 calls: RefCell::default(),
             }
         }
@@ -1048,6 +1107,7 @@ mod tests {
                     Ok(format!("{}\n", self.run_label))
                 }
                 ["ps", ..] => Ok(String::new()),
+                ["port", _, "1521/tcp"] => Ok(self.port_mapping.clone()),
                 other => Err(format!("unexpected query {other:?}")),
             }
         }
@@ -1207,6 +1267,72 @@ mod tests {
             "no docker run before the port check: {:?}",
             docker.mutations()
         );
+    }
+
+    fn port_never_probed(port: u16) -> bool {
+        panic!("port {port} must not be probed: Docker chooses it")
+    }
+
+    #[test]
+    fn port_zero_lets_docker_bind_and_reads_the_port_back() {
+        let mut docker = MockDocker::read_only();
+        docker.allow_mutation = true;
+        docker.port_mapping = "127.0.0.1:49321\n".into();
+        let report = run_with(
+            &args(true, false, 0),
+            &docker,
+            Path::new("/nonexistent"),
+            &port_never_probed,
+        );
+        assert!(
+            report
+                .transcript
+                .iter()
+                .any(|line| line == "  listener   127.0.0.1:<port chosen by Docker> -> 1521"),
+            "{:?}",
+            report.transcript
+        );
+        let run = docker
+            .mutations()
+            .into_iter()
+            .find(|call| call.first().map(String::as_str) == Some("run"))
+            .expect("docker run issued");
+        let publish = run
+            .iter()
+            .position(|arg| arg == "-p")
+            .map(|at| run[at + 1].as_str());
+        assert_eq!(publish, Some("127.0.0.1::1521"), "{run:?}");
+        assert_eq!(report.port, 49321);
+        assert_eq!(report.json()["port"], 49321);
+        assert_eq!(report.steps[0].step, "container");
+        assert!(
+            report.steps[0].ok && report.steps[0].detail.ends_with("on 127.0.0.1:49321"),
+            "{:?}",
+            report.steps[0]
+        );
+        // The mock has no database, so the session then fails; the resolved
+        // port is what it would have connected to.
+        assert!(matches!(report.outcome, Outcome::Failed(_)));
+    }
+
+    #[test]
+    fn port_zero_without_a_loopback_binding_fails_before_the_session() {
+        let mut docker = MockDocker::read_only();
+        docker.allow_mutation = true;
+        docker.port_mapping = "0.0.0.0:49321\n".into();
+        let report = run_with(
+            &args(true, false, 0),
+            &docker,
+            Path::new("/nonexistent"),
+            &port_never_probed,
+        );
+        let Outcome::Failed(reason) = &report.outcome else {
+            panic!("expected a failure, got {:?}", report.outcome);
+        };
+        assert!(reason.contains("no 127.0.0.1 binding"), "{reason}");
+        assert!(!report.steps[0].ok);
+        assert_eq!(report.steps.len(), 1, "the session never started");
+        assert_eq!(report.port, 0);
     }
 
     #[test]

@@ -2,6 +2,10 @@
 //! `ORACLEMCP_DEMO_E2E=1`). Each test checks Docker independently afterwards:
 //! no container carrying the run's label may remain, and every container that
 //! existed beforehand (for example the lab lanes) must still exist.
+//!
+//! The Docker tests pass `--port 0`, so Docker binds a free host port itself:
+//! a port picked here and released before the demo starts could be taken by
+//! another process in between.
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -13,14 +17,6 @@ fn enabled(test: &str) -> bool {
         eprintln!("[demo-e2e] SKIP {test}: set ORACLEMCP_DEMO_E2E=1 on a Docker host");
     }
     on
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn docker(args: &[&str]) -> String {
@@ -93,9 +89,10 @@ fn demo_e2e_full_flow() {
         return;
     }
     let before = all_containers();
-    let port = free_port();
-    let (code, report) = demo(&["--yes", "--port", &port.to_string()]);
+    let (code, report) = demo(&["--yes", "--port", "0"]);
     assert_eq!(code, 0, "{report}");
+    let port = report["port"].as_u64().expect("the bound port is reported");
+    assert_ne!(port, 0, "{report}");
     assert_eq!(report["outcome"], "completed", "{report}");
     assert_eq!(report["teardown"], "completed", "{report}");
     let steps: Vec<_> = report["steps"]
@@ -130,7 +127,7 @@ fn demo_e2e_full_flow() {
             line.as_str()
                 .unwrap()
                 .replace(token, "[TOKEN]")
-                .replace(&format!("127.0.0.1:{port}"), "127.0.0.1:[PORT]")
+                .replace("127.0.0.1:<port chosen by Docker>", "127.0.0.1:[PORT]")
                 .replace("(present locally)", "([IMAGE_STATE])")
                 .replace(
                     "(not present; docker pulls it on first start, about 2 GB)",
@@ -149,13 +146,7 @@ fn demo_e2e_budget_exceeded_tears_down() {
     }
     let before = all_containers();
     // FREE 23ai needs well over ten seconds to open its PDB.
-    let (code, report) = demo(&[
-        "--yes",
-        "--port",
-        &free_port().to_string(),
-        "--timeout-secs",
-        "10",
-    ]);
+    let (code, report) = demo(&["--yes", "--port", "0", "--timeout-secs", "10"]);
     assert_eq!(code, 1, "{report}");
     assert_eq!(report["outcome"], "failed", "{report}");
     assert!(
@@ -166,4 +157,25 @@ fn demo_e2e_budget_exceeded_tears_down() {
     );
     assert_eq!(report["teardown"], "completed", "{report}");
     assert_no_leftover(&report, &before);
+}
+
+/// Runs without Docker changes: `--dry-run` stops before `docker run` even if
+/// the probe were to wrongly pass, and the binary's real probe must refuse a
+/// port this test holds.
+#[test]
+fn demo_refuses_a_port_in_use() {
+    let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = held.local_addr().unwrap().port().to_string();
+    let (code, report) = demo(&["--yes", "--dry-run", "--port", &port]);
+    assert_eq!(code, 2, "{report}");
+    assert_eq!(report["outcome"], "refused", "{report}");
+    assert!(
+        report["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(&format!("port {port} is in use"))),
+        "{report}"
+    );
+    assert_eq!(report["teardown"], "not started", "{report}");
+    assert!(report["container"].is_null(), "{report}");
+    drop(held);
 }
