@@ -71,9 +71,6 @@ PROFILE_VARIANTS = {"masked", "synthetic_raw", "synthetic_owner", "synthetic_own
 POLICY_GRANT_CASES = {"w4_request_grant_policy_require_level_holds": "GO_PRL_",
                       "w4_request_grant_policy_and_grant_predicates_conjoined": "GO_PPC_",
                       "w4_request_grant_mr_rewrite_subset_of_p": "GO_MRS_"}
-# The one DDL a W13 drift case may run between grant apply and use.
-FIXTURE_TRIGGER_DDL = re.compile(
-    r"\s*CREATE\s+TRIGGER\s+\$\{owner\}\.\w+_\$\{run_id\}\s.*\sON\s+\$\{owner\}\.\w+_\$\{run_id\}\s", re.I | re.S)
 # OAuth scope strings the synthetic HTTP issuer may narrow a single request to.
 OAUTH_STEP_SCOPES = {"oracle:read", "oracle:read oracle:write", "oracle:read oracle:ddl",
                      "oracle:read oracle:admin"}
@@ -1236,7 +1233,7 @@ def validate_steps(case):
             require(set(step) == {"fixture_ddl"} and isinstance(ddl, list) and 1 <= len(ddl) <= 2
                     and all(isinstance(action, dict) and set(action) == {"sql"}
                             and isinstance(action["sql"], str)
-                            and FIXTURE_TRIGGER_DDL.match(action["sql"]) for action in ddl)
+                            and grant_relations.run_owned_trigger_ddl(action["sql"]) for action in ddl)
                     and case["case_id"].startswith("w4_request_grant_")
                     and case.get("profile_variant") == "synthetic_owner_rw",
                     "fixture_ddl is reserved for a run-owned trigger in a W13 grant case")
@@ -6282,6 +6279,26 @@ def fixture_ddl_selftest():
 
     planted("drift_ddl_alter_table", sql("ALTER TABLE ${owner}.GO_DRF_${run_id} ADD (X NUMBER)"))
     planted("drift_ddl_foreign_table", sql(ddl.replace("ON ${owner}.GO_DRF_${run_id}", "ON SCOTT.EMP")))
+    # The real target is read after the events; a run-owned name in a comment or the body is no target.
+    planted("drift_ddl_line_comment_hides_foreign_table", sql(
+        "CREATE TRIGGER ${owner}.GO_DRFT_${run_id} BEFORE UPDATE ON HR.EMPLOYEES FOR EACH ROW BEGIN NULL; "
+        "-- ON ${owner}.GO_DRF_${run_id} \nEND;"))
+    planted("drift_ddl_block_comment_hides_foreign_table", sql(
+        "CREATE TRIGGER ${owner}.GO_DRFT_${run_id} BEFORE UPDATE ON HR.EMPLOYEES /* ON ${owner}.GO_DRF_${run_id} */ "
+        "FOR EACH ROW BEGIN NULL; END;"))
+    planted("drift_ddl_comment_target", sql(
+        "CREATE TRIGGER ${owner}.GO_DRFT_${run_id} BEFORE UPDATE ON /* ${owner}.GO_DRF_${run_id} */ HR.EMPLOYEES "
+        "FOR EACH ROW BEGIN NULL; END;"))
+    planted("drift_ddl_body_names_owned_table", sql(
+        "CREATE TRIGGER ${owner}.GO_DRFT_${run_id} BEFORE UPDATE ON HR.EMPLOYEES FOR EACH ROW BEGIN "
+        "UPDATE ${owner}.GO_DRF_${run_id} SET STATUS = 'X' WHERE 1 = 0 AND ' ON ${owner}.GO_DRF_${run_id} ' IS NULL; END;"))
+    planted("drift_ddl_quoted_target", sql(ddl.replace("ON ${owner}.GO_DRF_${run_id}", 'ON "HR"."EMPLOYEES"')))
+    for good in (ddl.replace("FOR EACH ROW BEGIN", "FOR EACH ROW /* run-owned drift */ BEGIN"),
+                 "CREATE TRIGGER ${owner}.GO_DRFT_${run_id} AFTER UPDATE OF STATUS OR DELETE "
+                 "ON ${owner}.GO_DRF_${run_id} BEGIN NULL; -- ON HR.EMPLOYEES\nEND;"):
+        case = json.loads(json.dumps(base))
+        case["steps"][0]["fixture_ddl"] = [{"sql": good}]
+        validate_case(case, "selftest")
     planted("drift_ddl_replace_trigger", sql(ddl.replace("CREATE TRIGGER", "CREATE OR REPLACE TRIGGER")))
     planted("drift_ddl_foreign_trigger_owner", sql(ddl.replace("TRIGGER ${owner}.", "TRIGGER SYSTEM.")))
     planted("drift_ddl_outside_grant_case", lambda c: c.__setitem__("case_id", "w4_selftest_drift"))

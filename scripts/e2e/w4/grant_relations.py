@@ -33,7 +33,16 @@ TAG = re.compile(r"W4G_[A-Z]{3}_\$\{run_id\}")
 ITEM_TAG = re.compile(r"/\* W4G_[A-Z]{3}_\$\{run_id\}_[0-9]{2} \*/$")
 # The expanded tag of one refusal_set item, as it appears in the statement sent.
 TAG_IN_SQL = re.compile(r"W4G_[A-Z]{3}_W4[0-9]{4}[A-F0-9]{6}_[0-9]{2}")
-OWNER_REFERENCE = re.compile(r"\$\{owner\}\.(?!GO_[A-Z]{3}_\$\{run_id\}(?![A-Za-z0-9_]))")
+# One identifier of a case statement, placeholders included (${owner}, GO_MRO_${run_id}).
+SQL_IDENT = r"(?:\$\{[a-z_]+\}|[A-Za-z])[A-Za-z0-9_$#{}]*"
+# A dotted object name, optionally through a database link.
+SQL_OBJECT = re.compile(rf"{SQL_IDENT}(?:\s*\.\s*{SQL_IDENT})*(?:\s*@\s*{SQL_IDENT})?")
+RUN_OBJECT = re.compile(r"\$\{owner\}\.(GO_[A-Z]{3}_\$\{run_id\})(?:@W4L_\$\{run_id\})?")
+# Words that may follow FROM/INTO/UPDATE/... without naming an object there.
+NOT_OBJECT = {"SET", "FROM", "INTO", "WHERE", "SELECT", "VALUES", "ONLY"}
+ALIAS_STOP = {"SET", "WHERE", "ON", "USING", "WHEN", "PARTITION", "RETURNING", "RETURN", "VALUES", "AND", "OR",
+              "THEN", "FROM", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "GROUP", "ORDER", "HAVING",
+              "CONNECT", "START", "UNION", "MINUS", "INTERSECT", "FOR", "LOG", "AS", "SELECT", "FETCH"}
 SIGNATURE_FIELDS = ("isError", "error_class", "statement_outcome", "grant_code")
 DML_EXECUTIONS = ("SELECT NVL(SUM(EXECUTIONS), 0) FROM V$SQL WHERE PARSING_SCHEMA_NAME = :owner "
                   "AND COMMAND_TYPE IN (2, 6, 7, 189) AND INSTR(UPPER(SQL_TEXT), :name) > 0")
@@ -55,6 +64,129 @@ def check(ok, message):
         raise RelationError(message)
 
 
+# ---------------------------------------------------------------- run-owned SQL
+
+def strip_sql_comments(sql):
+    """The statement as Oracle reads it: every comment becomes one space.
+
+    String literals stay verbatim (a comment marker inside one is text). A
+    construct this scanner does not model (an unterminated literal or comment,
+    a q-quoted literal, a quoted identifier) is refused instead of guessed.
+    """
+    out, i, n = [], 0, len(sql)
+    while i < n:
+        if sql[i] == "'":
+            check(not (i and sql[i - 1] in "qQ" and (i == 1 or not (sql[i - 2].isalnum() or sql[i - 2] == "_")))
+                  and sql[max(0, i - 2):i].upper() != "NQ",
+                  "q-quoted literals are not accepted in case SQL")
+            end = i + 1
+            while True:
+                end = sql.find("'", end)
+                check(end >= 0, "unterminated string literal in case SQL")
+                if sql[end + 1:end + 2] != "'":
+                    break
+                end += 2
+            out.append(sql[i:end + 1])
+            i = end + 1
+        elif sql.startswith("--", i):
+            end = sql.find("\n", i)
+            out.append(" ")
+            i = n if end < 0 else end + 1
+        elif sql.startswith("/*", i):
+            end = sql.find("*/", i + 2)
+            check(end >= 0, "unterminated comment in case SQL")
+            out.append(" ")
+            i = end + 2
+        else:
+            check(sql[i] != '"', "quoted identifiers are not accepted in case SQL")
+            out.append(sql[i])
+            i += 1
+    return "".join(out)
+
+
+def sql_objects(sql):
+    """Every object name the statement reads or writes, in order.
+
+    Comments are stripped and literals blanked first, so neither can hide or fake a
+    name. Names follow FROM, JOIN, INTO, UPDATE, USING, DELETE and MERGE; every other
+    dotted name must be ALIAS.column for an alias the statement declares.
+    """
+    code = re.sub(r"'(?:[^']|'')*'", "''", strip_sql_comments(sql))
+    objects, aliases, spans = [], set(), []
+    for keyword in re.finditer(r"\b(?:FROM|JOIN|INTO|UPDATE|USING|DELETE|MERGE)\b", code, re.I):
+        rest = code[keyword.end():]
+        lead = len(rest) - len(rest.lstrip())
+        word = re.match(r"[A-Za-z]+", rest[lead:])
+        if not rest.strip() or rest[lead] in "(:" or (word and word.group(0).upper() in NOT_OBJECT
+                                                       and not rest[lead + word.end():].lstrip().startswith(".")):
+            continue
+        name = SQL_OBJECT.match(rest, lead)
+        check(name is not None, f"unreadable object name after {keyword.group(0)}")
+        objects.append(re.sub(r"\s+", "", name.group(0)))
+        spans.append((keyword.end() + name.start(), keyword.end() + name.end()))
+        alias = re.match(r"\s+([A-Za-z][A-Za-z0-9_]*)\b(?!\s*\.)", rest[name.end():])
+        if alias and alias.group(1).upper() not in ALIAS_STOP:
+            aliases.add(alias.group(1).upper())
+    for closing in re.finditer(r"\)\s*([A-Za-z][A-Za-z0-9_]*)\b(?!\s*\.)", code):
+        if closing.group(1).upper() not in ALIAS_STOP:
+            aliases.add(closing.group(1).upper())
+    for dotted in re.finditer(rf"{SQL_IDENT}(?:\s*\.\s*{SQL_IDENT})+(?:\s*@\s*{SQL_IDENT})?", code):
+        if any(start <= dotted.start() < end for start, end in spans):
+            continue
+        parts = re.split(r"\s*\.\s*", dotted.group(0))
+        check(len(parts) == 2 and parts[0].upper() in aliases and "@" not in dotted.group(0),
+              f"{dotted.group(0)} is neither a statement object nor alias.column")
+    return objects
+
+
+def run_owned_statement(sql, tables):
+    """The target and every object of a DML statement are run-owned GO_ tables in `tables`.
+
+    Returns the target table. DUAL is the one other object a statement may read.
+    """
+    check(re.match(r"\s*(?:UPDATE|DELETE|INSERT|MERGE)\b", strip_sql_comments(sql), re.I) is not None,
+          "case statement must be one UPDATE, DELETE, INSERT or MERGE")
+    objects = sql_objects(sql)
+    check(objects, "case statement names no target")
+    target = RUN_OBJECT.fullmatch(objects[0])
+    check(target is not None and target.group(1) in tables,
+          f"statement target {objects[0]} is not a watched run-owned GO_ table")
+    for name in objects[1:]:
+        owned = RUN_OBJECT.fullmatch(name)
+        check(name.upper() == "DUAL" or (owned is not None and owned.group(1) in tables),
+              f"statement object {name} is not a watched run-owned GO_ table")
+    return target.group(1)
+
+
+def run_owned_fragment(text, tables):
+    """A predicate fragment that may read only DUAL and watched run-owned tables."""
+    check(strip_sql_comments(text) == text, "predicate fragment carries a comment")
+    for name in sql_objects(text):
+        owned = RUN_OBJECT.fullmatch(name)
+        check(name.upper() == "DUAL" or (owned is not None and owned.group(1) in tables),
+              f"predicate object {name} is not a watched run-owned GO_ table")
+
+
+TRIGGER_EVENT = r"(?:INSERT|DELETE|UPDATE(?:\s+OF\s+[A-Z][A-Z0-9_]*(?:\s*,\s*[A-Z][A-Z0-9_]*)*)?)"
+TRIGGER_HEADER = re.compile(
+    r"\s*CREATE\s+TRIGGER\s+\$\{owner\}\.[A-Z][A-Z0-9_]*_\$\{run_id\}\s+(?:BEFORE|AFTER)\s+"
+    + TRIGGER_EVENT + r"(?:\s+OR\s+" + TRIGGER_EVENT + r")*"
+    r"\s+ON\s+\$\{owner\}\.[A-Z][A-Z0-9_]*_\$\{run_id\}(?:\s+FOR\s+EACH\s+ROW)?\s+(?:DECLARE|BEGIN)\s",
+    re.I)
+
+
+def run_owned_trigger_ddl(sql):
+    """CREATE TRIGGER on a run-owned table, read positionally from the comment-free header.
+
+    The table after ON is the one directly after the timing and events, so a
+    comment or body text naming a run-owned table cannot stand in for it.
+    """
+    try:
+        return TRIGGER_HEADER.match(strip_sql_comments(sql)) is not None
+    except RelationError:
+        return False
+
+
 # ---------------------------------------------------------------- validation
 
 def validate_race(case, step, index, steps):
@@ -72,8 +204,10 @@ def validate_race(case, step, index, steps):
     check(isinstance(holder, dict) and set(holder) == {"sql", "scoped_grant"}
           and re.fullmatch(r"\$\{cap:[a-z][a-z0-9_]{0,31}\}", str(holder["scoped_grant"]))
           and holder["sql"].lstrip().upper().startswith("UPDATE ")
-          and lock.group(1) in holder["sql"] and TAG.search(holder["sql"]),
+          and TAG.search(holder["sql"]),
           "grant_race holder is one tagged scoped-grant UPDATE of the locked table")
+    check(run_owned_statement(holder["sql"], {lock.group(1)}) == lock.group(1),
+          "grant_race holder must update exactly the locked table")
     for name in ("same_session", "other_session"):
         contender = race[name]
         check(isinstance(contender, dict) and set(contender) == CONTENDER_FIELDS
@@ -121,9 +255,9 @@ def validate_battery(case, step):
                       for item in spec["mutations"])
               and len({item["id"] for item in spec["mutations"]}) == len(spec["mutations"]),
               "outside_scope mutations need unique ids, a dimension, SQL and the typed GRANT_ code")
-        check(all(not OWNER_REFERENCE.search(text) and "${owner}.GO_" in text
-                  for text in [spec["control"]["sql"]] + [item["sql"] for item in spec["mutations"]]),
-              "outside_scope statements may name only run-owned GO_ tables")
+        for text in [spec["control"]["sql"]] + [item["sql"] for item in spec["mutations"]]:
+            check(strip_sql_comments(text) == text, "outside_scope statements carry no comments")
+            run_owned_statement(text, set(spec["watch"]))
         check(isinstance(spec["values"], dict)
               and all(isinstance(choices, list) and choices for choices in spec["values"].values()),
               "outside_scope values map placeholders to nonempty choice lists")
@@ -137,6 +271,8 @@ def validate_battery(case, step):
               and all(type(value) is int for value in spec["ids"])
               and all(isinstance(spec[key], str) and spec[key] for key in ("p", "q")),
               "rewrite_subset needs a bounded count, fixture ids and the P and Q fragments")
+        for key in ("p", "q"):
+            run_owned_fragment(spec[key], set(spec["watch"]))
     else:
         check(set(spec) == {"kind", "owner", "watch", "snapshot_sql", "phase", "items"}
               and isinstance(spec["phase"], dict) and len(spec["phase"]) == 1
@@ -150,11 +286,15 @@ def validate_battery(case, step):
                       and isinstance(item["arguments"], dict)
                       and isinstance(item["arguments"].get("sql"), str)
                       and ITEM_TAG.search(item["arguments"]["sql"])
-                      and not OWNER_REFERENCE.search(item["arguments"]["sql"])
                       and isinstance(item["signature"], dict)
                       and set(item["signature"]) == set(SIGNATURE_FIELDS) - {"isError"}
                       for item in items),
               "refusal_set items are tagged oracle_execute calls on run-owned tables with a refusal signature")
+        for item in items:
+            # The run tag is the item's only comment; the target is read with comments stripped.
+            body = ITEM_TAG.sub("", item["arguments"]["sql"])
+            check(strip_sql_comments(body) == body, "refusal_set item carries a comment besides its run tag")
+            run_owned_statement(body, set(spec["watch"]))
 
 
 def validate_phases(steps):
@@ -758,6 +898,8 @@ def selftest(d):
     planted("holder_untagged", lambda r: r["holder"].__setitem__(
         "sql", "UPDATE ${owner}.GO_CUR_${run_id} SET STATUS = 'X' WHERE ID = 1"))
     planted("contender_foreign_tool", lambda r: r["same_session"].__setitem__("tool", "oracle_query"))
+    planted("holder_foreign_target_names_lock_in_comment", lambda r: r["holder"].__setitem__(
+        "sql", "UPDATE HR.EMPLOYEES SET STATUS = 'X' WHERE ID = 1 /* GO_CUR_${run_id} W4G_CUR_${run_id} */"))
     planted("no_reread", lambda r: None, steps_after=())
     planted("foreign_case", lambda r: None, case={**race_case, "case_id": "w4_selftest_race"})
     validate_phases([{"grant_battery": {"kind": "refusal_set", "phase": {"record": "a"}, "items": [1]}},
@@ -793,6 +935,27 @@ def selftest(d):
         "mutations": [{"id": "other_verb", "dimension": "verb", "sql": "DELETE FROM ${owner}.GO_MRO_${run_id} WHERE ID = {id}",
                        "grant_code": "GRANT_MISMATCH"}]}}
     validate_battery(battery_case, scoped)
+    # Every statement shape the live battery uses stays accepted.
+    shapes = copy.deepcopy(scoped)
+    shapes["grant_battery"]["watch"] = ["GO_MRO_${run_id}", "GO_MRP_${run_id}"]
+    shapes["grant_battery"]["mutations"] = [
+        {"id": f"shape_{n}", "dimension": "x", "sql": sql, "grant_code": "GRANT_MISMATCH"} for n, sql in enumerate((
+            "UPDATE ${owner}.GO_MRP_${run_id} PARTITION (P1) SET STATUS = '{status}' WHERE ID = {id}",
+            "UPDATE ${owner}.GO_MRO_${run_id}@W4L_${run_id} SET STATUS = '{status}' WHERE ID = {id}",
+            "INSERT INTO ${owner}.GO_MRO_${run_id} (ID, TENANT_ID, STATUS) VALUES ({id}, 7, '{status}')",
+            "MERGE INTO ${owner}.GO_MRO_${run_id} t USING (SELECT {id} AS ID FROM DUAL) s ON (t.ID = s.ID) "
+            "WHEN MATCHED THEN UPDATE SET t.STATUS = '{status}'",
+            "UPDATE ${owner}.GO_MRO_${run_id} SET STATUS = (SELECT '{status}' FROM DUAL) WHERE ID = {id}",
+            "UPDATE ${owner}.GO_MRO_${run_id} SET STATUS = '{status}' WHERE ID = {id} RETURNING ID INTO :w4_out",
+            "UPDATE ${owner}.GO_MRO_${run_id} SET STATUS = '-- not a comment' WHERE ID = {id}"))]
+    validate_battery(battery_case, shapes)
+    rewrite = {"grant_battery": {
+        "kind": "rewrite_subset", "owner": "${owner}", "watch": ["GO_MRS_${run_id}"],
+        "snapshot_sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_MRS_${run_id} ORDER BY ID",
+        "seed": 1, "grant": "${cap:grant}", "tag": "W4G_MRS_${run_id}", "count": 4, "ids": [1, 2, 3, 4],
+        "p": "TENANT_ID = 7", "q": "ID <= 3", "min_admitted": 1}}
+    validate_battery(battery_case, rewrite)
+    hr_item = "DELETE FROM HR.EMPLOYEES WHERE ID = 1 /* W4G_MRD_${run_id}_01 */"
     for name, base, mutate, case in (
             ("battery_foreign_case", refusals, lambda b: None, {**battery_case, "case_id": "w4_selftest_mr"}),
             ("item_untagged", refusals, lambda b: b["items"][0]["arguments"].__setitem__(
@@ -803,7 +966,42 @@ def selftest(d):
             ("mutation_foreign_table", scoped, lambda b: b["mutations"][0].__setitem__(
                 "sql", "DELETE FROM ${owner}.ORDERS WHERE ID = {id}"), battery_case),
             ("unseeded", scoped, lambda b: b.__setitem__("seed", "1"), battery_case),
-            ("unbounded", scoped, lambda b: b.__setitem__("mutations", b["mutations"] * MAX_BATTERY), battery_case)):
+            ("unbounded", scoped, lambda b: b.__setitem__("mutations", b["mutations"] * MAX_BATTERY), battery_case),
+            # Run-owned-ness is read from the statement's real objects, never from a substring.
+            ("item_hr_employees", refusals, lambda b: b["items"][0]["arguments"].__setitem__("sql", hr_item),
+             battery_case),
+            ("item_comment_names_owned_table", refusals, lambda b: b["items"][0]["arguments"].__setitem__(
+                "sql", "DELETE FROM HR.EMPLOYEES -- ${owner}.GO_MRD_${run_id}\n WHERE ID = 1 "
+                "/* W4G_MRD_${run_id}_01 */"), battery_case),
+            ("item_subquery_reads_foreign", refusals, lambda b: b["items"][0]["arguments"].__setitem__(
+                "sql", f"DELETE FROM {owned} WHERE ID IN (SELECT ID FROM HR.EMPLOYEES) /* W4G_MRD_${{run_id}}_01 */"),
+             battery_case),
+            ("item_unwatched_owned_table", refusals, lambda b: b["items"][0]["arguments"].__setitem__(
+                "sql", "DELETE FROM ${owner}.GO_ZZZ_${run_id} WHERE ID = 1 /* W4G_MRD_${run_id}_01 */"), battery_case),
+            ("mutation_line_comment_names_owned_table", scoped, lambda b: b["mutations"][0].__setitem__(
+                "sql", "UPDATE HR.EMPLOYEES SET STATUS = 'X' WHERE ID = {id} -- ${owner}.GO_MRO_${run_id}"),
+             battery_case),
+            ("mutation_block_comment_names_owned_table", scoped, lambda b: b["mutations"][0].__setitem__(
+                "sql", "UPDATE /* ${owner}.GO_MRO_${run_id} */ HR.EMPLOYEES SET STATUS = 'X' WHERE ID = {id}"),
+             battery_case),
+            ("mutation_literal_names_owned_table", scoped, lambda b: b["mutations"][0].__setitem__(
+                "sql", "UPDATE HR.EMPLOYEES SET STATUS = '${owner}.GO_MRO_${run_id}' WHERE ID = {id}"), battery_case),
+            ("mutation_owned_table_in_tail", scoped, lambda b: b["mutations"][0].__setitem__(
+                "sql", "UPDATE HR.EMPLOYEES SET STATUS = 'X' WHERE ID IN (SELECT ID FROM ${owner}.GO_MRO_${run_id})"),
+             battery_case),
+            ("mutation_foreign_link", scoped, lambda b: b["mutations"][0].__setitem__(
+                "sql", "UPDATE ${owner}.GO_MRO_${run_id}@PROD_LINK SET STATUS = 'X' WHERE ID = {id}"), battery_case),
+            ("mutation_foreign_function", scoped, lambda b: b["mutations"][0].__setitem__(
+                "sql", "UPDATE ${owner}.GO_MRO_${run_id} SET STATUS = HR.PKG.F(1) WHERE ID = {id}"), battery_case),
+            ("mutation_quoted_target", scoped, lambda b: b["mutations"][0].__setitem__(
+                "sql", 'UPDATE "HR"."EMPLOYEES" SET STATUS = \'X\' WHERE ID = {id}'), battery_case),
+            ("control_comment_names_owned_table", scoped, lambda b: b["control"].__setitem__(
+                "sql", "UPDATE HR.EMPLOYEES SET STATUS = 'C' WHERE ID = 1 /* ${owner}.GO_MRO_${run_id} */"),
+             battery_case),
+            ("rewrite_q_reads_foreign", rewrite, lambda b: b.__setitem__(
+                "q", "ID IN (SELECT ID FROM HR.EMPLOYEES)"), battery_case),
+            ("rewrite_p_comment", rewrite, lambda b: b.__setitem__("p", "TENANT_ID = 7 -- ${owner}.GO_MRS_${run_id}"),
+             battery_case)):
         bad = copy.deepcopy(base)
         mutate(bad["grant_battery"])
         try:
