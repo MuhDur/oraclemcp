@@ -198,7 +198,7 @@
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "apply", "approval_mode": "self_confirmation"}}},
-      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": null, "reserved_rows": null, "rows_affected": 0, "breach": false}}}
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "INVALID_ARGUMENTS"}, "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": null, "reserved_rows": null, "rows_affected": 0, "breach": false}}}
     ],
     "cleanup": [
       {"sql": "DROP TABLE ${owner}.GO_OOC_${run_id} PURGE"}
@@ -245,7 +245,7 @@
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "apply", "approval_mode": "self_confirmation"}}},
-      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": null, "reserved_rows": null, "rows_affected": 0, "breach": false}}}
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "INVALID_ARGUMENTS"}, "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": null, "reserved_rows": null, "rows_affected": 0, "breach": false}}}
     ],
     "cleanup": [
       {"sql": "DROP TABLE ${owner}.GO_SPC_${run_id} PURGE"}
@@ -290,7 +290,7 @@
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "apply", "approval_mode": "self_confirmation"}}},
-      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": null, "reserved_rows": null, "rows_affected": 0, "breach": false}}}
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "INVALID_ARGUMENTS"}, "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": null, "reserved_rows": null, "rows_affected": 0, "breach": false}}}
     ],
     "cleanup": [
       {"sql": "DROP TABLE ${owner}.GO_INS_${run_id} PURGE"}
@@ -335,7 +335,7 @@
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "apply", "approval_mode": "self_confirmation"}}},
-      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": null, "reserved_rows": null, "rows_affected": 0, "breach": false}}}
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "INVALID_ARGUMENTS"}, "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": null, "reserved_rows": null, "rows_affected": 0, "breach": false}}}
     ],
     "cleanup": [
       {"sql": "DROP TABLE ${owner}.GO_MRG_${run_id} PURGE"}
@@ -380,7 +380,7 @@
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "apply", "approval_mode": "self_confirmation"}}},
-      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": null, "reserved_rows": null, "rows_affected": 0, "breach": false}}}
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "INVALID_ARGUMENTS"}, "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": null, "reserved_rows": null, "rows_affected": 0, "breach": false}}}
     ],
     "cleanup": [
       {"sql": "DROP TABLE ${owner}.GO_CPB_${run_id} PURGE"}
@@ -430,7 +430,7 @@
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "apply", "approval_mode": "self_confirmation"}}},
       {"tool": "oracle_execute", "danger_level": "REFUSED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "INVALID_ARGUMENTS"}},
-      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": null, "reserved_rows": null, "rows_affected": 0, "breach": false}}},
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "INVALID_ARGUMENTS"}, "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": null, "reserved_rows": null, "rows_affected": 0, "breach": false}}},
       {"tool": "oracle_execute", "danger_level": "REFUSED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "INVALID_ARGUMENTS"}}
     ],
     "cleanup": [
@@ -638,7 +638,7 @@
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "PENDING"},
       {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "HELD_UNCOMMITTED", "rows_affected": 1},
-      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": null, "reserved_rows": null, "rows_affected": 0, "breach": false}}},
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "POLICY_DENIED"}, "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": null, "reserved_rows": null, "rows_affected": 0, "breach": false}}},
       {"tool": "oracle_undo_to", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "PENDING"},
       {"tool": "oracle_undo_to", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED"}
     ],
@@ -1025,7 +1025,7 @@
       {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "apply", "approval_mode": "self_confirmation"}}},
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
-      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": 1000000, "reserved_rows": null, "rows_affected": 0, "breach": false}}}
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "POLICY_DENIED"}, "rows_affected": 0, "db_evidence": {"grant_use": {"outcome": "not_started", "pre_count": 1000000, "reserved_rows": null, "rows_affected": 0, "breach": false}}}
     ],
     "cleanup": [
       {"sql": "DROP TABLE ${owner}.GO_BIG_${run_id} PURGE"}
@@ -1227,7 +1227,7 @@
       {"tool": "oracle_request_grant", "danger_level": "GUARDED", "decision": "ALLOWED", "outcome": "SUCCEEDED", "db_evidence": {"grant_request": {"action": "apply", "approval_mode": "self_confirmation"}}},
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "PENDING", "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
       {"tool": "impact_probe", "danger_level": "READ_ONLY", "decision": "ALLOWED", "outcome": "SUCCEEDED", "rows_affected": 1, "verdict_certificate": {"level": "READ_ONLY", "verdict": "SAFE"}},
-      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "rows_affected": 0, "db_evidence": {"grant_request": {"action": "suspend", "approval_mode": "self_confirmation"}, "grant_use": {"outcome": "not_started", "pre_count": 1, "reserved_rows": null, "rows_affected": 0, "breach": false}}},
+      {"tool": "oracle_execute", "danger_level": "GUARDED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "IMPACT_DECISIVE_UNAVAILABLE"}, "rows_affected": 0, "db_evidence": {"grant_request": {"action": "suspend", "approval_mode": "self_confirmation"}, "grant_use": {"outcome": "not_started", "pre_count": 1, "reserved_rows": null, "rows_affected": 0, "breach": false}}},
       {"tool": "oracle_execute", "danger_level": "REFUSED", "decision": "BLOCKED", "outcome": "FAILED", "failure": {"error_class": "POLICY_DENIED"}}
     ],
     "cleanup": [
