@@ -1048,9 +1048,11 @@ fn grant_exec_live_drift_suspends_before_execution() {
             })
             .await;
             assert_eq!(count, 1);
-            assert_eq!(
-                result.unwrap_err().error_class,
-                ErrorClass::RepreviewRequired
+            let refused = result.unwrap_err();
+            assert_eq!(refused.error_class, ErrorClass::PolicyDenied, "{refused:?}");
+            assert!(
+                refused.message.starts_with("GRANT_USER_DML_TRIGGER: "),
+                "{refused:?}"
             );
             assert_eq!(live.executions(&cx, &observer).await, 0);
             let error = call(&cx, &d, live.args(&reference, true))
@@ -2046,4 +2048,218 @@ fn grant_exec_live_row_limit_refusal_audited_once() {
             live.finish(&cx, &d).await;
         })
     })
+}
+
+mod trigger_drift {
+    //! ggnf5: a user DML trigger that appears after apply is named at use time,
+    //! before the generic closure-unavailable answer; a closure that cannot
+    //! show the trigger keeps the generic fail-closed answer.
+    use super::*;
+    use oraclemcp_guard::mutation_closure::{
+        MutationCatalogObservation, MutationCatalogSource, MutationColumns, MutationComputation,
+        MutationDatabaseIdentity, MutationEffectClosureV1, MutationMechanism,
+        MutationMechanismFact, MutationRelationScope, MutationStatementKind, MutationTarget,
+        MutationUnavailableReason,
+    };
+    use oraclemcp_guard::scoped_grant::admission::{AdmittedGrantTarget, GrantTargetFacts};
+    use oraclemcp_guard::{RoutineEffect, RoutineEffectsV1};
+
+    const HASH: &str = "0000000000000000000000000000000000000000000000000000000000000001";
+
+    fn target() -> MutationTarget {
+        MutationTarget {
+            owner: "APP".into(),
+            name: "ORDERS".into(),
+            object_id: 88,
+            object_edition: None,
+            last_ddl_time: "2026-01-01T00:00:00".into(),
+        }
+    }
+
+    fn facts() -> GrantTargetFacts {
+        GrantTargetFacts {
+            target: target(),
+            execution_identity: [17; 32],
+            partitioned: false,
+            index_organized: false,
+            clustered: false,
+            temporary: false,
+            external: false,
+            remote: false,
+        }
+    }
+
+    fn root() -> MutationRelationScope {
+        MutationRelationScope {
+            target: target(),
+            statement_kind: MutationStatementKind::Update,
+            columns: MutationColumns::Named(BTreeSet::from(["STATUS".into()])),
+        }
+    }
+
+    fn complete() -> MutationEffectClosureV1 {
+        let mut closure = MutationEffectClosureV1::new(
+            Some(MutationDatabaseIdentity {
+                dbid: "1".into(),
+                container: "FREEPDB1".into(),
+                edition: "ORA$BASE".into(),
+            }),
+            root(),
+        );
+        for source in MutationCatalogSource::ALL {
+            closure.observations.push(MutationCatalogObservation {
+                scope: root(),
+                source,
+                computation: MutationComputation::Computed,
+                source_sha256: Some(HASH.into()),
+                row_count: 0,
+            });
+        }
+        assert!(closure.is_complete());
+        closure
+    }
+
+    /// The trigger the collector found, with effects it could not prove.
+    fn with_trigger(mut closure: MutationEffectClosureV1) -> MutationEffectClosureV1 {
+        closure.mechanisms.push(MutationMechanismFact {
+            scope: root(),
+            owner: "APP".into(),
+            name: "ORDERS_TOUCH".into(),
+            object_id: Some(9),
+            mechanism: MutationMechanism::DmlTrigger {
+                timing: "BEFORE EACH ROW".into(),
+                level: "ROW".into(),
+                compound: false,
+                columns: BTreeSet::new(),
+            },
+            metadata_sha256: HASH.into(),
+            source_sha256: Some(HASH.into()),
+            routine_closure_fingerprints: BTreeSet::new(),
+            effects: RoutineEffectsV1::new([RoutineEffect::Unknown]),
+            computation: MutationComputation::Unavailable {
+                reason: MutationUnavailableReason::CatalogIncomplete,
+            },
+        });
+        closure
+    }
+
+    /// A closure whose trigger family could not be read at all.
+    fn triggers_unreadable(mut closure: MutationEffectClosureV1) -> MutationEffectClosureV1 {
+        for observation in &mut closure.observations {
+            if observation.source == MutationCatalogSource::Triggers {
+                observation.computation = MutationComputation::Unavailable {
+                    reason: MutationUnavailableReason::CatalogUnreadable,
+                };
+                observation.source_sha256 = None;
+            }
+        }
+        assert!(!closure.is_complete());
+        closure
+    }
+
+    fn admitted() -> AdmittedGrantTarget {
+        admit_grant_target(
+            &facts(),
+            &[complete()],
+            &GrantVerbs::parse(&["UPDATE"]).unwrap(),
+            &BTreeSet::from([ColumnIdent::new("STATUS").unwrap()]),
+        )
+        .unwrap()
+    }
+
+    fn drift(closure: MutationEffectClosureV1) -> Result<(), ErrorEnvelope> {
+        super::super::closure_drift(
+            &admitted(),
+            &facts(),
+            &[closure],
+            &GrantVerbs::parse(&["UPDATE"]).unwrap(),
+            &BTreeSet::from([ColumnIdent::new("STATUS").unwrap()]),
+        )
+    }
+
+    fn assert_generic_unavailable(error: &ErrorEnvelope) {
+        assert_eq!(
+            error.error_class,
+            ErrorClass::ImpactDecisiveUnavailable,
+            "{error:?}"
+        );
+        assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+        let decisive = serde_json::to_value(error).unwrap()["impact_decisive"].clone();
+        assert_eq!(decisive["field"], "mutation_effect_closure", "{decisive}");
+        assert_eq!(decisive["reason"], "catalog_unavailable", "{decisive}");
+    }
+
+    #[test]
+    fn unchanged_closure_passes() {
+        assert!(drift(complete()).is_ok());
+    }
+
+    #[test]
+    fn trigger_after_apply_is_named_and_suspends_the_grant() {
+        // The live shape: the trigger's own effects are unproven, so the
+        // closure is incomplete, and the trigger must still be the reason.
+        let incomplete = with_trigger(complete());
+        assert!(!incomplete.is_complete());
+        // A complete closure that gained a trigger is named the same way.
+        let mut proven = with_trigger(complete());
+        proven.mechanisms[0].computation = MutationComputation::Computed;
+        proven.mechanisms[0].effects = RoutineEffectsV1::new([]);
+        proven.mechanisms[0].routine_closure_fingerprints = BTreeSet::from([HASH.to_owned()]);
+        assert!(proven.is_complete());
+        for closure in [incomplete, proven] {
+            let error = drift(closure).unwrap_err();
+            assert_eq!(error.error_class, ErrorClass::PolicyDenied, "{error:?}");
+            assert_eq!(
+                error.message,
+                "GRANT_USER_DML_TRIGGER: DML trigger APP.ORDERS_TOUCH now fires on the grant \
+                 target; the grant is suspended"
+            );
+            assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+            assert!(
+                serde_json::to_value(&error).unwrap()["impact_decisive"].is_null(),
+                "{error:?}"
+            );
+
+            // The use path suspends the grant on this refusal, as on any drift.
+            let audit = AuditFile::new();
+            let d = dispatcher(Box::new(Recording(Arc::new(Calls::default()))), &audit);
+            run(async {
+                let cx = Cx::current().unwrap();
+                let state = d.state.lock(&cx).await.unwrap();
+                let binding = grant_binding_for_context(&state, DispatchContext::default());
+                let (id, _) = reference(
+                    &state,
+                    scoped(
+                        binding.clone(),
+                        fake_target(),
+                        ClosureFingerprints::from_fingerprints([[1; 32]]),
+                        LastDdlTime::new("2026-01-01T00:00:00").unwrap(),
+                        false,
+                        tenant_predicate(),
+                    ),
+                );
+                let returned = super::super::suspend(&state.scoped_grants, &id, error.clone());
+                assert_eq!(returned.message, error.message);
+                assert!(matches!(
+                    state.scoped_grants.get(&id, &binding),
+                    Err(oraclemcp_guard::ScopedGrantLookupError::Suspended {
+                        reason: SuspendReason::ClosureDrift
+                    })
+                ));
+            });
+        }
+    }
+
+    #[test]
+    fn trigger_check_that_cannot_run_keeps_the_generic_answer() {
+        // The trigger family is unreadable: no trigger can be named, so the
+        // generic fail-closed answer stays.
+        assert_generic_unavailable(&drift(triggers_unreadable(complete())).unwrap_err());
+        // Another family is incomplete and no trigger was collected.
+        let mut other = complete();
+        other.observations[0].computation = MutationComputation::Unavailable {
+            reason: MutationUnavailableReason::CatalogIncomplete,
+        };
+        assert_generic_unavailable(&drift(other).unwrap_err());
+    }
 }

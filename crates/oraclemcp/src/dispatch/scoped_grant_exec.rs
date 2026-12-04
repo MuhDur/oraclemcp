@@ -11,7 +11,9 @@ use oraclemcp_guard::effective_dml_plan::{
 use oraclemcp_guard::impact_binding::{DecisiveRefusal, DecisiveRefusalReason};
 use oraclemcp_guard::mutation_closure::{MutationColumns, MutationStatementKind};
 use oraclemcp_guard::scoped_grant::SuspendReason;
-use oraclemcp_guard::scoped_grant::admission::{AdmittedGrantTarget, recheck_grant_closure};
+use oraclemcp_guard::scoped_grant::admission::{
+    AdmittedGrantTarget, GrantAdmissionRefusal, GrantDrift, recheck_grant_closure,
+};
 use oraclemcp_guard::{
     ColumnIdent, GrantContainer, GrantTargetIdentity, GrantValueKind, GrantVerb, ScopedGrant,
     SynonymIdentity, UnavailableReason,
@@ -303,24 +305,49 @@ async fn recheck(
         grant.columns(),
     )
     .await?;
-    if closures.iter().any(|closure| !closure.is_complete()) {
-        return Err(unavailable(
-            DecisiveField::MutationEffectClosure,
-            UnavailableReason::CatalogUnavailable,
-        ));
-    }
     let admitted = AdmittedGrantTarget {
         target: facts.target.clone(),
         closure: grant.closure().clone(),
         last_ddl_time: grant.last_ddl_time().clone(),
         required_level: grant.required_level(),
     };
-    recheck_grant_closure(&admitted, &facts, &closures, grant.verbs(), grant.columns())
-        .map_err(|_| repreview_required())?;
+    closure_drift(&admitted, &facts, &closures, grant.verbs(), grant.columns())?;
     if !grant.recheck_digests(&SCOPED_GRANT_KEY) {
         return Err(repreview_required());
     }
     Ok(facts.execution_identity)
+}
+
+/// The use-time drift verdict over a fresh closure. A user DML trigger the
+/// collector found on this exact target is named first (ggnf5): it is a real
+/// trigger whatever else the closure could not prove, and preview refuses it
+/// with the same code. Every other incompleteness stays the generic
+/// fail-closed answer, and any other drift requires a new preview. Only the
+/// reported reason differs; each branch refuses.
+fn closure_drift(
+    admitted: &AdmittedGrantTarget,
+    facts: &oraclemcp_guard::scoped_grant::admission::GrantTargetFacts,
+    closures: &[oraclemcp_guard::mutation_closure::MutationEffectClosureV1],
+    verbs: &oraclemcp_guard::GrantVerbs,
+    columns: &BTreeSet<ColumnIdent>,
+) -> Result<(), ErrorEnvelope> {
+    let drift = recheck_grant_closure(admitted, facts, closures, verbs, columns);
+    if let Err(GrantDrift::Refused(GrantAdmissionRefusal::UserDmlTrigger { trigger })) = &drift {
+        return Err(write_not_started(ErrorEnvelope::new(
+            ErrorClass::PolicyDenied,
+            format!(
+                "GRANT_USER_DML_TRIGGER: DML trigger {trigger} now fires on the grant target; \
+                 the grant is suspended"
+            ),
+        )));
+    }
+    if closures.iter().any(|closure| !closure.is_complete()) {
+        return Err(unavailable(
+            DecisiveField::MutationEffectClosure,
+            UnavailableReason::CatalogUnavailable,
+        ));
+    }
+    drift.map_err(|_| repreview_required())
 }
 
 fn bind_values(
