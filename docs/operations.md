@@ -460,6 +460,18 @@ privilege above covers the view. If neither source is available, the preview
 refuses confirmation with `rows/flashback_capability_unavailable`.
 Explicit AS-OF replay needs the package grant.
 
+A write-capable profile needs the same dictionary grant. Before a
+`READ_WRITE` DML preview or `oracle_execute` call, the server collects the
+statement's mutation-effect closure from SYS-owned views: triggers, incoming
+foreign keys (`DBA_CONSTRAINTS`, `DBA_CONS_COLUMNS`), FGA policies
+(`ALL_AUDIT_POLICIES`), VPD, RAS (`ALL_XS_APPLIED_POLICIES`), Data Redaction
+(`REDACTION_POLICIES`), installed options (`V_$OPTION`), indexes and
+materialized-view logs. The closure is decisive: if any of these reads fails
+(`ORA-00942`), the write is refused before execution with
+`IMPACT_DECISIVE_UNAVAILABLE` (`mutation_effect_closure`,
+`catalog_unavailable`), and the message names the unreadable views. With
+narrower dictionary grants, grant `SELECT` on each named view instead.
+
 When the account cannot read the view (`ORA-00942` or `ORA-01031`), the guard
 cannot prove that no FGA handler runs, but it has not seen one either (R36).
 By default such a read is **admitted**: the result carries

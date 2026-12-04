@@ -28,6 +28,11 @@ const DEMO_RUN_ID: &str = "DEMO";
 const DEMO_USER: &str = "OMCP_DEMO";
 const READY_MARKER: &str = "DATABASE IS READY TO USE!";
 const SEED_SQL: &str = include_str!("../demo/seed.sql");
+/// The dictionary access docs/operations.md §3.1 documents for a served
+/// account. A READ_WRITE DML preview needs it: the mutation-effect closure
+/// reads SYS-owned views (DBA_CONSTRAINTS, ALL_AUDIT_POLICIES,
+/// REDACTION_POLICIES, ...) that `CREATE SESSION` alone cannot see.
+const DEMO_DICTIONARY_GRANT: &str = "GRANT SELECT ANY DICTIONARY TO OMCP_DEMO";
 // Not `ORACLEMCP_*`: the server reads those as config overrides.
 const AUDIT_KEY_ENV: &str = "OMCP_DEMO_AUDIT_KEY";
 const PASSWORD_ENV: &str = "OMCP_DEMO_PASSWORD";
@@ -664,11 +669,21 @@ fn seed(
         .mutate(
             &["exec", "-i", &container.id, "sqlplus", "-S", "/nolog"],
             &[],
-            Some(&sqlplus_script(app_password, &body)),
+            Some(&seed_script(app_password, &body)),
             DOCKER_CALL_TIMEOUT.min(remaining(deadline, "seeding")?),
         )
         .map(|_| ())
         .map_err(|error| format!("seeding failed: {error}"))
+}
+
+/// Grant the documented dictionary access as SYSDBA (OS authentication inside
+/// the container), then seed as the demo user.
+fn seed_script(app_password: &str, body: &str) -> String {
+    format!(
+        "whenever sqlerror exit failure\nset feedback off\nconnect / as sysdba\n\
+         alter session set container = FREEPDB1;\n{DEMO_DICTIONARY_GRANT};\n{}",
+        sqlplus_script(app_password, body)
+    )
 }
 
 /// Re-read the demo row with an independent session inside the container.
@@ -1399,6 +1414,25 @@ mod tests {
                 "seed DDL drifted from the W4 fixture:\n{create}"
             );
         }
+    }
+
+    #[test]
+    fn seed_grants_only_the_documented_dictionary_access() {
+        let script = seed_script("pw", "");
+        let grants: Vec<&str> = script
+            .lines()
+            .filter(|line| line.trim_start().to_ascii_uppercase().starts_with("GRANT"))
+            .collect();
+        assert_eq!(grants, [format!("{DEMO_DICTIONARY_GRANT};")]);
+        assert!(DEMO_DICTIONARY_GRANT.ends_with(&format!(" TO {DEMO_USER}")));
+        let operations = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/operations.md"),
+        )
+        .unwrap();
+        assert!(
+            operations.contains("GRANT SELECT ANY DICTIONARY TO mcp_ro;"),
+            "the demo grant must stay the one operations.md §3.1 documents"
+        );
     }
 
     #[test]
