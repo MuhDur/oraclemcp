@@ -73,6 +73,10 @@ PROFILE_VARIANTS = {"masked", "synthetic_raw", "synthetic_owner", "synthetic_own
 POLICY_GRANT_CASES = {"w4_request_grant_policy_require_level_holds": "GO_PRL_",
                       "w4_request_grant_policy_and_grant_predicates_conjoined": "GO_PPC_",
                       "w4_request_grant_mr_rewrite_subset_of_p": "GO_MRS_"}
+# The require_predicate fragment each policy case's rule carries: the profile writer and the
+# rewrite_subset relation (its Q) both read it from here.
+POLICY_GRANT_PREDICATES = {"w4_request_grant_policy_and_grant_predicates_conjoined": "ID <= 102",
+                           "w4_request_grant_mr_rewrite_subset_of_p": "ID <= 16"}
 # W13 grant cases whose ids lack the w4_request_grant_ prefix.
 W13_GRANT_CASES = {"w4_execute_read_only_visible_without_grant_refused"}
 # OAuth scope strings the synthetic HTTP issuer may narrow a single request to.
@@ -1253,7 +1257,7 @@ def validate_steps(case):
                 if "grant_race" in step:
                     grant_relations.validate_race(case, step, index, steps)
                 else:
-                    grant_relations.validate_battery(case, step)
+                    grant_relations.validate_battery(case, step, POLICY_GRANT_PREDICATES)
             except grant_relations.RelationError as exc:
                 raise DriverError(str(exc)) from exc
             for name in CAPTURE.findall(compact(step)):
@@ -2086,12 +2090,12 @@ effect = {{ kind = "require_level", level = "READ_WRITE" }}
 [[profiles.sql_policy.rules]]
 id = "w4-grant-q"
 match = {{ schema = "{owner}", object = "{POLICY_GRANT_CASES["w4_request_grant_policy_and_grant_predicates_conjoined"]}{run_owner_suffix}", verb = "update" }}
-effect = {{ kind = "require_predicate", sql_fragment = "ID <= 102" }}
+effect = {{ kind = "require_predicate", sql_fragment = "{POLICY_GRANT_PREDICATES["w4_request_grant_policy_and_grant_predicates_conjoined"]}" }}
 
 [[profiles.sql_policy.rules]]
 id = "w4-grant-mr-q"
 match = {{ schema = "{owner}", object = "{POLICY_GRANT_CASES["w4_request_grant_mr_rewrite_subset_of_p"]}{run_owner_suffix}", verb = "update" }}
-effect = {{ kind = "require_predicate", sql_fragment = "ID <= 16" }}
+effect = {{ kind = "require_predicate", sql_fragment = "{POLICY_GRANT_PREDICATES["w4_request_grant_mr_rewrite_subset_of_p"]}" }}
 '''
     if cross is not None:
         require(re.fullmatch(r"W4X_W4[0-9]{4}[A-F0-9]{6}", cross) is not None,
@@ -2788,7 +2792,7 @@ def session_level(client):
 
 def run_steps(client, case, row, binary, audit_path, env, connection, lane=None):
     """Run a multi-step case's steps in order; every step is verified, none is skipped."""
-    captures, observed, phases = {}, [], {}
+    captures, observed = {}, []
     audit_scope_start = len(audit_records(audit_path))
     for index, step in enumerate(case["steps"]):
         if "external_scn_capture" in step:
@@ -2854,7 +2858,7 @@ def run_steps(client, case, row, binary, audit_path, env, connection, lane=None)
             # The battery records its observation in place, so a failing item stays in the JSONL row.
             row["steps"] = observed
             grant_relations.battery(sys.modules[__name__], client, case, step, index, captures,
-                                    connection, audit_path, binary, env, phases, observed)
+                                    connection, audit_path, binary, env, observed)
         elif "tools_listed" in step:
             listed = list_tools(client)
             missing = [name for name in step["tools_listed"] if name not in listed]

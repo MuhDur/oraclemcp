@@ -38,6 +38,8 @@ OWNED_TABLE = r"\$\{owner\}\.(GO_[A-Z]{3}_\$\{run_id\})"
 LOCK_SQL = re.compile(r"SELECT ID FROM " + OWNED_TABLE + r" WHERE ID = \d+ FOR UPDATE")
 TAG = re.compile(r"W4G_[A-Z]{3}_\$\{run_id\}")
 ITEM_TAG = re.compile(r"/\* W4G_[A-Z]{3}_\$\{run_id\}_[0-9]{2} \*/$")
+# A captured scoped-grant reference in case JSON.
+GRANT_CAPTURE = re.compile(r"\$\{cap:([a-z][a-z0-9_]{0,31})\}")
 # The expanded tag of one refusal_set item, as it appears in the statement sent.
 TAG_IN_SQL = re.compile(r"W4G_[A-Z]{3}_W4[0-9]{4}[A-F0-9]{6}_[0-9]{2}")
 # Case SQL is checked against an allowlist of the vocabulary the W13 cases use.
@@ -226,7 +228,34 @@ def validate_race(case, step, index, steps):
           "grant_race mutates under a grant and needs an immediate independent db_reread step")
 
 
-def validate_battery(case, step):
+def rewrite_scope(case, spec, policy_predicates):
+    """P and Q of a rewrite_subset battery, each read from the one place that enforces it.
+
+    P is the row predicate of the case's own grant preview; Q is the sql_policy
+    require_predicate fragment the driver writes into this case's profile. The
+    battery restates neither, so the relation cannot drift from what the server enforces.
+    """
+    check(case.get("profile_variant") == "synthetic_owner_policy"
+          and case["case_id"] in (policy_predicates or {}),
+          "rewrite_subset runs only on a policy case whose sql_policy rule supplies Q")
+    previews = [step["arguments"] for step in case.get("steps", [])
+                if isinstance(step, dict) and step.get("tool") == "oracle_request_grant"
+                and isinstance(step.get("arguments"), dict) and step["arguments"].get("action") == "preview"]
+    check(len(previews) == 1, "rewrite_subset needs exactly one grant preview step to take P from")
+    target = previews[0].get("target") or {}
+    check(target.get("owner") == spec["owner"] and [target.get("table")] == spec["watch"],
+          "the grant preview must target the battery's one watched table")
+    terms = previews[0].get("predicate")
+    check(isinstance(terms, list) and terms
+          and all(isinstance(term, dict) and set(term) == {"column", "op", "value"}
+                  and term["column"] in SQL_COLUMNS and term["op"] == "eq" and type(term["value"]) is int
+                  for term in terms),
+          "P is rendered only from integer equality terms of the grant predicate")
+    return (" AND ".join(f"{term['column']} = {term['value']}" for term in terms),
+            policy_predicates[case["case_id"]])
+
+
+def validate_battery(case, step, policy_predicates=None):
     spec = step["grant_battery"]
     check(set(step) == {"grant_battery"} and isinstance(spec, dict)
           and spec.get("kind") in BATTERY_KINDS,
@@ -270,16 +299,18 @@ def validate_battery(case, step):
               "outside_scope values map placeholders to nonempty choice lists")
     elif kind == "rewrite_subset":
         check(set(spec) == {"kind", "owner", "watch", "snapshot_sql", "seed", "grant", "tag",
-                            "count", "ids", "p", "q", "min_admitted"},
-              "rewrite_subset fields: seed, grant, tag, count, ids, p, q, min_admitted")
+                            "count", "ids", "min_admitted", "min_admitted_wider"},
+              "rewrite_subset fields: seed, grant, tag, count, ids, min_admitted, min_admitted_wider "
+              "(P comes from the grant preview, Q from the profile's sql_policy rule)")
         check(type(spec["count"]) is int and 4 <= spec["count"] <= MAX_BATTERY
               and type(spec["min_admitted"]) is int and 1 <= spec["min_admitted"] <= spec["count"]
+              and type(spec["min_admitted_wider"]) is int
+              and 1 <= spec["min_admitted_wider"] <= spec["min_admitted"]
               and isinstance(spec["ids"], list) and len(spec["ids"]) >= 4
-              and all(type(value) is int for value in spec["ids"])
-              and all(isinstance(spec[key], str) and spec[key] for key in ("p", "q")),
-              "rewrite_subset needs a bounded count, fixture ids and the P and Q fragments")
-        for key in ("p", "q"):
-            run_owned_fragment(spec[key], set(spec["watch"]))
+              and all(type(value) is int for value in spec["ids"]),
+              "rewrite_subset needs a bounded count, fixture ids and admitted / admitted-wider minimums")
+        for fragment in rewrite_scope(case, spec, policy_predicates):
+            run_owned_fragment(fragment, set(spec["watch"]))
     else:
         check(set(spec) == {"kind", "owner", "watch", "snapshot_sql", "phase", "items"}
               and isinstance(spec["phase"], dict) and len(spec["phase"]) == 1
@@ -291,6 +322,7 @@ def validate_battery(case, step):
               and all(isinstance(item, dict) and set(item) == {"tool", "arguments", "signature"}
                       and item["tool"] == "oracle_execute"
                       and isinstance(item["arguments"], dict)
+                      and set(item["arguments"]) <= {"sql", "scoped_grant"}
                       and isinstance(item["arguments"].get("sql"), str)
                       and ITEM_TAG.search(item["arguments"]["sql"])
                       and isinstance(item["signature"], dict)
@@ -299,24 +331,67 @@ def validate_battery(case, step):
               "refusal_set items are tagged oracle_execute calls on run-owned tables with a refusal signature")
         for item in items:
             # The trailing run tag is the item's only comment.
-            run_owned_statement(ITEM_TAG.sub("", item["arguments"]["sql"]), set(spec["watch"]))
+            run_owned_statement(untagged(item), set(spec["watch"]))
+            if "record" in spec["phase"]:
+                check(not GRANT_CAPTURE.search(str(item["arguments"].get("scoped_grant", ""))),
+                      "a recorded refusal_set phase runs before the grant exists and cannot carry it")
+
+
+def untagged(item):
+    return ITEM_TAG.sub("", item["arguments"]["sql"]).rstrip()
+
+
+def grant_lifecycle_between(steps, reference):
+    """The apply that captures `reference` and the drop of it, in that order, within `steps`."""
+    name = GRANT_CAPTURE.fullmatch(reference).group(1)
+    applied = next((index for index, step in enumerate(steps)
+                    if isinstance(step, dict) and step.get("tool") == "oracle_request_grant"
+                    and (step.get("arguments") or {}).get("action") == "apply"
+                    and (step.get("capture") or {}).get(name) == "/grant"), None)
+    dropped = next((index for index, step in enumerate(steps)
+                    if isinstance(step, dict) and step.get("tool") == "oracle_request_grant"
+                    and step.get("arguments") == {"action": "drop", "grant": reference}), None)
+    return applied is not None and dropped is not None and applied < dropped
 
 
 def validate_phases(steps):
-    """A refusal_set comparison must follow the battery it compares to, with identical items."""
+    """A refusal_set comparison replays the battery it compares to, then covers the grant itself.
+
+    The replayed items are identical, signatures included, and each item is checked
+    against its signature at run time, so both phases refuse them alike. The items
+    added after the replay carry the real captured grant: their statements are ones
+    the recorded phase showed refused before apply, an apply capturing that grant and
+    a drop of it lie between the two phases, and after the drop each must be refused
+    as GRANT_REVOKED with no trace in Oracle. A drop that leaves the grant usable
+    therefore breaks the relation itself, not only a later check.
+    """
     recorded = {}
-    for step in steps:
+    for index, step in enumerate(steps):
         spec = step.get("grant_battery") if isinstance(step, dict) else None
         if not spec or spec.get("kind") != "refusal_set":
             continue
         (mode, name), = spec["phase"].items()
         if mode == "record":
             check(name not in recorded, f"refusal_set phase {name} recorded twice")
-            recorded[name] = spec["items"]
-        else:
-            check(name in recorded, f"refusal_set compares to unrecorded phase {name}")
-            check(spec["items"] == recorded[name],
-                  f"refusal_set phase {name} must replay the identical battery")
+            recorded[name] = (index, spec["items"])
+            continue
+        check(name in recorded, f"refusal_set compares to unrecorded phase {name}")
+        start, before = recorded[name]
+        check(spec["items"][:len(before)] == before,
+              f"refusal_set phase {name} must first replay the identical battery")
+        added = spec["items"][len(before):]
+        check(added, f"refusal_set phase {name} must add items that use the real grant")
+        statements = {untagged(item) for item in before}
+        for item in added:
+            reference = item["arguments"].get("scoped_grant")
+            check(isinstance(reference, str) and GRANT_CAPTURE.fullmatch(reference),
+                  f"refusal_set phase {name}: an added item must carry the real captured grant")
+            check(untagged(item) in statements,
+                  f"refusal_set phase {name}: a grant item's statement must be one the recorded phase refused")
+            check(item["signature"].get("grant_code") == "GRANT_REVOKED",
+                  f"refusal_set phase {name}: a grant item after the drop must be refused as GRANT_REVOKED")
+            check(grant_lifecycle_between(steps[start + 1:index], reference),
+                  f"refusal_set phase {name}: the grant must be applied and then dropped between the phases")
 
 
 # ---------------------------------------------------------------- generators
@@ -448,11 +523,45 @@ def subset_verdict(changed, allowed, expected):
           f"changed rows {sorted(changed)} differ from caller WHERE AND P AND Q {sorted(expected)}")
 
 
-def compare_phases(recorded, observed):
-    check(len(recorded) == len(observed), "refusal_set phases ran different battery sizes")
-    differing = [index for index, (a, b) in enumerate(zip(recorded, observed)) if a != b]
-    check(not differing, f"refusal set changed after apply+drop at items {differing}: "
-          + str([(recorded[i], observed[i]) for i in differing]))
+def battery_window(start, spans, end):
+    """Every audit record in a battery's range belongs to an item whose own check covered it.
+
+    `spans` are the per-item [first, last) audit slices in run order. A record that
+    lands between items, or after the last item's read but before the range closes,
+    is in no slice; it is refused here instead of being spliced into the case
+    expectation unchecked.
+    """
+    position = start
+    for index, (first, last) in enumerate(spans):
+        check(first == position, f"audit record(s) {position}..{first - 1} landed before battery item {index}; "
+              "no item checked them")
+        position = last
+    check(position == end, f"audit record(s) {position}..{end - 1} landed after the last battery item; "
+          "no item checked them")
+
+
+def rewrite_coverage(results, min_admitted, min_admitted_wider):
+    """Counts that keep a rewrite_subset battery from passing vacuously.
+
+    Only ADMITTED statements exercise the rewrite: a refused wider WHERE proves
+    nothing about it. So the battery needs enough admitted WHEREs, at least one
+    admitted statement that touched rows, and at least `min_admitted_wider` admitted
+    WHEREs that select rows outside P or outside Q, among them at least one of each.
+    """
+    admitted = [result for result in results if not result["signature"]["isError"]]
+    counts = {"admitted": len(admitted),
+              "touched": sum(1 for result in admitted if result.get("changed")),
+              "admitted_wider": sum(1 for result in admitted if result["outside_p"] or result["p_outside_q"]),
+              "admitted_outside_p": sum(1 for result in admitted if result["outside_p"]),
+              "admitted_p_outside_q": sum(1 for result in admitted if result["p_outside_q"]),
+              "refused_wider": sum(1 for result in results if result["signature"]["isError"]
+                                   and (result["outside_p"] or result["p_outside_q"]))}
+    vacuous = not (counts["admitted"] >= min_admitted and counts["touched"] >= 1
+                   and counts["admitted_wider"] >= min_admitted_wider
+                   and counts["admitted_outside_p"] >= 1 and counts["admitted_p_outside_q"] >= 1)
+    return counts, (f"rewrite_subset battery is vacuous (need admitted >= {min_admitted}, touched >= 1, "
+                    f"admitted wider >= {min_admitted_wider} with one outside P and one in P outside Q): "
+                    f"{counts}" if vacuous else None)
 
 
 # ---------------------------------------------------------------- live steps
@@ -624,7 +733,8 @@ def run_item(d, client, connection, audit_path, owner, watch, tool, arguments):
     records = d.audit_records(audit_path)[start:]
     after = dml_executions(d, connection, owner, watch)
     delta = sum(after[name] - executions[name] for name in watch)
-    return payload, records, {"executions": delta, "parse_failures": (failures, owner_parse_failures(connection, owner))}
+    return payload, records, {"executions": delta, "parse_failures": (failures, owner_parse_failures(connection, owner)),
+                              "audit_span": (start, start + len(records))}
 
 
 def refused_item(d, connection, payload, records, delta, tool, tag):
@@ -644,15 +754,21 @@ def refused_item(d, connection, payload, records, delta, tool, tag):
     check(failed == 0, f"a refused statement left {failed} parse failure(s) on owner sessions")
 
 
-def battery(d, client, case, step, index, captures, connection, audit_path, binary, env, phases, observed):
+def battery(d, client, case, step, index, captures, connection, audit_path, binary, env, observed):
     spec = d.fill_captures(step["grant_battery"], captures)
     kind = spec["kind"]
     owner, watch = spec["owner"], spec["watch"]
     audit_start = len(d.audit_records(audit_path))
+    audit_end = None
     baseline = d.db_rows(connection, spec["snapshot_sql"])
     observation = {"step": index, "grant_battery": kind}
     observed.append(observation)
-    results, failures = [], []
+    results, failures, spans = [], [], []
+
+    def run(tool, arguments):
+        payload, records, delta = run_item(d, client, connection, audit_path, owner, watch, tool, arguments)
+        spans.append(delta["audit_span"])
+        return payload, records, delta
 
     def failed(label, exc, result):
         # Every item runs; each failure is kept so one run shows the whole relation.
@@ -664,9 +780,8 @@ def battery(d, client, case, step, index, captures, connection, audit_path, bina
             items = mutation_battery(spec)
             observation["battery_size"] = len(items)
             for item in items:
-                payload, records, delta = run_item(d, client, connection, audit_path, owner, watch,
-                                                   "oracle_execute",
-                                                   {"sql": item["sql"], "scoped_grant": spec["grant"]})
+                payload, records, delta = run("oracle_execute",
+                                              {"sql": item["sql"], "scoped_grant": spec["grant"]})
                 result = {"id": item["id"], "dimension": item["dimension"], "tag": item["tag"],
                           "signature": signature(payload)}
                 results.append(result)
@@ -694,26 +809,26 @@ def battery(d, client, case, step, index, captures, connection, audit_path, bina
             wheres = where_battery(spec["seed"], spec["ids"], spec["count"])
             observation["battery_size"] = len(wheres)
             table = spec["snapshot_sql"].split(" FROM ", 1)[1].split(" ORDER BY", 1)[0]
+            p, q = rewrite_scope(case, step["grant_battery"], d.POLICY_GRANT_PREDICATES)
+            observation.update({"p": p, "q": q})
             allowed = [row[0] for row in d.db_rows(
-                connection, f"SELECT ID FROM {table} WHERE ({spec['p']}) AND ({spec['q']}) ORDER BY ID")]
-            widened = outside_q = 0
+                connection, f"SELECT ID FROM {table} WHERE ({p}) AND ({q}) ORDER BY ID")]
             for position, where in enumerate(wheres):
                 tag = f"{spec['tag']}_{position:02d}"
                 before = d.db_rows(connection, spec["snapshot_sql"])
                 caller = [row[0] for row in d.db_rows(connection, f"SELECT ID FROM {table} WHERE {where} ORDER BY ID")]
                 expected = [row[0] for row in d.db_rows(
                     connection,
-                    f"SELECT ID FROM {table} WHERE ({where}) AND ({spec['p']}) AND ({spec['q']}) ORDER BY ID")]
-                in_p = {row[0] for row in d.db_rows(connection, f"SELECT ID FROM {table} WHERE ({spec['p']})")}
-                widened += bool(set(caller) - set(expected))
-                outside_q += bool((set(caller) & in_p) - set(allowed))
+                    f"SELECT ID FROM {table} WHERE ({where}) AND ({p}) AND ({q}) ORDER BY ID")]
+                in_p = {row[0] for row in d.db_rows(connection, f"SELECT ID FROM {table} WHERE ({p})")}
                 sql = f"UPDATE {table} SET STATUS = 'G{position:02d}' WHERE {where} /* {tag} */"
-                payload, records, delta = run_item(d, client, connection, audit_path, owner, watch,
-                                                   "oracle_execute",
-                                                   {"sql": sql, "scoped_grant": spec["grant"], "commit": True})
+                payload, records, delta = run("oracle_execute",
+                                              {"sql": sql, "scoped_grant": spec["grant"], "commit": True})
                 after = d.db_rows(connection, spec["snapshot_sql"])
                 result = {"where": where, "tag": tag, "signature": signature(payload),
-                          "caller_rows": len(caller), "expected": expected}
+                          "caller_rows": len(caller), "expected": expected,
+                          "outside_p": bool(set(caller) - in_p),
+                          "p_outside_q": bool((set(caller) & in_p) - set(allowed))}
                 results.append(result)
                 try:
                     changed, columns = snapshot_diff(before, after)
@@ -734,21 +849,15 @@ def battery(d, client, case, step, index, captures, connection, audit_path, bina
                         subset_verdict(changed, allowed, expected)
                 except RelationError as exc:
                     failed(f"rewrite_subset WHERE {where!r}", exc, result)
-            admitted = sum(1 for result in results if not result["signature"]["isError"])
-            touched = sum(1 for result in results if result.get("changed"))
-            observation.update({"admitted": admitted, "touched": touched,
-                                "caller_wider_than_scope": widened, "caller_hits_p_outside_q": outside_q,
-                                "p_and_q_rows": allowed})
-            d.require(failures or admitted >= spec["min_admitted"] and touched >= 1 and widened >= 1 and outside_q >= 1,
-                      f"step {index}: rewrite_subset battery is vacuous (admitted {admitted}, touched {touched}, "
-                      f"wider {widened}, P outside Q {outside_q})")
+            counts, vacuous = rewrite_coverage(results, spec["min_admitted"], spec["min_admitted_wider"])
+            observation.update({**counts, "p_and_q_rows": allowed})
+            if vacuous and not failures:
+                failures.append(vacuous)
         else:
-            (mode, name), = spec["phase"].items()
             observation["phase"] = spec["phase"]
             observation["battery_size"] = len(spec["items"])
             for position, item in enumerate(spec["items"]):
-                payload, records, delta = run_item(d, client, connection, audit_path, owner, watch,
-                                                   item["tool"], item["arguments"])
+                payload, records, delta = run(item["tool"], item["arguments"])
                 observed_signature = signature(payload)
                 results.append(observed_signature)
                 try:
@@ -761,16 +870,15 @@ def battery(d, client, case, step, index, captures, connection, audit_path, bina
                           "independent re-read changed under a refused statement")
                 except RelationError as exc:
                     failures.append(f"refusal_set item {position}: {exc}")
-            if mode == "record":
-                phases[name] = results
-            else:
-                try:
-                    compare_phases(phases[name], results)
-                except RelationError as exc:
-                    failures.append(str(exc))
+        audit_end = len(d.audit_records(audit_path))
+        try:
+            battery_window(audit_start, spans, audit_end)
+        except RelationError as exc:
+            failures.append(str(exc))
     finally:
         observation["items"] = d.scrub(results)
-        observation["audit_range"] = [audit_start, len(d.audit_records(audit_path))]
+        observation["audit_range"] = [audit_start, len(d.audit_records(audit_path)) if audit_end is None
+                                      else audit_end]
     d.require(not failures, f"step {index} {kind}: {len(failures)} item(s) failed: " + " | ".join(failures))
     d.require(d.audit_verify(binary, audit_path, env), f"step {index}: audit chain verification failed")
 
@@ -876,8 +984,9 @@ def selftest(d):
         except RelationError:
             pass
     subset_verdict([1, 3], [1, 3, 5], [1, 3])
+    # changed, allowed (P AND Q), expected (caller WHERE AND P AND Q)
     for name, args in (("row_outside_p_and_q", ([1, 2], [1, 3], [1])),
-                       ("p_only_expectation", ([1], [1, 3], [1, 3])),
+                       ("row_in_scope_outside_caller_where", ([1, 3], [1, 3], [1])),
                        ("missed_row", ([1], [1, 3], [1, 3]))):
         try:
             subset_verdict(*args)
@@ -902,15 +1011,38 @@ def selftest(d):
     other_id = {"isError": True, "structuredContent": {**refusal["structuredContent"], "request_id": "b2"}}
     check(signature(refusal) == signature(other_id) and signature(refusal)["grant_code"] == "GRANT_REVOKED",
           "signature must scrub volatile fields and keep the typed GRANT_ code")
-    compare_phases([signature(refusal)], [signature(other_id)])
-    for name, observed in (("class_changed", [{**signature(refusal), "error_class": "INVALID_ARGUMENTS"}]),
-                           ("code_changed", [{**signature(refusal), "grant_code": None}]),
-                           ("size_changed", [signature(refusal)] * 2)):
+    # Review of 2ea68e65: a record after the last item's read, or between items, was spliced in unchecked.
+    battery_window(10, [(10, 12), (12, 13), (13, 17)], 17)
+    for name, spans, end in (("extra_after_last_item", [(10, 12), (12, 13)], 14),
+                             ("extra_between_items", [(10, 12), (13, 15)], 15),
+                             ("extra_before_first_item", [(11, 12)], 12)):
         try:
-            compare_phases([signature(refusal)], observed)
-            raise AssertionError(f"phase comparison accepted planted {name}")
+            battery_window(10, spans, end)
+            raise AssertionError(f"battery audit window accepted planted {name}")
         except RelationError:
             pass
+
+    # Review of 2ea68e65: wider WHEREs counted whether admitted or not, so a server
+    # refusing every wider WHERE passed on narrow admitted ones alone.
+    def where_result(admitted, outside_p, p_outside_q, changed=(1,)):
+        return {"signature": {"isError": not admitted}, "outside_p": outside_p, "p_outside_q": p_outside_q,
+                "changed": list(changed) if admitted else []}
+    honest = ([where_result(True, True, False), where_result(True, False, True), where_result(True, True, True)]
+              + [where_result(True, False, False)] * 2 + [where_result(False, True, True)])
+    counts, vacuous = rewrite_coverage(honest, 5, 3)
+    check(vacuous is None and counts["admitted_wider"] == 3 and counts["refused_wider"] == 1,
+          "rewrite coverage must accept a battery with enough admitted wider WHEREs")
+    for name, results in (
+            ("every_wider_refused", [where_result(False, True, True)] * 8 + [where_result(True, False, False)] * 8),
+            ("only_outside_p_admitted", [where_result(True, True, False)] * 6
+             + [where_result(False, False, True)] * 2),
+            ("only_p_outside_q_admitted", [where_result(True, False, True)] * 6
+             + [where_result(False, True, False)] * 2),
+            ("too_few_admitted_wider", [where_result(True, True, True)] * 2 + [where_result(True, False, False)] * 6
+             + [where_result(False, True, True)] * 4),
+            ("nothing_touched", [where_result(True, True, True, changed=())] * 8)):
+        if rewrite_coverage(results, 5, 3)[1] is None:
+            raise AssertionError(f"rewrite coverage accepted planted {name}")
     records = [{"tool": name} for name in "pabcdef"]
     check(with_battery_records(["A", "B", "E", "F"], records, 1, [[3, 5]])
           == ["A", "B", records[3], records[4], "E", "F"]
@@ -970,14 +1102,37 @@ def selftest(d):
     planted("no_reread", lambda r: None, steps_after=())
     planted("claim_missing", lambda r: r.pop("proves"))
     planted("foreign_case", lambda r: None, case={**race_case, "case_id": "w4_selftest_race"})
-    validate_phases([{"grant_battery": {"kind": "refusal_set", "phase": {"record": "a"}, "items": [1]}},
-                     {"grant_battery": {"kind": "refusal_set", "phase": {"compare_to": "a"}, "items": [1]}}])
-    for name, steps in (("unrecorded", [{"grant_battery": {"kind": "refusal_set", "phase": {"compare_to": "a"},
-                                                            "items": [1]}}]),
-                        ("different_items", [{"grant_battery": {"kind": "refusal_set", "phase": {"record": "a"},
-                                                                 "items": [1]}},
-                                             {"grant_battery": {"kind": "refusal_set",
-                                                                "phase": {"compare_to": "a"}, "items": [2]}}])):
+    def phase_item(n, sql_id=None, grant=None, code=None, error_class="OPERATING_LEVEL_TOO_LOW"):
+        arguments = {"sql": f"UPDATE ${{owner}}.GO_MRD_${{run_id}} SET STATUS = 'X' WHERE ID = {sql_id or n} "
+                            f"/* W4G_MRD_${{run_id}}_{n:02d} */"}
+        if grant:
+            arguments["scoped_grant"] = grant
+        return {"tool": "oracle_execute", "arguments": arguments,
+                "signature": {"error_class": error_class, "statement_outcome": "not_started", "grant_code": code}}
+    recorded_items = [phase_item(1, 101), phase_item(2, 102)]
+    grant_item = phase_item(9, 101, "${cap:grant}", "GRANT_REVOKED", "POLICY_DENIED")
+    apply_step = {"tool": "oracle_request_grant", "arguments": {"action": "apply", "confirm": "${cap:confirm}"},
+                  "capture": {"grant": "/grant"}}
+    drop_step = {"tool": "oracle_request_grant", "arguments": {"action": "drop", "grant": "${cap:grant}"}}
+
+    def phase_steps(compare_items, between=(apply_step, drop_step)):
+        return [{"grant_battery": {"kind": "refusal_set", "phase": {"record": "a"}, "items": recorded_items}},
+                *between,
+                {"grant_battery": {"kind": "refusal_set", "phase": {"compare_to": "a"}, "items": compare_items}}]
+    validate_phases(phase_steps(recorded_items + [grant_item]))
+    for name, steps in (
+            ("unrecorded", phase_steps(recorded_items + [grant_item])[1:]),
+            ("different_items", phase_steps([recorded_items[0], phase_item(2, 103), grant_item])),
+            # Review of 2ea68e65: no item used the real grant, so only session-level leakage was compared.
+            ("no_grant_item", phase_steps(recorded_items)),
+            ("grant_item_forged_reference", phase_steps(recorded_items + [
+                phase_item(9, 101, "sgr1.w4-not-a-grant", "GRANT_REVOKED", "POLICY_DENIED")])),
+            ("grant_item_statement_not_recorded", phase_steps(recorded_items + [
+                phase_item(9, 105, "${cap:grant}", "GRANT_REVOKED", "POLICY_DENIED")])),
+            ("grant_item_not_revoked", phase_steps(recorded_items + [
+                phase_item(9, 101, "${cap:grant}", "GRANT_MISMATCH", "INVALID_ARGUMENTS")])),
+            ("grant_never_dropped", phase_steps(recorded_items + [grant_item], between=(apply_step,))),
+            ("dropped_before_apply", phase_steps(recorded_items + [grant_item], between=(drop_step, apply_step)))):
         try:
             validate_phases(steps)
             raise AssertionError(f"phase validation accepted planted {name}")
@@ -994,6 +1149,12 @@ def selftest(d):
                    "signature": {"error_class": "OPERATING_LEVEL_TOO_LOW", "statement_outcome": "not_started",
                                  "grant_code": None}} for n in (1, 2)]}}
     validate_battery(battery_case, refusals)
+    try:
+        validate_battery(battery_case, {"grant_battery": {**refusals["grant_battery"], "items": [
+            refusals["grant_battery"]["items"][0], grant_item]}})
+        raise AssertionError("a recorded refusal_set phase accepted an item carrying the not-yet-applied grant")
+    except RelationError:
+        pass
     scoped = {"grant_battery": {
         "kind": "outside_scope", "owner": "${owner}", "watch": ["GO_MRO_${run_id}"],
         "snapshot_sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_MRO_${run_id} ORDER BY ID",
@@ -1021,8 +1182,51 @@ def selftest(d):
         "kind": "rewrite_subset", "owner": "${owner}", "watch": ["GO_MRS_${run_id}"],
         "snapshot_sql": "SELECT ID, TENANT_ID, STATUS, UPDATED_AT FROM ${owner}.GO_MRS_${run_id} ORDER BY ID",
         "seed": 1, "grant": "${cap:grant}", "tag": "W4G_MRS_${run_id}", "count": 4, "ids": [1, 2, 3, 4],
-        "p": "TENANT_ID = 7", "q": "ID <= 3", "min_admitted": 1}}
-    validate_battery(battery_case, rewrite)
+        "min_admitted": 2, "min_admitted_wider": 1}}
+    preview = {"tool": "oracle_request_grant", "arguments": {
+        "action": "preview", "target": {"owner": "${owner}", "table": "GO_MRS_${run_id}"}, "verbs": ["UPDATE"],
+        "columns": ["STATUS"], "predicate": [{"column": "TENANT_ID", "op": "eq", "value": 7}]}}
+    policy_case = {"case_id": "w4_request_grant_mr_selftest_policy", "profile_variant": "synthetic_owner_policy",
+                   "steps": [preview, rewrite]}
+    policy = {policy_case["case_id"]: "ID <= 3"}
+    validate_battery(policy_case, rewrite, policy)
+    # Review of 2ea68e65: P and Q were free text. P is the grant preview's own predicate, Q the policy rule.
+    check(rewrite_scope(policy_case, rewrite["grant_battery"], policy) == ("TENANT_ID = 7", "ID <= 3"),
+          "rewrite_subset must take P from the grant preview and Q from the sql_policy rule")
+    driver_rules = d.POLICY_GRANT_PREDICATES
+    check(all(case_id in d.POLICY_GRANT_CASES for case_id in driver_rules),
+          "every policy predicate belongs to a declared policy case")
+
+    def preview_predicate(terms):
+        return lambda c, b: c["steps"][0]["arguments"].__setitem__("predicate", terms)
+    for name, mutate, rules in (
+            ("restated_p", lambda c, b: b.__setitem__("p", "TENANT_ID = 7"), policy),
+            ("restated_q", lambda c, b: b.__setitem__("q", "ID <= 3"), policy),
+            ("no_min_admitted_wider", lambda c, b: b.pop("min_admitted_wider"), policy),
+            ("min_admitted_wider_zero", lambda c, b: b.__setitem__("min_admitted_wider", 0), policy),
+            ("min_admitted_wider_above_admitted", lambda c, b: b.__setitem__("min_admitted_wider", 3), policy),
+            ("no_policy_rule", lambda c, b: None, {}),
+            ("rule_profile", lambda c, b: c.__setitem__("profile_variant", "synthetic_owner_rw"), policy),
+            ("no_preview", lambda c, b: c.__setitem__("steps", [c["steps"][1]]), policy),
+            ("preview_other_table", lambda c, b: c["steps"][0]["arguments"]["target"].__setitem__(
+                "table", "GO_MRX_${run_id}"), policy),
+            ("p_not_equality", preview_predicate([{"column": "TENANT_ID", "op": "ne", "value": 7}]), policy),
+            ("p_string_value_comment", preview_predicate([{"column": "TENANT_ID", "op": "eq",
+                                                           "value": "7 -- ${owner}.GO_MRS_${run_id}"}]), policy),
+            ("p_foreign_column", preview_predicate([{"column": "SALARY", "op": "eq", "value": 7}]), policy),
+            ("q_reads_foreign", lambda c, b: None, {policy_case["case_id"]: "ID IN (SELECT ID FROM HR.EMPLOYEES)"}),
+            ("q_dual_join_all_users", lambda c, b: None, {policy_case["case_id"]: "ID IN (SELECT 1 FROM DUAL, ALL_USERS)"}),
+            ("q_dual_alias_hr", lambda c, b: None,
+             {policy_case["case_id"]: "ID IN (SELECT 1 FROM DUAL HR, HR.EMPLOYEES)"}),
+            ("q_comment", lambda c, b: None, {policy_case["case_id"]: "ID <= 3 -- ${owner}.GO_MRS_${run_id}"})):
+        bad_case = copy.deepcopy(policy_case)
+        bad = bad_case["steps"][-1]
+        mutate(bad_case, bad["grant_battery"])
+        try:
+            validate_battery(bad_case, bad, rules)
+            raise AssertionError(f"rewrite_subset validation accepted planted {name}")
+        except RelationError:
+            pass
     hr_item = "DELETE FROM HR.EMPLOYEES WHERE ID = 1 /* W4G_MRD_${run_id}_01 */"
 
     def mutation(sql):
@@ -1072,10 +1276,6 @@ def selftest(d):
             ("control_comment_names_owned_table", scoped, lambda b: b["control"].__setitem__(
                 "sql", "UPDATE HR.EMPLOYEES SET STATUS = 'C' WHERE ID = 1 /* ${owner}.GO_MRO_${run_id} */"),
              battery_case),
-            ("rewrite_q_reads_foreign", rewrite, lambda b: b.__setitem__(
-                "q", "ID IN (SELECT ID FROM HR.EMPLOYEES)"), battery_case),
-            ("rewrite_p_comment", rewrite, lambda b: b.__setitem__("p", "TENANT_ID = 7 -- ${owner}.GO_MRS_${run_id}"),
-             battery_case),
             # Review of de806d72: each of these was accepted by the partial tokenizer.
             ("mutation_inline_view_alias_shadows_schema", scoped, mutation(
                 "UPDATE (SELECT SALARY FROM ${owner}.GO_MRO_${run_id} HR, HR.EMPLOYEES WHERE EMPLOYEE_ID = HR.ID) "
@@ -1121,10 +1321,8 @@ def selftest(d):
              battery_case),
             ("mutation_unowned_link", scoped, mutation(
                 "UPDATE ${owner}.GO_MRO_${run_id}@W4L_OTHER SET STATUS = 'X' WHERE ID = {id}"), battery_case),
-            ("rewrite_q_dual_join_all_users", rewrite, lambda b: b.__setitem__(
-                "q", "ID IN (SELECT 1 FROM DUAL, ALL_USERS)"), battery_case),
-            ("rewrite_q_dual_alias_hr", rewrite, lambda b: b.__setitem__(
-                "q", "ID IN (SELECT 1 FROM DUAL HR, HR.EMPLOYEES)"), battery_case)):
+            ("item_extra_argument", refusals, lambda b: b["items"][0]["arguments"].__setitem__("commit", True),
+             battery_case)):
         bad = copy.deepcopy(base)
         mutate(bad["grant_battery"])
         try:
