@@ -23,6 +23,7 @@ from pathlib import Path
 import queue
 import re
 import secrets
+import select
 import socket
 import subprocess
 import sys
@@ -30,6 +31,7 @@ import threading
 import time
 import tempfile
 import tomllib
+import types
 
 from fixture import (admin_password, connect_admin, kill_session_sql, limited_name, load_lane, new_run_id,
                      set_flashback_grant, setup as fixture_setup, teardown as fixture_teardown)
@@ -1492,6 +1494,7 @@ class StdioClient:
         self.notifications = []
         self.notifications_lock = threading.Condition()
         self.next_id = 0
+        self.id_lock = threading.Lock()
         self.readers = [threading.Thread(target=read, daemon=True) for read in (self._read, self._drain)]
         for reader in self.readers:
             reader.start()
@@ -1513,9 +1516,14 @@ class StdioClient:
         request_id = self.send_request(method, params, raw_arguments)
         return self.receive_reply(request_id, method)
 
+    def allocate_id(self):
+        """The next JSON-RPC id; threads sharing this client never get the same one."""
+        with self.id_lock:
+            self.next_id += 1
+            return self.next_id
+
     def send_request(self, method, params=None, raw_arguments=None):
-        self.next_id += 1
-        request_id = self.next_id
+        request_id = self.allocate_id()
         if raw_arguments is None:
             request = {"jsonrpc": "2.0", "id": request_id, "method": method}
             if params is not None:
@@ -1615,12 +1623,27 @@ def retire_client(client):
         client.await_lifecycle()
 
 
+class PendingHttpRpc:
+    """A JSON-RPC request already transmitted on its own connection, reply not yet read."""
+
+    def __init__(self, method, request_id, connection):
+        self.method, self.request_id, self.connection = method, request_id, connection
+
+    def answered(self):
+        """Whether reply bytes are already waiting on the connection (never blocks)."""
+        return bool(select.select([self.connection.sock], [], [], 0)[0])
+
+    def close(self):
+        self.connection.close()
+
+
 class HttpClient:
     def __init__(self, binary, profile, env, port, secret, audience, streaming=False, observe=None):
         self.observe = observe
         self.port, self.secret, self.audience = port, secret, audience
         self.session_id = None
         self.next_id = 0
+        self.id_lock = threading.Lock()
         self.session_ids = {}
         self.session_lock = threading.Lock()
         self.notifications = []
@@ -1683,6 +1706,10 @@ class HttpClient:
 
     def _request(self, method, path, body, auth=True, token=None,
                  session_id=CURRENT_SESSION):
+        return self._receive(self._send(method, path, body, auth, token, session_id))
+
+    def _send(self, method, path, body, auth=True, token=None, session_id=CURRENT_SESSION):
+        """Open a connection and transmit the whole request; `_receive` reads the reply."""
         headers = {"Accept": "application/json, text/event-stream",
                    "Content-Type": "application/json"}
         if auth and self.secret is not None:
@@ -1694,6 +1721,13 @@ class HttpClient:
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
         try:
             connection.request(method, path, body=body, headers=headers)
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+    def _receive(self, connection):
+        try:
             response = connection.getresponse()
             body = response.read()
             if self.observe:
@@ -1702,22 +1736,35 @@ class HttpClient:
         finally:
             connection.close()
 
+    def allocate_id(self):
+        """The next JSON-RPC id; threads sharing this client never get the same one."""
+        with self.id_lock:
+            self.next_id += 1
+            return self.next_id
+
     def rpc(self, method, params=None, raw_arguments=None):
-        self.next_id += 1
+        return self.finish_rpc(self.send_rpc(method, params, raw_arguments))
+
+    def send_rpc(self, method, params=None, raw_arguments=None):
+        """Transmit one JSON-RPC request in full and return it pending; `finish_rpc` reads the reply."""
+        request_id = self.allocate_id()
         if raw_arguments is None:
-            request = {"jsonrpc": "2.0", "id": self.next_id, "method": method}
+            request = {"jsonrpc": "2.0", "id": request_id, "method": method}
             if params is not None:
                 request["params"] = params
             frame = compact(request)
         else:
             require(method == "tools/call", "raw arguments only supported for tools/call")
-            frame = (f'{{"jsonrpc":"2.0","id":{self.next_id},"method":"tools/call",'
+            frame = (f'{{"jsonrpc":"2.0","id":{request_id},"method":"tools/call",'
                      f'"params":{{"name":{json.dumps(params["name"])},"arguments":{raw_arguments}}}}}')
-        status, headers, body = self._request("POST", "/mcp", frame.encode())
+        return PendingHttpRpc(method, request_id, self._send("POST", "/mcp", frame.encode()))
+
+    def finish_rpc(self, pending):
+        status, headers, body = self._receive(pending.connection)
         # `SESSION_BUSY` is a JSON-RPC tool error carried with HTTP 429 so
         # clients can honor Retry-After without losing the typed envelope.
-        require(status in {200, 429}, f"HTTP {method} returned {status}")
-        if method == "initialize":
+        require(status in {200, 429}, f"HTTP {pending.method} returned {status}")
+        if pending.method == "initialize":
             self.session_id = headers.get("mcp-session-id")
             require(self.session_id, "stateful HTTP initialize lacked session id")
         return self.decode_body(body, self)
@@ -3360,12 +3407,10 @@ def queued_read_call(client, case, connection):
     require(tool_payload(checkpoint).get("isError") is not True, "could not pin queued-read workspace")
     require(vsql_marker_count(connection, queued["expired_marker"]) == 0,
             "queued statement marker already exists")
-    client.next_id += 1
-    hold_id = client.next_id
+    hold_id = client.allocate_id()
     hold = {"jsonrpc": "2.0", "id": hold_id, "method": "tools/call",
             "params": {"name": "oracle_query", "arguments": case["call"]["arguments"]}}
-    client.next_id += 1
-    queue_id = client.next_id
+    queue_id = client.allocate_id()
     request = {"jsonrpc": "2.0", "id": queue_id, "method": "tools/call",
                "params": {"name": "oracle_query", "arguments": queued["arguments"]}}
     replies, worker = {}, None
@@ -6308,6 +6353,53 @@ def fixture_ddl_selftest():
     print(compact({"selftest": "w13_fixture_ddl_step", "verdict": "pass"}))
 
 
+def client_request_id_selftest():
+    """Requests sent from two threads on one client never share a JSON-RPC id.
+
+    The counter's increment parks each caller at a two-party barrier, so two
+    unsynchronized increments would both read the same value and collide every
+    time; with the client's id lock the second caller cannot enter, the barrier
+    times out, and the ids stay distinct. Deterministic, not a timing lottery.
+    """
+
+    class Sink:
+        def __init__(self):
+            self.frames = []
+
+        def write(self, frame):
+            self.frames.append(frame)
+
+        def flush(self):
+            pass
+
+    def parked_counter(barrier):
+        class Parked(int):
+            def __add__(self, other):
+                try:
+                    barrier.wait(timeout=1)
+                except threading.BrokenBarrierError:
+                    pass
+                return Parked(int(self) + other)
+        return Parked(0)
+
+    stdio = StdioClient.__new__(StdioClient)
+    stdio.id_lock = threading.Lock()
+    stdio.process = types.SimpleNamespace(stdin=Sink())
+    http_client = HttpClient.__new__(HttpClient)
+    http_client.id_lock = threading.Lock()
+    sent = []
+    http_client._send = lambda method, path, body, *rest: sent.append(json.loads(body)["id"]) or "open"
+    for client, call in ((stdio, lambda: stdio.send_request("tools/call", {"name": "x"})),
+                         (http_client, lambda: http_client.send_rpc("tools/call", {"name": "x"}).request_id)):
+        client.next_id = parked_counter(threading.Barrier(2))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            ids = sorted(int(future.result()) for future in [pool.submit(call) for _ in range(2)])
+        require(ids == [1, 2], f"concurrent requests on one client got ids {ids}")
+    require(sorted(json.loads(frame)["id"] for frame in stdio.process.stdin.frames) == [1, 2]
+            and sorted(sent) == [1, 2], "a transmitted frame does not carry its allocated id")
+    print(compact({"selftest": "client_request_ids_thread_safe", "verdict": "pass"}))
+
+
 def killed_session_fixture_selftest():
     user = "W4O_W4ABCDEF1234"
 
@@ -6819,6 +6911,7 @@ def selftest():
     grant_step_selftest()
     grant_relations.selftest(sys.modules[__name__])
     fixture_ddl_selftest()
+    client_request_id_selftest()
     load_cases()
     expected_live_ids = {
         "w4_get_source_argument_class": "rel012_i38_argument_class",

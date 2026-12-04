@@ -8,6 +8,12 @@ Two step kinds, run by the driver's `run_steps` on the case's own session:
   that lock. A second MCP session's contender must answer while the use is
   still held; the same session's contender is issued meanwhile and may only
   complete after the use, which the lock release then lets finish.
+  What this proves is ordering and a single outcome, not parallel reservation:
+  grants are session-bound (the second session sees GRANT_UNKNOWN) and one
+  session serializes its calls, so two uses of one grant never race inside the
+  grant store here. Atomic reservation under real parallelism is proven
+  in-process (T13.x), not by this external client. Each case states its claim
+  in `proves`, which the JSONL row carries.
 - `grant_battery`: a bounded statement battery from a fixed seed, checked
   against one metamorphic relation per kind (`outside_scope`,
   `rewrite_subset`, `refusal_set`).
@@ -20,10 +26,11 @@ import concurrent.futures
 import copy
 import random
 import re
+import secrets
 import time
 
 
-RACE_FIELDS = {"holder", "holder_expect", "lock_sql", "marker", "same_session", "other_session"}
+RACE_FIELDS = {"holder", "holder_expect", "lock_sql", "marker", "same_session", "other_session", "proves"}
 CONTENDER_FIELDS = {"tool", "arguments", "expect"}
 BATTERY_KINDS = {"outside_scope", "rewrite_subset", "refusal_set"}
 MAX_BATTERY = 24
@@ -192,7 +199,9 @@ def run_owned_trigger_ddl(sql):
 def validate_race(case, step, index, steps):
     race = step["grant_race"]
     check(set(step) == {"grant_race"} and isinstance(race, dict) and set(race) == RACE_FIELDS,
-          "grant_race needs exactly holder, holder_expect, lock_sql, marker, same_session, other_session")
+          "grant_race needs exactly holder, holder_expect, lock_sql, marker, same_session, other_session, proves")
+    check(isinstance(race["proves"], str) and "in-process" in race["proves"],
+          "grant_race must state what it proves and that parallel reservation is proven in-process")
     check(case["case_id"].startswith("w4_request_grant_concurrent_")
           and case.get("profile_variant") == "synthetic_owner_rw",
           "grant_race is reserved for the run-owned W13 concurrency cases")
@@ -498,6 +507,17 @@ def open_other_session(d, client, binary, env, lane):
     return rpc, close
 
 
+# A tool name no server serves: the witness only marks the server's reading position.
+IN_FLIGHT_WITNESS_TOOL = "w4_in_flight_witness"
+
+
+def progress_seen(notifications, token, progress):
+    return any(frame.get("method") == "notifications/progress"
+               and (frame.get("params") or {}).get("progressToken") == token
+               and (frame.get("params") or {}).get("progress") == progress
+               for frame in notifications)
+
+
 def race(d, client, case, step, index, captures, connection, binary, env, lane, observed):
     """Hold one grant use inside Oracle; issue a same-session and a second-session contender meanwhile.
 
@@ -505,18 +525,32 @@ def race(d, client, case, step, index, captures, connection, binary, env, lane, 
     complete only after it: the session serializes it behind the use, so it sees
     the use's committed grant state (credits consumed, grant still live). The
     second session answers while the use is still held and changes nothing.
+
+    In flight before release: over stdio a witness call sent right behind the
+    contender must report its server-side "started" progress while V$SESSION
+    still shows the use blocked. The server reads stdio frames in order, so the
+    contender was read and handed to its worker first (a contender's own progress
+    is no signal: before dispatch it snapshots the session catalog, which waits
+    for the held session). Streamable HTTP requests carry no order between them
+    and a tools/call's notifications ride only in its own response, so over HTTP
+    the external client proves only that the request was fully transmitted
+    before release. The row records which of the two was proven.
     """
     spec = d.fill_captures(step["grant_race"], captures)
-    observation = {"step": index, "grant_race": {"barrier": "row_lock_wait_observed_in_v$session"}}
+    observation = {"step": index, "grant_race": {"barrier": "row_lock_wait_observed_in_v$session",
+                                                 "proves": spec["proves"]}}
     observed.append(observation)
     stdio = isinstance(client, d.StdioClient)
     holder_params = {"name": "oracle_execute", "arguments": spec["holder"]}
+    token = "w4-grant-race-" + secrets.token_hex(8)
     same_params = {"name": spec["same_session"]["tool"], "arguments": spec["same_session"]["arguments"]}
+    witness_params = {"name": IN_FLIGHT_WITNESS_TOOL, "arguments": {"timeout_seconds": 60},
+                      "_meta": {"progressToken": token}}
     other_params = {"name": spec["other_session"]["tool"], "arguments": spec["other_session"]["arguments"]}
     other_rpc, other_close = open_other_session(d, client, binary, env, lane)
-    blocked_polls, same_id, same_future = 0, None, None
+    blocked_polls, same_id, witness_id, pending, in_flight = 0, None, None, None, None
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             connection.cursor().execute(spec["lock_sql"])
             try:
                 holder = pool.submit(client.rpc, "tools/call", holder_params)
@@ -531,26 +565,46 @@ def race(d, client, case, step, index, captures, connection, binary, env, lane, 
                     time.sleep(0.05)
                 if stdio:
                     # Stdio answers in request order, so this reply cannot precede the held use's.
+                    # The server reads stdio frames in order and hands each tools/call to its
+                    # own worker; the witness right behind the contender is timeout-bound, so
+                    # its "started" progress is emitted at admission, without waiting for the
+                    # session. Seeing it while the use is held proves the server had already
+                    # read the contender and started its worker. The holder's reader thread
+                    # files notifications while it waits for its own reply.
                     same_id = client.send_request("tools/call", same_params)
+                    witness_id = client.send_request("tools/call", witness_params)
+                    with client.notifications_lock:
+                        started = client.notifications_lock.wait_for(
+                            lambda: progress_seen(client.notifications, token, 0), timeout=15)
+                    d.require(started, "the server never read the same-session contender while the grant use was held")
+                    in_flight = "server_read_and_dispatched"
                 else:
-                    same_future = pool.submit(client.rpc, "tools/call", same_params)
+                    pending = client.send_rpc("tools/call", same_params)
+                    in_flight = "request_transmitted"
+                d.require(d.active_cancel_marker_count(connection, spec["marker"], blocked_on_row=True) > 0
+                          and not holder.done(),
+                          "the held grant use left the row lock before the same-session contender was in flight")
                 other = other_rpc("tools/call", other_params)
                 d.require(d.active_cancel_marker_count(connection, spec["marker"], blocked_on_row=True) > 0
                           and not holder.done(),
                           "the held grant use left the row lock before the second session answered")
-                d.require(same_future is None or not same_future.done(),
+                d.require(pending is None or not pending.answered(),
                           "the same-session contender completed while the grant use was still held")
             finally:
                 connection.rollback()
             held = holder.result(timeout=60)
-            if same_future is not None:
-                same = same_future.result(timeout=60)
+        same = client.receive_reply(same_id, "tools/call") if stdio else client.finish_rpc(pending)
         if stdio:
-            same = client.receive_reply(same_id, "tools/call")
+            witness = d.tool_payload(client.receive_reply(witness_id, "tools/call"))
+            d.require(witness.get("isError") is True,
+                      "the in-flight witness tool call unexpectedly succeeded: " + d.compact(witness)[:200])
     finally:
+        if pending is not None:
+            pending.close()
         other_close()
     observation["grant_race"].update({
         "blocked_polls": blocked_polls,
+        "same_session_in_flight_before_release": in_flight,
         "holder": d.scrub(d.tool_payload(held)),
         "same_session": d.scrub(d.tool_payload(same)),
         "other_session": d.scrub(d.tool_payload(other))})
@@ -877,6 +931,7 @@ def selftest(d):
         "holder_expect": {"json_subset": {"executed": True}},
         "lock_sql": "SELECT ID FROM ${owner}.GO_CUR_${run_id} WHERE ID = 1 FOR UPDATE",
         "marker": "GO_CUR_${run_id}",
+        "proves": "ordering and a single outcome; parallel reservation is proven in-process",
         "same_session": {"tool": "oracle_request_grant", "arguments": {}, "expect": {"error_class": "SESSION_BUSY"}},
         "other_session": {"tool": "oracle_execute", "arguments": {}, "expect": {"error_class": "X"}}}}
     reread = {"db_reread": []}
@@ -901,6 +956,8 @@ def selftest(d):
     planted("holder_foreign_target_names_lock_in_comment", lambda r: r["holder"].__setitem__(
         "sql", "UPDATE HR.EMPLOYEES SET STATUS = 'X' WHERE ID = 1 /* GO_CUR_${run_id} W4G_CUR_${run_id} */"))
     planted("no_reread", lambda r: None, steps_after=())
+    planted("claim_missing", lambda r: r.pop("proves"))
+    planted("claim_parallel_reservation", lambda r: r.__setitem__("proves", "atomic parallel reservation"))
     planted("foreign_case", lambda r: None, case={**race_case, "case_id": "w4_selftest_race"})
     validate_phases([{"grant_battery": {"kind": "refusal_set", "phase": {"record": "a"}, "items": [1]}},
                      {"grant_battery": {"kind": "refusal_set", "phase": {"compare_to": "a"}, "items": [1]}}])
