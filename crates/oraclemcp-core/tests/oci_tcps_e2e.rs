@@ -12,6 +12,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -173,81 +174,37 @@ fn observe_tcps_connection(
     })
 }
 
-fn spawn_tcps_terminator_with_config(
-    config: Arc<ServerConfig>,
-) -> TerminatorHandle<TerminatorObservation> {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback TCPS terminator");
-    let port = listener.local_addr().expect("listener address").port();
-    let (tx, rx) = mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        let outcome = (|| -> Result<TerminatorObservation, String> {
-            let (sock, peer) = listener.accept().map_err(|e| format!("accept: {e}"))?;
-            observe_tcps_connection(sock, peer, config)
-        })();
-        let _ = tx.send(outcome);
-    });
-    (port, rx, handle)
-}
+/// Bounds only a broken terminator or a hung client. Every verdict is ordered
+/// by the client's done signal, never by this clock, so it never turns a slow
+/// runner into a pass or a failure.
+const TERMINATOR_BACKSTOP: Duration = Duration::from_secs(120);
 
-fn spawn_tcps_terminator_with_config_for(
-    config: Arc<ServerConfig>,
-    expected_connections: usize,
-) -> TerminatorHandle<Vec<TerminatorObservation>> {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback TCPS terminator");
-    let port = listener.local_addr().expect("listener address").port();
-    let (tx, rx) = mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        let outcome = (|| -> Result<Vec<TerminatorObservation>, String> {
-            let mut observations = Vec::with_capacity(expected_connections);
-            for _ in 0..expected_connections {
-                let (sock, peer) = listener.accept().map_err(|e| format!("accept: {e}"))?;
-                observations.push(observe_tcps_connection(sock, peer, Arc::clone(&config))?);
-            }
-            Ok(observations)
-        })();
-        let _ = tx.send(outcome);
-    });
-    (port, rx, handle)
-}
-
-fn spawn_tcps_terminator(material: SyntheticMaterial) -> TerminatorHandle<TerminatorObservation> {
-    spawn_tcps_terminator_with_config(server_config(&material))
-}
-
-fn spawn_tcps_terminator_for(
-    material: SyntheticMaterial,
-    expected_connections: usize,
-) -> TerminatorHandle<Vec<TerminatorObservation>> {
-    spawn_tcps_terminator_with_config_for(server_config(&material), expected_connections)
-}
-
-fn spawn_tcps_terminator_without_client_auth(
-    material: SyntheticMaterial,
-) -> TerminatorHandle<TerminatorObservation> {
-    spawn_tcps_terminator_with_config(server_config_without_client_auth(&material))
-}
-
-/// Observes one connection if the driver dials, and `None` if it never does.
-/// The verdict waits for `client_done`, sent (or dropped) once the client's
+/// Serves up to `max_connections` TLS connections and reports what it saw.
+///
+/// The verdict waits for `client_done`, sent (or dropped) once every client
 /// connect attempt has returned, never for a wall-clock window: a dial that
-/// completed before then is already in the accept queue for the final accept.
-/// `backstop` only turns a hung client into a failure, never into a pass.
-fn spawn_optional_tcps_terminator(
-    material: SyntheticMaterial,
+/// completed before then is already in the accept queue for the final accept,
+/// and a TLS dial cannot complete at all without being accepted here. So a
+/// client that never dialed this listener is reported promptly as fewer
+/// observations instead of an accept that blocks until a timeout. `backstop`
+/// only turns a hung client into a failure, never into a pass.
+fn spawn_tcps_terminator_until_done(
+    config: Arc<ServerConfig>,
+    max_connections: usize,
     client_done: mpsc::Receiver<()>,
     backstop: Duration,
-) -> TerminatorHandle<Option<TerminatorObservation>> {
+) -> TerminatorHandle<Vec<TerminatorObservation>> {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback TCPS terminator");
     listener
         .set_nonblocking(true)
         .expect("set listener nonblocking");
     let port = listener.local_addr().expect("listener address").port();
-    let config = server_config(&material);
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::spawn(move || {
-        let outcome = (|| -> Result<Option<TerminatorObservation>, String> {
+        let outcome = (|| -> Result<Vec<TerminatorObservation>, String> {
             let deadline = Instant::now() + backstop;
-            loop {
+            let mut observations = Vec::with_capacity(max_connections);
+            while observations.len() < max_connections {
                 let finished = !matches!(client_done.try_recv(), Err(mpsc::TryRecvError::Empty));
                 match listener.accept() {
                     Ok((sock, peer)) => {
@@ -255,13 +212,17 @@ fn spawn_optional_tcps_terminator(
                         // O_NONBLOCK; the TLS handshake needs blocking reads.
                         sock.set_nonblocking(false)
                             .map_err(|err| format!("set accepted socket blocking: {err}"))?;
-                        return observe_tcps_connection(sock, peer, config).map(Some);
+                        observations.push(observe_tcps_connection(
+                            sock,
+                            peer,
+                            Arc::clone(&config),
+                        )?);
                     }
                     Err(err) if err.kind() == ErrorKind::WouldBlock => {
                         // `finished` was read before this accept, so a dial
                         // made before the client returned has been seen.
                         if finished {
-                            return Ok(None);
+                            break;
                         }
                         if Instant::now() >= deadline {
                             return Err(format!("client gave no done signal within {backstop:?}"));
@@ -271,19 +232,73 @@ fn spawn_optional_tcps_terminator(
                     Err(err) => return Err(format!("accept: {err}")),
                 }
             }
+            Ok(observations)
         })();
         let _ = tx.send(outcome);
     });
     (port, rx, handle)
 }
 
+/// Receives the terminator's verdict. The terminator answers promptly once
+/// the client's done signal has been dropped; the outer bound only catches a
+/// terminator that is itself broken, so a hang still fails.
+fn terminator_verdict<T>(rx: &mpsc::Receiver<Result<T, String>>, label: &str) -> Result<T, String> {
+    rx.recv_timeout(TERMINATOR_BACKSTOP + Duration::from_secs(30))
+        .unwrap_or_else(|err| panic!("{label}: terminator gave no verdict: {err}"))
+}
+
+fn spawn_tcps_terminator_for(
+    material: SyntheticMaterial,
+    max_connections: usize,
+    client_done: mpsc::Receiver<()>,
+) -> TerminatorHandle<Vec<TerminatorObservation>> {
+    spawn_tcps_terminator_until_done(
+        server_config(&material),
+        max_connections,
+        client_done,
+        TERMINATOR_BACKSTOP,
+    )
+}
+
+fn spawn_tcps_terminator_without_client_auth(
+    material: SyntheticMaterial,
+    client_done: mpsc::Receiver<()>,
+) -> TerminatorHandle<Vec<TerminatorObservation>> {
+    spawn_tcps_terminator_until_done(
+        server_config_without_client_auth(&material),
+        1,
+        client_done,
+        TERMINATOR_BACKSTOP,
+    )
+}
+
+/// Exactly one observation, or a failure naming the missing dial.
+fn single_observation(
+    observations: Vec<TerminatorObservation>,
+    context: &str,
+) -> TerminatorObservation {
+    let count = observations.len();
+    let mut observations = observations.into_iter();
+    match (observations.next(), count) {
+        (Some(observed), 1) => observed,
+        _ => panic!("{context}: expected one TLS connection at this terminator, saw {count}"),
+    }
+}
+
+/// A lab directory no other test in this process can share. The clock alone is
+/// not unique: macOS reports `SystemTime` in whole microseconds, so tests that
+/// run the same setup on parallel threads could get one directory, and the
+/// last writer's tnsnames.ora (its port) and wallet would then send another
+/// test's driver to the wrong terminator.
 fn unique_lab_dir() -> PathBuf {
+    static NEXT_LAB: AtomicUsize = AtomicUsize::new(0);
+    let sequence = NEXT_LAB.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system time after epoch")
         .as_nanos();
     std::env::temp_dir().join(format!(
-        "oraclemcp-synthetic-tcps-{}-{nanos}",
+        "oraclemcp-synthetic-tcps-{}-{sequence}-{nanos}",
         std::process::id()
     ))
 }
@@ -488,7 +503,8 @@ fn run_with_cx<T>(f: impl Future<Output = T>) -> T {
 #[test]
 fn profile_wallet_and_iam_token_reach_local_tcps_terminator() {
     let material = synthetic_material();
-    let (port, rx, server) = spawn_tcps_terminator(material.clone());
+    let (client_done, done_rx) = mpsc::channel();
+    let (port, rx, server) = spawn_tcps_terminator_for(material.clone(), 1, done_rx);
     let lab_dir = unique_lab_dir();
     let (wallet, token_file) = write_lab_wallet(&lab_dir, port, &material);
     let profile = profile(&wallet, &token_file);
@@ -519,17 +535,17 @@ fn profile_wallet_and_iam_token_reach_local_tcps_terminator() {
             Err(err) => err,
         }
     });
+    // The connect attempt has returned: any dial it made is queued or served.
+    drop(client_done);
     let rendered = connect_err.to_string();
     assert!(
         !rendered.contains(TOKEN) && !rendered.contains(&wallet.display().to_string()),
         "connect error leaked secret material: {rendered}"
     );
 
-    let observed = rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("terminator reports observation")
-        .expect("terminator completed TLS");
+    let observed = terminator_verdict(&rx, "profile wallet IAM").expect("terminator completed TLS");
     server.join().expect("terminator thread joins");
+    let observed = single_observation(observed, &format!("connect error: {rendered}"));
     assert!(
         observed.peer_cert_count > 0,
         "mTLS terminator must verify a client certificate: {observed:?}"
@@ -547,7 +563,8 @@ fn profile_wallet_and_iam_token_reach_local_tcps_terminator() {
 #[test]
 fn token_exec_runs_once_per_physical_tcps_connect_attempt() {
     let material = synthetic_material();
-    let (port, rx, server) = spawn_tcps_terminator_for(material.clone(), 2);
+    let (client_done, done_rx) = mpsc::channel();
+    let (port, rx, server) = spawn_tcps_terminator_for(material.clone(), 2, done_rx);
     let lab_dir = unique_lab_dir();
     let (wallet, _token_file) = write_lab_wallet(&lab_dir, port, &material);
     let counter = lab_dir.join("token-exec-count.txt");
@@ -599,10 +616,9 @@ fn token_exec_runs_once_per_physical_tcps_connect_attempt() {
         );
     }
 
-    let observations = rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("terminator reports observations")
-        .expect("terminator completed TLS twice");
+    drop(client_done);
+    let observations =
+        terminator_verdict(&rx, "token_exec").expect("terminator completed TLS twice");
     server.join().expect("terminator thread joins");
     assert_eq!(observations.len(), 2);
     for observed in observations {
@@ -616,7 +632,8 @@ fn token_exec_runs_once_per_physical_tcps_connect_attempt() {
 fn b5_unknown_issuer_with_retry_count_20_fails_inside_fast_budget() {
     let client_material = synthetic_material();
     let server_material = synthetic_material();
-    let (port, rx, server) = spawn_tcps_terminator_without_client_auth(server_material);
+    let (client_done, done_rx) = mpsc::channel();
+    let (port, rx, server) = spawn_tcps_terminator_without_client_auth(server_material, done_rx);
     let lab_dir = unique_lab_dir();
     let retry_prefix = "    (RETRY_COUNT = 20)\n    (RETRY_DELAY = 1)\n    ";
     let (wallet, token_file) = write_lab_wallet_with_descriptor(
@@ -630,11 +647,16 @@ fn b5_unknown_issuer_with_retry_count_20_fails_inside_fast_budget() {
         wallet.as_path(),
         token_file.as_path(),
     );
+    drop(client_done);
     assert_child_passed("B5 UnknownIssuer timing", output);
 
-    let _ = rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("terminator saw the rejected TLS attempt");
+    match terminator_verdict(&rx, "B5 UnknownIssuer") {
+        Err(_) => {}
+        Ok(observations) => assert!(
+            !observations.is_empty(),
+            "terminator never saw the rejected TLS attempt"
+        ),
+    }
     server.join().expect("terminator thread joins");
 }
 
@@ -665,7 +687,9 @@ fn b5_unknown_issuer_child_probe() {
 fn b6_ssl_cert_file_public_root_reaches_local_tcps_terminator() {
     let client_material = synthetic_material();
     let server_material = synthetic_material();
-    let (port, rx, server) = spawn_tcps_terminator_without_client_auth(server_material.clone());
+    let (client_done, done_rx) = mpsc::channel();
+    let (port, rx, server) =
+        spawn_tcps_terminator_without_client_auth(server_material.clone(), done_rx);
     let lab_dir = unique_lab_dir();
     std::fs::create_dir_all(&lab_dir).expect("create synthetic TCPS lab");
     let public_root = lab_dir.join("synthetic-public-root.pem");
@@ -678,13 +702,13 @@ fn b6_ssl_cert_file_public_root_reaches_local_tcps_terminator() {
         token_file.as_path(),
         Some(("SSL_CERT_FILE", public_root.as_path())),
     );
+    drop(client_done);
     assert_child_passed("B6 SSL_CERT_FILE root override", output);
 
-    let observed = rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("terminator reports B6 observation")
-        .expect("B6 TLS terminator completed TLS");
+    let observed =
+        terminator_verdict(&rx, "B6 SSL_CERT_FILE").expect("B6 TLS terminator completed TLS");
     server.join().expect("terminator thread joins");
+    let observed = single_observation(observed, "B6 SSL_CERT_FILE");
     assert!(
         observed.post_tls_bytes > 0,
         "B6 SSL_CERT_FILE root override must allow TCPS before Oracle Net failure: {observed:?}"
@@ -712,7 +736,9 @@ fn b6_ssl_cert_file_child_probe() {
 fn b6_ssl_cert_dir_public_root_reaches_local_tcps_terminator() {
     let client_material = synthetic_material();
     let server_material = synthetic_material();
-    let (port, rx, server) = spawn_tcps_terminator_without_client_auth(server_material.clone());
+    let (client_done, done_rx) = mpsc::channel();
+    let (port, rx, server) =
+        spawn_tcps_terminator_without_client_auth(server_material.clone(), done_rx);
     let lab_dir = unique_lab_dir();
     let public_root_dir = lab_dir.join("synthetic-public-roots");
     std::fs::create_dir_all(&public_root_dir).expect("create synthetic public root directory");
@@ -729,13 +755,13 @@ fn b6_ssl_cert_dir_public_root_reaches_local_tcps_terminator() {
         token_file.as_path(),
         Some(("SSL_CERT_DIR", public_root_dir.as_path())),
     );
+    drop(client_done);
     assert_child_passed("B6 SSL_CERT_DIR root override", output);
 
-    let observed = rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("terminator reports B6 directory observation")
+    let observed = terminator_verdict(&rx, "B6 SSL_CERT_DIR")
         .expect("B6 directory TLS terminator completed TLS");
     server.join().expect("terminator thread joins");
+    let observed = single_observation(observed, "B6 SSL_CERT_DIR");
     assert!(
         observed.post_tls_bytes > 0,
         "B6 SSL_CERT_DIR root override must allow TCPS before Oracle Net failure: {observed:?}"
@@ -746,8 +772,7 @@ fn b6_ssl_cert_dir_public_root_reaches_local_tcps_terminator() {
 fn p2_4_wallet_profile_without_explicit_sni_reaches_local_tcps_terminator() {
     let material = synthetic_material();
     let (client_done, done_rx) = mpsc::channel();
-    let (port, rx, server) =
-        spawn_optional_tcps_terminator(material.clone(), done_rx, Duration::from_secs(120));
+    let (port, rx, server) = spawn_tcps_terminator_for(material.clone(), 1, done_rx);
     let lab_dir = unique_lab_dir();
     let (wallet, token_file) = write_lab_wallet(&lab_dir, port, &material);
     let profile = profile_with_sni(&wallet, &token_file, None);
@@ -773,13 +798,13 @@ fn p2_4_wallet_profile_without_explicit_sni_reaches_local_tcps_terminator() {
         !rendered.contains("use_sni=true cannot be honored"),
         "wallet-only profiles must not force an unsupported SNI failure: {rendered}"
     );
-    let observed = rx
-        .recv()
-        .expect("terminator reports whether the driver dialed")
-        .expect("terminator probe did not fail");
-    server.join().expect("terminator thread joins");
     let observed =
-        observed.expect("wallet-only profile should reach the local TCPS terminator after P2-4");
+        terminator_verdict(&rx, "P2-4 wallet-only").expect("terminator probe did not fail");
+    server.join().expect("terminator thread joins");
+    let observed = single_observation(
+        observed,
+        "wallet-only profile should reach the local TCPS terminator after P2-4",
+    );
     assert!(observed.peer_cert_count > 0, "{observed:?}");
     assert!(observed.post_tls_bytes > 0, "{observed:?}");
     assert_eq!(observed.server_name, None);
@@ -797,8 +822,12 @@ fn observe_conflicting_profile_sni(host: &str, profile_sni: bool) {
     );
     let material = synthetic_material();
     let (done, done_rx) = mpsc::channel();
-    let (port, rx, server) =
-        spawn_optional_tcps_terminator(material.clone(), done_rx, Duration::from_secs(30));
+    let (port, rx, server) = spawn_tcps_terminator_until_done(
+        server_config(&material),
+        1,
+        done_rx,
+        Duration::from_secs(30),
+    );
     let setting = if profile_sni {
         "(USE_SNI=OFF)"
     } else {
@@ -810,11 +839,10 @@ fn observe_conflicting_profile_sni(host: &str, profile_sni: bool) {
     let (wallet, token_file) = write_lab_wallet_with_descriptor(&unique_lab_dir(), &material, &tns);
     let error = connect_with_profile(&profile_with_sni(&wallet, &token_file, Some(profile_sni)));
     drop(done);
-    let observed = rx
-        .recv()
-        .unwrap()
-        .expect("TLS observation")
-        .unwrap_or_else(|| panic!("no ClientHello: {error}"));
+    let observed = single_observation(
+        terminator_verdict(&rx, "profile SNI").expect("TLS observation"),
+        &format!("no ClientHello: {error}"),
+    );
     server.join().unwrap();
     assert_eq!(observed.server_name.as_deref(), profile_sni.then_some(host));
     assert!(observed.peer_cert_count > 0 && observed.post_tls_bytes > 0);
