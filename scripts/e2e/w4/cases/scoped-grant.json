@@ -7,7 +7,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.T_GRANT_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.T_GRANT_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, LABEL VARCHAR2(40))"},
@@ -117,7 +117,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_ISU_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_ISU_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -168,7 +168,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_OOC_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_OOC_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -213,7 +213,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_SPC_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_SPC_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -260,7 +260,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_INS_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_INS_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -305,7 +305,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_MRG_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_MRG_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -350,7 +350,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_CPB_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_CPB_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -395,7 +395,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_TSW_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_TSW_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -446,7 +446,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_NFB_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_NFB_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -501,7 +501,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_DRP_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_DRP_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -554,7 +554,7 @@
     "profile_variant": "protected",
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_PRT_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_PRT_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -597,7 +597,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_UPW_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_UPW_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -655,7 +655,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_ROV_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_ROV_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -700,7 +700,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_PRL_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_PRL_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -752,7 +752,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_PPC_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_PPC_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -796,7 +796,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_TTL_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_TTL_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -840,7 +840,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_RCN_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_RCN_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -890,7 +890,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_CMT_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_CMT_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -948,7 +948,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_OAU_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_OAU_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -998,7 +998,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_BIG_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_BIG_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -1039,7 +1039,7 @@
     "profile_variant": "synthetic_owner_rw",
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_ATR_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_ATR_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -1077,7 +1077,7 @@
     "profile_variant": "synthetic_owner_rw",
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_BUT_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_BUT_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -1111,7 +1111,7 @@
     "profile_variant": "synthetic_owner_rw",
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_AST_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_AST_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -1150,7 +1150,7 @@
     "profile_variant": "synthetic_owner_rw",
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_CAS_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_CAS_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -1191,7 +1191,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_DRF_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_DRF_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -1243,7 +1243,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_CUR_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_CUR_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -1296,7 +1296,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_CTR_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_CTR_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -1357,7 +1357,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_MRP_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_MRO_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -1419,7 +1419,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_MRS_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_MRS_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},
@@ -1458,7 +1458,7 @@
     "audit_optional_prefix": {"record": {"tool": "scn_capability_probe", "decision": "ALLOWED", "outcome": "FAILED", "failure": {"error_class": "FLASHBACK_CAPABILITY_UNAVAILABLE"}}, "max_count": 1, "reason": "A cold owner session audits its missing FLASHBACK/SCN capability once, before its first count probe; a warm session reuses that cached denial and audits none. It is capability evidence, not an execution of the grant or the candidate statement."},
     "transports": ["stdio", "http"],
     "requires": [],
-    "setup_phase": "before_server",
+    "setup_phase": "before_call",
     "setup_ready_sql": "SELECT COUNT(*) FROM ${owner}.GO_MRD_${run_id}",
     "setup": [
       {"sql": "CREATE TABLE ${owner}.GO_MRD_${run_id} (ID NUMBER PRIMARY KEY, TENANT_ID NUMBER NOT NULL, STATUS VARCHAR2(20) NOT NULL, UPDATED_AT DATE)"},

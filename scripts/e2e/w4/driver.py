@@ -73,6 +73,8 @@ PROFILE_VARIANTS = {"masked", "synthetic_raw", "synthetic_owner", "synthetic_own
 POLICY_GRANT_CASES = {"w4_request_grant_policy_require_level_holds": "GO_PRL_",
                       "w4_request_grant_policy_and_grant_predicates_conjoined": "GO_PPC_",
                       "w4_request_grant_mr_rewrite_subset_of_p": "GO_MRS_"}
+# W13 grant cases whose ids lack the w4_request_grant_ prefix.
+W13_GRANT_CASES = {"w4_execute_read_only_visible_without_grant_refused"}
 # OAuth scope strings the synthetic HTTP issuer may narrow a single request to.
 OAUTH_STEP_SCOPES = {"oracle:read", "oracle:read oracle:write", "oracle:read oracle:ddl",
                      "oracle:read oracle:admin"}
@@ -939,10 +941,16 @@ def validate_case(case, filename):
     require("audit_zero_executions" not in case or type(case["audit_zero_executions"]) is bool,
             "audit_zero_executions must be boolean")
     if "setup_ready_sql" in case:
-        require(case.get("setup_phase") == "before_server"
-                and isinstance(case["setup_ready_sql"], str)
+        require(isinstance(case["setup_ready_sql"], str)
                 and case["setup_ready_sql"].lstrip().upper().startswith("SELECT "),
-                "setup_ready_sql needs a before_server case and a SELECT")
+                "setup_ready_sql needs a SELECT")
+    # A before_server setup exists for the whole lane run (and for every shard, since
+    # the lane applies them all before the server starts), so other cases' catalog
+    # reads (orient, search, describe) would see it. W13 grant fixtures live only
+    # for their own case: created just before it, dropped by its cleanup.
+    if case["case_id"].startswith("w4_request_grant_") or case["case_id"] in W13_GRANT_CASES:
+        require(case.get("setup_phase", "before_call") == "before_call",
+                "W13 grant fixtures must be created before_call so no other case sees them")
     for action in case["setup"]:
         require(isinstance(action, dict) and set(action) == {"sql"}
                 and isinstance(action["sql"], str) and action["sql"],
@@ -3582,6 +3590,10 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
             return aliases.run_proof(sys.modules[__name__], client, case, row, transport, lane, capabilities, connection, barriers, binary, audit_path, env, list_tools(client))
         if case.get("setup_phase", "before_call") == "before_call":
             apply_setup(connection, case["setup"])
+            if "setup_ready_sql" in case:
+                # A read-only transaction older than the new definitions fails with
+                # ORA-01466; wait until fresh sessions read them, as before_server does.
+                wait_for_setup_ready({"dsn": connection.dsn}, env["W4_DB_PASSWORD"], case["setup_ready_sql"])
         plsql.prepare_case(sys.modules[__name__], client, case, row, connection)
         input_value["arguments"] = case["call"]["arguments"]
         row["input_sha256"] = sha256(input_value)
@@ -6363,6 +6375,11 @@ def fixture_ddl_selftest():
     planted("drift_ddl_read_only_profile", lambda c: c.__setitem__("profile_variant", "masked"))
     planted("drift_ddl_empty", lambda c: c["steps"][0].__setitem__("fixture_ddl", []))
     planted("drift_ddl_extra_key", lambda c: c["steps"][0].__setitem__("deadline_seconds", 5))
+    # W13 fixtures must not outlive their case: a lane-wide before_server setup leaked the
+    # cascade FK into every orient case of the run (CI 47240117548).
+    planted("w13_fixture_before_server", lambda c: c.update(setup_phase="before_server"))
+    planted("w13_read_only_visible_before_server", lambda c: c.update(
+        case_id="w4_execute_read_only_visible_without_grant_refused", setup_phase="before_server"))
     print(compact({"selftest": "w13_fixture_ddl_step", "verdict": "pass"}))
 
 
