@@ -129,6 +129,67 @@ pub fn check_capability(
 /// hung/never-exiting plugin can never wedge the host thread.
 pub const DEFAULT_PLUGIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Upper bound on waiting for a containment unit whose remaining members cannot
+/// receive SIGKILL to drain. Only a genuinely surviving member ever spends it,
+/// and that case is still reported as a cleanup failure (fail closed).
+const CONTAINMENT_DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// Outcome of one SIGKILL sent to the plugin's containment unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnitSignal {
+    /// At least one live member received the signal.
+    Delivered,
+    /// The unit no longer exists: every member has exited and been reaped.
+    Absent,
+    /// The unit still exists but no member was eligible for the signal.
+    /// Darwin returns EPERM from killpg(2) while the group holds only exited
+    /// (zombie or exiting) members, which its signal traversal skips; Linux
+    /// signals zombies as a no-op and returns success. EPERM is also a genuine
+    /// denial, so this is resolved only by the unit disappearing.
+    NoEligibleMember,
+    /// Any other error: the unit's state is unknown.
+    Failed,
+}
+
+fn classify_unit_signal(result: std::io::Result<()>) -> UnitSignal {
+    let Err(error) = result else {
+        return UnitSignal::Delivered;
+    };
+    if containment_unit_is_absent(&error) {
+        return UnitSignal::Absent;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(rustix::io::Errno::PERM.raw_os_error()) {
+        return UnitSignal::NoEligibleMember;
+    }
+    UnitSignal::Failed
+}
+
+/// Applies `first` and, while the unit holds only ineligible members, resends
+/// SIGKILL until it is delivered or the unit is gone. Exited members of an
+/// already-reaped leader are orphans that the init process reaps without any
+/// action from the host, so the unit's disappearance is the event awaited; a
+/// member that is still alive but cannot be signalled keeps the unit present
+/// and is reported once `grace` has passed.
+fn settle_unit_signal(
+    first: UnitSignal,
+    mut resend: impl FnMut() -> UnitSignal,
+    grace: Duration,
+) -> Result<(), UnitSignal> {
+    let deadline = Instant::now() + grace;
+    let mut outcome = first;
+    loop {
+        match outcome {
+            UnitSignal::Delivered | UnitSignal::Absent => return Ok(()),
+            UnitSignal::NoEligibleMember if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+                outcome = resend();
+            }
+            other => return Err(other),
+        }
+    }
+}
+
 fn containment_unit_is_absent(error: &std::io::Error) -> bool {
     if matches!(
         error.kind(),
@@ -242,13 +303,19 @@ impl PluginProcessTree {
     }
 
     fn terminate_and_reap(&mut self) -> bool {
+        self.terminate_and_reap_within(CONTAINMENT_DRAIN_GRACE)
+    }
+
+    fn terminate_and_reap_within(&mut self, grace: Duration) -> bool {
         // `kill` targets the containment unit even after the direct child has
-        // exited. NotFound/InvalidInput means the already-empty unit is gone.
-        let kill_ok = match self.child.kill() {
-            Ok(()) => true,
-            Err(error) => containment_unit_is_absent(&error),
-        };
+        // exited. NotFound/InvalidInput/ESRCH means the already-empty unit is
+        // gone. The direct child is reaped before any further signal: an
+        // unreaped leader is a zombie only this process can remove, so waiting
+        // for the unit to drain first could never succeed.
+        let first = classify_unit_signal(self.child.kill());
         let wait_ok = self.child.inner().wait().is_ok();
+        let kill_ok =
+            settle_unit_signal(first, || classify_unit_signal(self.child.kill()), grace).is_ok();
         kill_ok && wait_ok
     }
 }
@@ -633,6 +700,151 @@ mod tests {
             serde_json::json!(false),
             "subprocess plugin inherited the parent environment"
         );
+    }
+
+    #[test]
+    fn unit_signal_classification_keeps_unknown_errors_fail_closed() {
+        assert_eq!(classify_unit_signal(Ok(())), UnitSignal::Delivered);
+        assert_eq!(
+            classify_unit_signal(Err(std::io::ErrorKind::NotFound.into())),
+            UnitSignal::Absent
+        );
+        #[cfg(unix)]
+        {
+            use rustix::io::Errno;
+            let raw = |errno: Errno| Err(std::io::Error::from_raw_os_error(errno.raw_os_error()));
+            assert_eq!(classify_unit_signal(raw(Errno::SRCH)), UnitSignal::Absent);
+            assert_eq!(
+                classify_unit_signal(raw(Errno::PERM)),
+                UnitSignal::NoEligibleMember
+            );
+            assert_eq!(classify_unit_signal(raw(Errno::ACCESS)), UnitSignal::Failed);
+        }
+    }
+
+    #[test]
+    fn unit_holding_only_exited_members_settles_when_it_disappears() {
+        // Darwin: the leader is reaped while an exited orphan still sits in the
+        // group, so killpg reports EPERM until init reaps it, then ESRCH.
+        let mut later = std::collections::VecDeque::from([
+            UnitSignal::NoEligibleMember,
+            UnitSignal::NoEligibleMember,
+            UnitSignal::Absent,
+        ]);
+        let mut resent = 0;
+        let outcome = settle_unit_signal(
+            UnitSignal::NoEligibleMember,
+            || {
+                resent += 1;
+                later
+                    .pop_front()
+                    .expect("settled before the script ran out")
+            },
+            Duration::from_secs(60),
+        );
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(resent, 3);
+    }
+
+    #[test]
+    fn unit_that_stays_unsignalable_is_reported_after_the_grace() {
+        // A live member that cannot be signalled keeps the unit present forever.
+        let grace = Duration::from_millis(50);
+        let started = Instant::now();
+        let outcome = settle_unit_signal(
+            UnitSignal::NoEligibleMember,
+            || UnitSignal::NoEligibleMember,
+            grace,
+        );
+        assert_eq!(outcome, Err(UnitSignal::NoEligibleMember));
+        assert!(started.elapsed() >= grace);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "grace is bounded"
+        );
+    }
+
+    #[test]
+    fn unknown_unit_signal_errors_fail_without_waiting() {
+        assert_eq!(
+            settle_unit_signal(
+                UnitSignal::Failed,
+                || panic!("an unknown failure must not be re-signalled"),
+                Duration::from_secs(60),
+            ),
+            Err(UnitSignal::Failed)
+        );
+        assert_eq!(
+            settle_unit_signal(
+                UnitSignal::NoEligibleMember,
+                || UnitSignal::Failed,
+                Duration::from_secs(60),
+            ),
+            Err(UnitSignal::Failed)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_after_the_leader_was_already_reaped_is_not_a_failure() {
+        // The environment-probe shape: the direct child exits on its own and is
+        // reaped by `wait_direct` before cleanup signals an empty unit.
+        for _ in 0..20 {
+            let mut tree =
+                PluginProcessTree::spawn(&sh_bin(), &["-c".to_owned(), "exit 0".to_owned()])
+                    .expect("spawn plugin tree");
+            let status = tree
+                .wait_direct(Duration::from_secs(30))
+                .expect("wait for direct child")
+                .expect("direct child exits");
+            assert!(status.success());
+            assert!(
+                tree.terminate_and_reap_within(Duration::from_secs(30)),
+                "an exited, already-reaped plugin tree is not a cleanup failure"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_after_the_leader_was_reaped_still_kills_a_surviving_grandchild() {
+        use rustix::process::{Pid, test_kill_process};
+
+        let mut tree = PluginProcessTree::spawn(
+            &sh_bin(),
+            &[
+                "-c".to_owned(),
+                "sleep 300 </dev/null >/dev/null 2>&1 & printf %s \"$!\"".to_owned(),
+            ],
+        )
+        .expect("spawn plugin tree");
+        let mut stdout = tree.take_stdout().expect("stdout pipe");
+        let status = tree
+            .wait_direct(Duration::from_secs(30))
+            .expect("wait for direct child")
+            .expect("direct child exits");
+        assert!(status.success());
+        let mut pid = String::new();
+        stdout
+            .read_to_string(&mut pid)
+            .expect("read grandchild pid");
+        let pid = Pid::from_raw(pid.trim().parse().expect("numeric pid")).expect("non-zero pid");
+        assert!(
+            test_kill_process(pid).is_ok(),
+            "precondition: the grandchild outlives its reaped parent"
+        );
+
+        assert!(tree.terminate_and_reap_within(Duration::from_secs(30)));
+
+        // SIGKILL was delivered; the orphan disappears once init reaps it.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while test_kill_process(pid).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "grandchild {pid:?} survived process-tree cleanup"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
