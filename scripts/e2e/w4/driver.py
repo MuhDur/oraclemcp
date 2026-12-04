@@ -6338,9 +6338,22 @@ def fixture_ddl_selftest():
         "CREATE TRIGGER ${owner}.GO_DRFT_${run_id} BEFORE UPDATE ON HR.EMPLOYEES FOR EACH ROW BEGIN "
         "UPDATE ${owner}.GO_DRF_${run_id} SET STATUS = 'X' WHERE 1 = 0 AND ' ON ${owner}.GO_DRF_${run_id} ' IS NULL; END;"))
     planted("drift_ddl_quoted_target", sql(ddl.replace("ON ${owner}.GO_DRF_${run_id}", 'ON "HR"."EMPLOYEES"')))
-    for good in (ddl.replace("FOR EACH ROW BEGIN", "FOR EACH ROW /* run-owned drift */ BEGIN"),
-                 "CREATE TRIGGER ${owner}.GO_DRFT_${run_id} AFTER UPDATE OF STATUS OR DELETE "
-                 "ON ${owner}.GO_DRF_${run_id} BEGIN NULL; -- ON HR.EMPLOYEES\nEND;"):
+    # Review of de806d72: the body may only assign constants to :NEW columns, and no comment may appear.
+    planted("drift_ddl_body_foreign_dml", sql(ddl.replace(
+        ":NEW.UPDATED_AT := SYSDATE;", "UPDATE HR.EMPLOYEES SET SALARY = 0;")))
+    planted("drift_ddl_body_dynamic_sql", sql(ddl.replace(
+        ":NEW.UPDATED_AT := SYSDATE;", "EXECUTE IMMEDIATE 'DROP TABLE X';")))
+    planted("drift_ddl_body_extra_statement", sql(ddl.replace(
+        ":NEW.UPDATED_AT := SYSDATE;", ":NEW.UPDATED_AT := SYSDATE; DELETE FROM ${owner}.GO_DRF_${run_id};")))
+    planted("drift_ddl_body_function_value", sql(ddl.replace(":= SYSDATE;", ":= HR.PKG.F(1);")))
+    planted("drift_ddl_comment_cr_line_end", sql(ddl.replace(
+        "FOR EACH ROW BEGIN", "FOR EACH ROW -- note\rBEGIN")))
+    planted("drift_ddl_block_comment", sql(ddl.replace("FOR EACH ROW BEGIN", "FOR EACH ROW /* x */ BEGIN")))
+    planted("drift_ddl_statement_trigger", sql(ddl.replace(" FOR EACH ROW", "")))
+    for good in ("CREATE TRIGGER ${owner}.GO_DRFT_${run_id} BEFORE UPDATE ON ${owner}.GO_DRF_${run_id} "
+                 "FOR EACH ROW BEGIN :NEW.UPDATED_AT := DATE '2030-01-01'; END;",
+                 "CREATE TRIGGER ${owner}.GO_DRFT_${run_id} BEFORE INSERT OR UPDATE ON ${owner}.GO_DRF_${run_id} "
+                 "FOR EACH ROW BEGIN :NEW.STATUS := 'DRIFT'; :NEW.TENANT_ID := 7; END;"):
         case = json.loads(json.dumps(base))
         case["steps"][0]["fixture_ddl"] = [{"sql": good}]
         validate_case(case, "selftest")
