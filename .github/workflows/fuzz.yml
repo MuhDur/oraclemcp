@@ -92,7 +92,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       # rust-cache hashes every installed toolchain into its key; drop the
@@ -104,12 +104,12 @@ jobs:
       # saved by one matrix entry per crate. ci.yml's fuzz-build restores the
       # same key, so this job's environment at this step must match it: keep
       # CARGO_BUILD_JOBS on the campaign step, not in the workflow env.
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           workspaces: crates/${{ matrix.crate }}/fuzz -> target
           shared-key: fuzz-${{ matrix.crate }}
           save-if: ${{ github.event_name == 'schedule' && (matrix.crate != 'oraclemcp-guard' || matrix.target == 'classify_fuzz') }}
-      - uses: taiki-e/install-action@07b4745e0c39a41822af610387492e3e53aa222b # v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
         with:
           tool: cargo-fuzz
       # The two guard targets are coverage-guided safety proofs, not a fixed
@@ -119,7 +119,7 @@ jobs:
       # newest prior corpus for the same target/shard on the next campaign.
       - name: Restore persistent guard fuzz corpus
         if: ${{ matrix.crate == 'oraclemcp-guard' }}
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: crates/${{ matrix.crate }}/fuzz/corpus/${{ matrix.target }}/shard-${{ matrix.shard }}
           key: fuzz-corpus-v1-${{ matrix.crate }}-${{ matrix.target }}-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -147,7 +147,7 @@ jobs:
           -artifact_prefix="artifacts/${{ matrix.target }}/shard-${{ matrix.shard }}/"
       - name: Persist expanded guard fuzz corpus
         if: ${{ success() && matrix.crate == 'oraclemcp-guard' && github.event_name == 'schedule' }}
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: crates/${{ matrix.crate }}/fuzz/corpus/${{ matrix.target }}/shard-${{ matrix.shard }}
           key: fuzz-corpus-v1-${{ matrix.crate }}-${{ matrix.target }}-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
