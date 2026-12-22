@@ -353,8 +353,11 @@
     "status": "not_applicable"
   },
   "locks": {
-    "reason": "truncated",
-    "status": "unavailable"
+    "status": "computed",
+    "value": {
+      "kind": "current_ddl_locks_and_access",
+      "locks": []
+    }
   },
   "reversibility": {
     "status": "computed",
