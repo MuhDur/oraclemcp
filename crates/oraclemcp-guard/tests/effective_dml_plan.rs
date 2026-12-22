@@ -139,6 +139,40 @@ fn refuses_functions_sequences_subqueries_relations_and_or() {
     }
 }
 
+/// Scoped grants do not ask the catalog which names are functions, because a plan
+/// has no place for one. A column always wins over a function of the same name.
+#[test]
+fn a_function_without_parentheses_has_no_place_in_a_plan() {
+    for sql in [
+        "UPDATE APP.ORDERS SET STATUS = fx WHERE ID = 1",
+        "UPDATE APP.ORDERS SET STATUS = -fx WHERE ID = 1",
+        "UPDATE APP.ORDERS SET STATUS = 'x' WHERE ID = fx",
+        "UPDATE APP.ORDERS SET STATUS = 'x' WHERE fx = 1",
+        "UPDATE APP.ORDERS SET STATUS = 'x' WHERE ID IN (1, fx)",
+        "UPDATE APP.ORDERS SET STATUS = 'x' WHERE ID BETWEEN 1 AND fx",
+        "UPDATE APP.ORDERS SET STATUS = 'x' WHERE fx IS NULL",
+        "UPDATE APP.ORDERS SET STATUS = 'x' WHERE CREATED_AT = DATE fx",
+        "DELETE FROM APP.ORDERS WHERE ID = app.fx",
+        "DELETE FROM APP.ORDERS WHERE ID = sysdate",
+    ] {
+        assert!(parse(sql, &[]).is_err(), "admitted: {sql}");
+    }
+    // Oracle reads `größe` as `GRÖßE`, which is not this column.
+    let mut columns = columns();
+    columns.insert(ColumnIdent::new("GRößE").unwrap());
+    let plan = |column: &str| {
+        DmlCallerStatementV1::parse(
+            &format!("DELETE FROM APP.ORDERS WHERE {column} = 1"),
+            target(),
+            "APP",
+            &columns,
+            &BindEnvelope::from_binds(&[7; 32], &[]),
+        )
+    };
+    assert_eq!(plan("größe").unwrap_err(), DmlPlanError::UnresolvedColumn);
+    plan("\"GRößE\"").unwrap();
+}
+
 #[test]
 fn grant_named_binds_keep_original_statement_and_occurrence_order() {
     let values = [CanonicalBind::String("new"), CanonicalBind::I64(101)];

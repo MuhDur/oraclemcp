@@ -1109,7 +1109,8 @@ fn object_ref_candidates(reference: &ObjectRef) -> Vec<String> {
                 // the engine's flattened multipart identity separators.
                 return Vec::new();
             }
-        } else if component.contains('"') {
+        } else if component.contains(['"', '(', '@']) {
+            // A quoted path, a method call or a remote routine.
             return Vec::new();
         }
     }
@@ -4997,6 +4998,17 @@ mod tests {
             Purity::ProvenReadOnly,
             "the exact bare identity remains resolvable"
         );
+        for other in [
+            "(object).LOOKUP",
+            "(t).LOOKUP",
+            "LOOKUP@LNK",
+            "\"APP\".\"LOOKUP\"",
+        ] {
+            assert!(
+                object_ref_candidates(&ObjectRef::new(None, other)).is_empty(),
+                "{other} is not the local routine LOOKUP"
+            );
+        }
     }
 
     #[test]

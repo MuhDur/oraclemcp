@@ -633,6 +633,8 @@ pub enum CatalogQueryId {
     HardParseOperator,
     /// User-defined SQL types referenced by columns of one exact table.
     HardParseColumnTypes,
+    /// Callable objects and unresolved synonyms among a JSON list of `[owner, name]`.
+    UnprovenNameRoutines,
     /// Bounded object listing with optional filters.
     ListObjects,
     /// Bounded object listing filtered by a bound list of object types.
@@ -853,7 +855,7 @@ pub enum ReadQueryProvenance {
 
 impl CatalogQueryId {
     /// Every query ID, used by exhaustive contract tests.
-    pub const ALL: [Self; 216] = [
+    pub const ALL: [Self; 217] = [
         Self::SessionContext,
         Self::SessionRoles,
         Self::PolicyObservationSessionContext,
@@ -935,6 +937,7 @@ impl CatalogQueryId {
         Self::HardParseRedactionPolicies,
         Self::HardParseOperator,
         Self::HardParseColumnTypes,
+        Self::UnprovenNameRoutines,
         Self::ListObjects,
         Self::ListObjectsByTypes,
         Self::ListObjectsPage,
@@ -1843,6 +1846,36 @@ impl CatalogQueryId {
                 "discover user-defined SQL types in a referenced table's columns",
                 InternalProof,
                 Diagnostic,
+            ),
+            Self::UnprovenNameRoutines => (
+                "SELECT owner, name, kind FROM (SELECT c.owner, c.name, CASE \
+                   WHEN c.db_link IS NOT NULL THEN 'REMOTE' \
+                   WHEN c.is_synonym = 1 AND EXISTS (SELECT 1 FROM SYS.all_synonyms n \
+                     WHERE n.owner = c.target_owner AND n.synonym_name = c.target_name) THEN 'SYNONYM' \
+                   WHEN c.is_synonym = 1 AND NOT EXISTS (SELECT 1 FROM SYS.all_objects o \
+                     WHERE o.owner = c.target_owner AND o.object_name = c.target_name) THEN 'SYNONYM' \
+                   ELSE (SELECT MAX(CASE WHEN o.object_type = 'FUNCTION' AND o.status = 'VALID' \
+                       AND EXISTS (SELECT 1 FROM SYS.all_arguments a WHERE a.owner = o.owner \
+                         AND a.object_name = o.object_name AND a.package_name IS NULL \
+                         AND a.data_level = 0 AND a.position > 0 AND a.defaulted = 'N') \
+                       THEN 'FUNCTION WITH ARGUMENTS' ELSE o.object_type END) FROM SYS.all_objects o \
+                     WHERE o.owner = c.target_owner AND o.object_name = c.target_name \
+                       AND o.object_type IN ('FUNCTION', 'PACKAGE', 'TYPE', 'OPERATOR')) END AS kind \
+                 FROM (WITH requested AS (SELECT j.owner, j.name FROM JSON_TABLE(:1, '$[*]' \
+                     COLUMNS (owner VARCHAR2(128) PATH '$[0]', name VARCHAR2(128) PATH '$[1]')) j) \
+                   SELECT r.owner, r.name, \
+                     NVL(r.owner, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')) AS target_owner, \
+                     r.name AS target_name, NULL AS db_link, 0 AS is_synonym FROM requested r \
+                   UNION ALL \
+                   SELECT r.owner, r.name, s.table_owner, s.table_name, s.db_link, 1 \
+                   FROM requested r JOIN SYS.all_synonyms s ON s.synonym_name = r.name \
+                     AND (s.owner = NVL(r.owner, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')) \
+                       OR (r.owner IS NULL AND s.owner = 'PUBLIC'))) c) \
+                 WHERE kind IS NOT NULL AND ROWNUM <= :2",
+                TI,
+                "find names in DML that Oracle would call without a routine proof",
+                InternalProof,
+                NameResolution,
             ),
             Self::ListObjects => (
                 "SELECT * FROM ( \

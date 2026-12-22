@@ -21,6 +21,7 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::action_envelope::{ActionEnvelopeV1, ActionKind, BindEnvelope, OracleBindType};
+use crate::classifier::ascii_fold_is_exact;
 use crate::resolver::{CatalogObjectKind, RawName, RawNamePart, SyntacticRole};
 use crate::scoped_grant::matcher::{ResolvedDmlTarget, match_statement};
 use crate::scoped_grant::rewrite::{GrantRewriteV1, build_rewrite};
@@ -379,11 +380,11 @@ impl DmlCallerStatementV1 {
     }
 }
 
-fn normalized_identifier(ident: &sqlparser::ast::Ident) -> String {
+fn normalized_identifier(ident: &sqlparser::ast::Ident) -> Option<String> {
     if ident.quote_style.is_some() {
-        ident.value.clone()
+        Some(ident.value.clone())
     } else {
-        ident.value.to_ascii_uppercase()
+        ascii_fold_is_exact(&ident.value).then(|| ident.value.to_ascii_uppercase())
     }
 }
 
@@ -392,7 +393,7 @@ fn name_parts(name: &ObjectName) -> Result<Vec<String>, DmlPlanError> {
         .iter()
         .map(|part| {
             part.as_ident()
-                .map(normalized_identifier)
+                .and_then(normalized_identifier)
                 .ok_or(DmlPlanError::TargetMismatch)
         })
         .collect()
@@ -465,7 +466,7 @@ fn resolve_object_column(
         return Err(DmlPlanError::UnresolvedColumn);
     };
     let ident = part.as_ident().ok_or(DmlPlanError::UnresolvedColumn)?;
-    let name = normalized_identifier(ident);
+    let name = normalized_identifier(ident).ok_or(DmlPlanError::UnresolvedColumn)?;
     columns
         .iter()
         .find(|column| column.as_str() == name)
@@ -480,7 +481,7 @@ fn resolve_expr_column(
     let Expr::Identifier(ident) = expr else {
         return Err(DmlPlanError::UnresolvedColumn);
     };
-    let name = normalized_identifier(ident);
+    let name = normalized_identifier(ident).ok_or(DmlPlanError::UnresolvedColumn)?;
     columns
         .iter()
         .find(|column| column.as_str() == name)

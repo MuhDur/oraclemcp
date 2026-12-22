@@ -13,8 +13,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ErrorEnvelope.statement_outcome` and `ErrorClass::SnapshotTooOld`, shifting
   the implicit discriminants of `ErrorClass` and `ReasonCategory`. The wire
   representation remains the explicit SCREAMING_SNAKE_CASE string.
-- `oraclemcp-guard` adds public fields `SemanticReadPlan.blocks` and
-  `StatementScope.merged_joins`, and adds private fields to public structs:
+- `oraclemcp-guard` adds public fields `SemanticReadPlan.blocks`,
+  `SemanticReadPlan.shadowed_calls` and `StatementScope.merged_joins`, and adds private fields to public structs:
   `ExecGrantStore.entries/counter`, `StepUpRegistry.challenges/counter`,
   `Classifier.config/oracle/statement_unknown_guarded`,
   `AllowOnceStore.entries/counter`, `SchemaPolicySet.per_schema`,
@@ -27,7 +27,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `GuardDecision.verdict_certificate/certificate_derivation`,
   `SchemaPolicy.mode/allow_dml/deny_ddl/deny_all/deny_patterns`, and
   `OperatorPureFunctionAllowlist.entries`.
-- `oraclemcp-db` adds private fields to public structs:
+- `oraclemcp-db` adds a variant to `ReadPlanProofError` and private fields to public
+  structs:
   `CqnQueryRegistration.registration_id/query_id`, `IamTokenSourceHandle.0`,
   `RedactedOracleConnectionInfo.0`, `RedactedOracleBinds.0`,
   `OfficialOracleConnection.options/actor/wire_limits/closed`,
@@ -112,6 +113,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   write that reaches a governed object under another name, or calls a function
   that reads it, is refused. So is an `UPDATE` or `DELETE` on a view while a rule
   selects a schema or object.
+- **A function name without parentheses is checked in `INSERT`, `UPDATE`, `DELETE`
+  and `MERGE` too.** Oracle calls such a function wherever the name is not a column,
+  so a dry run or a harmless-looking write could run code that writes and commits.
+  Every such name is now looked up in the database. If a function, type, operator or
+  synonym answers to it, the statement is refused and the message names it.
+- **Reads look up the built-in names that lose against your own function.** Oracle
+  runs a schema's own `VECTOR_DISTANCE` (before 23ai), `REGEXP_LIKE`, `REMAINDER`,
+  `SOME`, `MAXVALUE` or `MINVALUE`, and the function named inside `REF(x)` and
+  `VALUE(x)`. A read using such a name is refused if something of that name exists.
+- **A method of an object column is no longer taken for a harmless function of the
+  same name.** The method could run in a read.
 
 ### Fixed
 
@@ -132,12 +144,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An object attribute or JSON path in an inline view or `WITH` query
   (`t.addr.city`) needs an alias before the outer query can use it.
 
+- Writes that call a function over a database link are refused: its code cannot be
+  checked from here.
+
 ### Known limitations
 
 - `oracle_explain_plan` returns no rows and does not apply `sql_policy`. The
   triggers a write fires are not checked against it either.
-- Before Oracle 23ai, which introduced it, a schema's own function named
-  `vector_distance` is still taken for the built-in.
+- A trigger or package that selects a schema's own function named `MAXVALUE`,
+  `MINVALUE`, `SOME`, `NEW` or `USING` still runs it unchecked.
 
 ## [0.11.1] — 2026-12-22
 

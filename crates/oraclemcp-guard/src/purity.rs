@@ -204,7 +204,9 @@ fn derived_level(effects: &RoutineEffectsV1) -> OperatingLevel {
 pub struct ObjectRef {
     /// Owning schema, if qualified (`billing` in `billing.purge_old_rows`).
     pub schema: Option<String>,
-    /// The object / routine name.
+    /// The object / routine name. A path that is no plain name keeps its full
+    /// spelling here: `"a"."b"`, `a.b.c`, or `(object).c` for a method, which no
+    /// routine proof covers.
     pub name: String,
 }
 

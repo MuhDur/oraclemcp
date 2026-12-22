@@ -656,6 +656,8 @@ struct SemanticGuardState {
     /// reads remain available to the account.
     security_catalog_unreadable: Mutex<bool>,
     virtual_column_default: Mutex<Option<String>>,
+    /// What the catalog has for a call that looks built-in: its kind, or an error.
+    shadowing_kind: Mutex<Option<&'static str>>,
 }
 
 impl Default for SemanticGuardState {
@@ -672,6 +674,7 @@ impl Default for SemanticGuardState {
             fga_catalog_unreadable: Mutex::new(false),
             security_catalog_unreadable: Mutex::new(false),
             virtual_column_default: Mutex::new(None),
+            shadowing_kind: Mutex::new(None),
         }
     }
 }
@@ -888,6 +891,32 @@ impl OracleConnection for SemanticGuardMock {
                 .iter()
                 .map(|model| semantic_row(&[("MODEL_NAME", Some(model.as_str()))]))
                 .collect());
+        }
+        if sql == CatalogQueryId::UnprovenNameRoutines.spec().sql {
+            let asked: Vec<(Option<String>, String)> =
+                serde_json::from_str(string_bind(binds, 0).unwrap_or_default()).unwrap();
+            return match *self.state.shadowing_kind.lock().unwrap() {
+                None => Ok(Vec::new()),
+                Some("ERROR") => Err(DbError::ServerQuery("ORA-00942: no such table".into())),
+                // As many rows as were asked for, and none of them is the name.
+                Some("FULL") => {
+                    let OracleBind::I64(limit) = binds[1] else {
+                        panic!("the lookup binds its row limit");
+                    };
+                    let other = semantic_row(&[("NAME", Some("X")), ("KIND", Some("TYPE"))]);
+                    Ok(vec![other; limit as usize])
+                }
+                Some(kind) => Ok(asked
+                    .iter()
+                    .map(|(owner, name)| {
+                        semantic_row(&[
+                            ("OWNER", owner.as_deref()),
+                            ("NAME", Some(name)),
+                            ("KIND", Some(kind)),
+                        ])
+                    })
+                    .collect()),
+            };
         }
         if normalized.contains("from sys.all_objects") {
             let name = string_bind(binds, 1).unwrap_or_default();
@@ -1336,209 +1365,6 @@ fn served_read_gate_executes_only_exact_plain_table_columns() {
         )
         .expect("exact table column is proven read-only");
     assert_eq!(state.caller_queries.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn semantic_text_search_requires_both_capabilities_before_a_read_can_escape() {
-    let (dispatcher, state) = semantic_dispatcher();
-    let response = dispatcher
-        .dispatch(
-            "oracle_semantic_search",
-            json!({
-                "over": {"table": "ORDERS", "column": "EMBEDDING"},
-                "query_text": "synthetic local embedding request",
-                "k": 1,
-            }),
-        )
-        .expect("exactly one compatible local ONNX model admits the generated read");
-    assert_eq!(response["metric"], json!("COSINE"));
-    assert_eq!(response["k"], json!(1));
-    assert_eq!(state.caller_queries.load(Ordering::SeqCst), 1);
-
-    state
-        .compatible
-        .lock()
-        .expect("semantic capability lock")
-        .replace("21.0.0.0.0".to_owned());
-    let refusal = dispatcher
-        .dispatch(
-            "oracle_semantic_search",
-            json!({
-                "over": {"table": "ORDERS", "column": "EMBEDDING"},
-                "query_text": "must not silently fall back",
-            }),
-        )
-        .expect_err("pre-23.4 COMPATIBLE refuses text embedding before the read");
-    assert_eq!(refusal.error_class, ErrorClass::RuntimeStateRequired);
-    assert_eq!(
-        refusal
-            .structured_reason
-            .as_ref()
-            .and_then(|reason| reason.offending_construct.as_deref()),
-        Some("requires_23ai")
-    );
-    assert_eq!(
-        state.caller_queries.load(Ordering::SeqCst),
-        1,
-        "the capability refusal never executes a caller-visible query"
-    );
-}
-
-#[test]
-fn semantic_vector_uses_served_connection_version_when_compatible_catalog_is_unavailable() {
-    let (dispatcher, state) = semantic_dispatcher();
-    *state
-        .compatible_query_unavailable
-        .lock()
-        .expect("semantic capability error lock") = true;
-
-    let response = dispatcher
-        .dispatch(
-            "oracle_semantic_search",
-            json!({
-                "over": {"table": "ORDERS", "column": "EMBEDDING"},
-                "query_vector": [1.0, 0.0, 0.0],
-                "k": 1,
-            }),
-        )
-        .expect(
-            "a live 23ai connection version proves native VECTOR when v$parameter is unavailable",
-        );
-    assert_eq!(response["rows"][0]["ID"], json!("1"));
-    assert_eq!(state.caller_queries.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn raw_query_cannot_claim_the_local_embedding_exception() {
-    let (dispatcher, state) = semantic_dispatcher();
-    let error = dispatcher
-        .dispatch(
-            "oracle_query",
-            json!({
-                "sql": "SELECT t.id FROM app.orders t ORDER BY VECTOR_DISTANCE(t.embedding, VECTOR_EMBEDDING(LOCAL_ONNX_MODEL USING :1), COSINE) FETCH FIRST :2 ROWS ONLY",
-                "binds": ["caller supplied text", 1],
-            }),
-        )
-        .expect_err("raw oracle_query must not inherit the local-model proof");
-    assert_eq!(error.error_class, ErrorClass::OperatingLevelTooLow);
-    assert_eq!(
-        state.caller_queries.load(Ordering::SeqCst),
-        0,
-        "the unproven raw embedding expression never reaches Oracle"
-    );
-}
-
-#[test]
-fn semantic_hybrid_filter_is_bound_proven_and_cannot_widen() {
-    let (dispatcher, state) = semantic_dispatcher();
-    let response = dispatcher
-        .dispatch(
-            "oracle_semantic_search",
-            json!({
-                "over": {"table": "ORDERS", "column": "EMBEDDING"},
-                "query_vector": [1.0, 0.0, 0.0],
-                "k": 1,
-                "filter": {"column": "LABEL", "value": "nearest"},
-            }),
-        )
-        .expect("the server-owned equality predicate is a proven read");
-    assert_eq!(response["rows"][0]["ID"], json!("1"));
-    assert_eq!(state.caller_queries.load(Ordering::SeqCst), 1);
-    let caller_sql = state
-        .caller_sql
-        .lock()
-        .expect("caller SQL lock")
-        .last()
-        .cloned()
-        .expect("the proven query reaches the mock once");
-    assert!(
-        caller_sql.contains("tool=oracle_semantic_search")
-            && caller_sql.contains(
-                "SELECT t.* FROM APP.ORDERS t WHERE t.LABEL = :1 ORDER BY \
-                 VECTOR_DISTANCE(t.EMBEDDING, :2, COSINE) FETCH FIRST 1 ROWS ONLY"
-            ),
-        "the generated predicate has no caller SQL fragment: {caller_sql}"
-    );
-    assert_eq!(
-        state
-            .caller_binds
-            .lock()
-            .expect("caller bind lock")
-            .last()
-            .cloned(),
-        Some(vec![
-            OracleBind::String("nearest".to_owned()),
-            OracleBind::String("[1,0,0]".to_owned()),
-        ]),
-        "the filter scalar remains a positional bind"
-    );
-
-    for filter in [
-        json!("label = 'nearest' OR 1 = 1"),
-        json!({"column": "LABEL", "value": "nearest", "or": "1=1"}),
-        json!({"column": "LABEL OR 1=1", "value": "nearest"}),
-    ] {
-        let error = dispatcher
-            .dispatch(
-                "oracle_semantic_search",
-                json!({
-                    "over": {"table": "ORDERS", "column": "EMBEDDING"},
-                    "query_vector": [1.0, 0.0, 0.0],
-                    "filter": filter,
-                }),
-            )
-            .expect_err("unproven or widening predicate must refuse");
-        assert_eq!(error.error_class, ErrorClass::InvalidArguments, "{error:?}");
-    }
-    assert_eq!(
-        state.caller_queries.load(Ordering::SeqCst),
-        1,
-        "refused hybrid predicates never reach Oracle"
-    );
-
-    let (masked_dispatcher, masked_state) = semantic_dispatcher();
-    let masked_dispatcher = masked_dispatcher
-        .with_result_masking_policy(Some(ResultMaskingPolicy::new(Vec::new(), true)));
-    let error = masked_dispatcher
-        .dispatch(
-            "oracle_semantic_search",
-            json!({
-                "over": {"table": "ORDERS", "column": "EMBEDDING"},
-                "query_vector": [1.0, 0.0, 0.0],
-                "filter": {"column": "LABEL", "value": "nearest"},
-            }),
-        )
-        .expect_err("a masked filter column would leak row presence");
-    assert_eq!(error.error_class, ErrorClass::PolicyDenied);
-    assert_eq!(
-        masked_state.caller_queries.load(Ordering::SeqCst),
-        0,
-        "the egress-policy refusal occurs before a hybrid read"
-    );
-}
-
-#[test]
-fn semantic_text_search_refuses_an_absent_or_ambiguous_local_model() {
-    let (dispatcher, state) = semantic_dispatcher();
-    *state.embedding_models.lock().expect("semantic model lock") = Vec::new();
-    let refusal = dispatcher
-        .dispatch(
-            "oracle_semantic_search",
-            json!({
-                "over": {"table": "ORDERS", "column": "EMBEDDING"},
-                "query_text": "must not use a client-side model",
-            }),
-        )
-        .expect_err("no local ONNX model refuses text embedding");
-    assert_eq!(refusal.error_class, ErrorClass::RuntimeStateRequired);
-    assert_eq!(
-        refusal
-            .structured_reason
-            .as_ref()
-            .and_then(|reason| reason.offending_construct.as_deref()),
-        Some("no_in_db_model")
-    );
-    assert_eq!(state.caller_queries.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -13889,6 +13715,7 @@ mod audit_wiring;
 
 mod write_authorization;
 
+mod dml_name_lookup;
 mod fga_evidence_r36;
 mod patch_source_owner;
 mod read_path_registry;
@@ -13896,6 +13723,7 @@ mod read_path_registry;
 #[path = "tests/action_envelope.rs"]
 mod action_envelope;
 mod request_grant;
+mod semantic_search;
 
 /// Build a dispatcher whose active `dev` profile carries an explicit Oracle
 /// Diagnostics Pack license attestation, so the AWR-backed historical

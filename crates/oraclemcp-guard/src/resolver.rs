@@ -6,6 +6,8 @@
 
 use std::collections::BTreeSet;
 
+use crate::classifier::UnprovenName;
+
 /// How an identifier component appeared in the SQL source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QuoteSemantics {
@@ -164,6 +166,9 @@ pub struct SemanticReadPlan {
     pub statement_scope: StatementScope,
     /// Every lexical query scope, including CTE definitions and subqueries.
     pub blocks: Vec<QueryBlock>,
+    /// Names that look built-in or like a column, but that Oracle takes for a routine
+    /// if there is one. The caller asks the catalog.
+    pub shadowed_calls: Vec<UnprovenName>,
 }
 
 impl SemanticReadPlan {

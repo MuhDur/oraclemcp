@@ -49,7 +49,7 @@ check_max_file_size_ratchet() {
   local global_limit=15829
   local path line_count
   declare -A path_limits=(
-    [crates/oraclemcp/src/dispatch/tests.rs]=15605
+    [crates/oraclemcp/src/dispatch/tests.rs]=15427
     [crates/oraclemcp/src/dispatch/mod.rs]=15152
     [web/src/app/App.tsx]=9253
     [crates/oraclemcp-db/src/connection.rs]=8812

@@ -9690,6 +9690,15 @@ fn sandbox_not_applicable(
     })
 }
 
+fn unproven_routine_not_previewed(decision: &GuardDecision, refusal: ErrorEnvelope) -> Value {
+    let mut refused = sandbox_not_applicable(
+        decision,
+        oraclemcp_guard::NotApplicableReason::UntrustedTriggers,
+    );
+    refused["reason"] = json!(refusal.message);
+    refused
+}
+
 async fn preview_dml_inner(
     ctx: DbToolCtx<'_>,
     args: PreviewDmlArgs,
@@ -9773,11 +9782,8 @@ async fn preview_dml_inner(
         .profile_classifier
         .prepare(cx, conn, ctx.catalog_cache, &args.sql)
         .await;
-    if proof.require_readonly_routine_closures(&args.sql).is_err() {
-        return Ok(sandbox_not_applicable(
-            &decision,
-            oraclemcp_guard::NotApplicableReason::UntrustedTriggers,
-        ));
+    if let Err(error) = proof.require_readonly_routine_closures(&args.sql) {
+        return Ok(unproven_routine_not_previewed(&decision, error));
     }
     let base = proof.precheck.classify(&args.sql);
     let policy = apply_sql_policy(
@@ -9818,6 +9824,13 @@ async fn preview_dml_inner(
         .ensure_dml_target_seen(cx, conn, ctx.catalog_cache, &args.sql)
         .await?;
     policy_scope.ensure_routine_reads_seen(&proof)?;
+    match served_classifier::require_no_unproven_routine(cx, conn, ctx.quarantine, &args.sql).await
+    {
+        Err(error) if error.error_class == ErrorClass::ForbiddenStatement => {
+            return Ok(unproven_routine_not_previewed(&decision, error));
+        }
+        checked => checked?,
+    }
     let requested_sql = args.sql.clone();
     let mut args = args;
     if let Some(sql) = policy.effective_sql.as_ref() {
@@ -10410,6 +10423,7 @@ async fn execute_sql_inner(
         .ensure_routine_reads_seen(&proof)
         .map_err(write_not_started)?;
     validate_execute_intent(&args, &decision, statement_level, ctx.checkpoints)?;
+    served_classifier::require_no_unproven_routine(cx, conn, ctx.quarantine, &args.sql).await?;
 
     // D2: CREATE EDITION has a database-enforced one-child constraint
     // (ORA-38807). This preflight follows classification, policy composition,
@@ -13297,6 +13311,15 @@ async fn preview_sql(
         Some(level) => session.evaluate(Some(level)),
         None => decision.gate(session),
     };
+    if matches!(gate, LevelDecision::Allow) {
+        served_classifier::require_no_unproven_routine(
+            fact_context.cx,
+            fact_context.conn,
+            fact_context.quarantine,
+            sql,
+        )
+        .await?;
+    }
     let (gate_decision, blocked_reason, step_up_target) = match gate {
         LevelDecision::Allow => ("allow", Value::Null, Value::Null),
         LevelDecision::RequireStepUp { target } => ("require_step_up", Value::Null, json!(target)),

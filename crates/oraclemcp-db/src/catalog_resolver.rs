@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use asupersync::Cx;
 use oraclemcp_error::{ErrorClass, ErrorEnvelope, ReasonCategory, StructuredReason};
+use oraclemcp_guard::classifier::{UnprovenForm, UnprovenName, ascii_fold_is_exact};
 use oraclemcp_guard::mutation_closure::{MutationSecurityCatalog, MutationSecurityCatalogFailure};
 use oraclemcp_guard::{
     CatalogObjectKind, CatalogResolver, ObjectRef, Purity, QueryBlock, QueryBlockKind,
@@ -977,6 +978,9 @@ async fn trusted_view_source_is_proven(
     let Ok(plan) = semantic_read_plan_checked(&source) else {
         return Ok(false);
     };
+    if trusted_view_calls_shadowed(cx, conn, &binds, &plan.shadowed_calls).await? {
+        return Ok(false);
+    }
     let mut next_path = policy.context.view_path.to_vec();
     next_path.push(identity);
     let next_context = TrustedViewProofContext {
@@ -1031,6 +1035,34 @@ async fn trusted_view_source_is_proven(
         dependency_hash: view_dependencies_hash(dependencies),
         basis: ViewProofBasis::TrustedSource,
     }))
+}
+
+/// Whether a view can call a routine where its text looks like a built-in. The
+/// owner's routines need not be visible to this user, but the dependencies are.
+async fn trusted_view_calls_shadowed(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    view: &[OracleBind; 2],
+    calls: &[UnprovenName],
+) -> Result<bool, DbError> {
+    if calls.is_empty() {
+        return Ok(false);
+    }
+    let [owner, name] = view.clone();
+    let limit = OracleBind::from((MAX_DICTIONARY_VIEW_DEPENDENCIES + 1) as i64);
+    let query = CatalogQueryId::DictionaryViewDependencies;
+    let rows = run_catalog_query(cx, conn, query, &[owner, name, limit]).await?;
+    // Every view depends on something, so no row is no answer.
+    Ok(rows.is_empty()
+        || rows.len() > MAX_DICTIONARY_VIEW_DEPENDENCIES
+        || rows.iter().any(|row| {
+            !matches!(row.text("REFERENCED_TYPE"), Some("TABLE" | "VIEW"))
+                && row.text("REFERENCED_NAME").is_none_or(|name| {
+                    calls
+                        .iter()
+                        .any(|call| call.parts.iter().any(|part| part == name))
+                })
+        }))
 }
 
 fn trusted_view_text_vc_is_unavailable(error: &DbError) -> bool {
@@ -1946,6 +1978,8 @@ pub enum ReadPlanProofError {
     MissingColumn(RawName),
     /// A structural or effect dependency remains unproven.
     Unproven(&'static str),
+    /// What looks like a built-in or a column calls a routine of this name.
+    ShadowedBuiltin(String),
     /// An enabled FGA handler can execute autonomously on this read.
     FgaHandlerAutonomous,
     /// FGA catalog evidence did not establish absence of user code.
@@ -2455,6 +2489,23 @@ async fn prove_semantic_read_plan_inner(
             return Err(ReadPlanProofError::MissingColumn(name.clone()));
         }
     }
+    // The names in a view are those of its owner, see `trusted_view_calls_shadowed`.
+    if trusted_view_context.view_depth == 0 {
+        match find_unproven_routine(cx, conn, &plan.shadowed_calls)
+            .await
+            .map_err(ReadPlanProofError::Database)?
+        {
+            UnprovenNameLookup::NoRoutine => {}
+            UnprovenNameLookup::Routine(name) => {
+                return Err(ReadPlanProofError::ShadowedBuiltin(name.parts.join(".")));
+            }
+            UnprovenNameLookup::TooMany => {
+                return Err(ReadPlanProofError::Unproven(
+                    "the lookup of functions named like a built-in was truncated",
+                ));
+            }
+        }
+    }
     let by_identity = relations
         .iter()
         .map(|object| (ReadObjectIdentity::from(object), Purity::ProvenReadOnly))
@@ -2542,29 +2593,21 @@ impl OracleCatalogResolver {
                     .await?
             }
             (None, Some(first)) => {
-                let standalone = lookup
+                let first = first.text.as_str();
+                let (owner, package) = if lookup.names_a_schema(first).await? {
+                    (first, None)
+                } else {
+                    (current, Some(first))
+                };
+                lookup
                     .exact_routine(
-                        first.text.as_str(),
-                        None,
+                        owner,
+                        package,
                         candidate.member.text.as_str(),
-                        false,
+                        package.is_some(),
                         arguments,
                     )
-                    .await?;
-                let packaged = lookup
-                    .exact_routine(
-                        current,
-                        Some(first.text.as_str()),
-                        candidate.member.text.as_str(),
-                        true,
-                        arguments,
-                    )
-                    .await?;
-                match (standalone, packaged) {
-                    (Some(_), Some(_)) => None,
-                    (Some(one), None) | (None, Some(one)) => Some(one),
-                    (None, None) => None,
-                }
+                    .await?
             }
             (None, None) => {
                 lookup
@@ -2728,6 +2771,115 @@ impl OracleCatalogResolver {
             object.replace('"', "\"\"")
         )))
     }
+}
+
+/// What the catalog says about the names in DML that have no routine proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnprovenNameLookup {
+    /// No name can be a routine of this session.
+    NoRoutine,
+    /// Oracle would call this name, unless it is a column.
+    Routine(UnprovenName),
+    /// There are more names than the bounded lookup covers.
+    TooMany,
+}
+
+/// A VARCHAR2 bind holds this many bytes on every supported release.
+const MAX_NAME_LIST_BYTES: usize = 4_000;
+const MAX_NAME_LISTS: usize = 4;
+const UNPROVEN_NAME_ROW_LIMIT: usize = 257;
+
+/// The catalog entries that would make `name` a routine: owner (`None` is the
+/// current schema or PUBLIC), name and object types.
+fn routine_lookups(name: &UnprovenName) -> Vec<(Option<&str>, &str, &'static [&'static str])> {
+    match name.parts.as_slice() {
+        [] => Vec::new(),
+        [routine] if name.form == UnprovenForm::Call => {
+            let callable = &["FUNCTION", "FUNCTION WITH ARGUMENTS", "OPERATOR", "TYPE"];
+            vec![(None, routine, callable)]
+        }
+        // Without parentheses a function with a mandatory parameter is an error.
+        [routine] => vec![(None, routine, &["FUNCTION"])],
+        [first, second, rest @ ..] => {
+            let member: &[&str] = if rest.is_empty() {
+                &["FUNCTION"]
+            } else {
+                &["FUNCTION", "PACKAGE"]
+            };
+            let mut lookups = vec![(Some(first.as_str()), second.as_str(), member)];
+            if !name.is_relation_column {
+                lookups.push((None, first, &["PACKAGE"]));
+            }
+            lookups
+        }
+    }
+}
+
+/// Find a name that Oracle would call as a routine. One query covers all names
+/// of an ordinary statement; long lists take up to `MAX_NAME_LISTS`.
+pub async fn find_unproven_routine(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    names: &[UnprovenName],
+) -> Result<UnprovenNameLookup, DbError> {
+    // The catalog has nothing to add, or is that of the other database.
+    if let Some(certain) = names
+        .iter()
+        .find(|name| !matches!(name.form, UnprovenForm::Value | UnprovenForm::Call))
+    {
+        return Ok(UnprovenNameLookup::Routine(certain.clone()));
+    }
+    let wanted: BTreeSet<_> = names
+        .iter()
+        .flat_map(routine_lookups)
+        .map(|(owner, name, _)| (owner, name))
+        .collect();
+    let mut lists: Vec<String> = Vec::new();
+    for entry in wanted {
+        let entry = serde_json::json!([entry.0, entry.1]).to_string();
+        match lists.last_mut() {
+            // The comma and the brackets around the list.
+            Some(list) if list.len() + entry.len() + 3 <= MAX_NAME_LIST_BYTES => {
+                list.push(',');
+                list.push_str(&entry);
+            }
+            _ => lists.push(entry),
+        }
+    }
+    if lists.len() > MAX_NAME_LISTS {
+        return Ok(UnprovenNameLookup::TooMany);
+    }
+    for list in lists {
+        let rows = run_catalog_query(
+            cx,
+            conn,
+            CatalogQueryId::UnprovenNameRoutines,
+            &[
+                format!("[{list}]").into(),
+                (UNPROVEN_NAME_ROW_LIMIT as i64).into(),
+            ],
+        )
+        .await?;
+        let is_routine = |name: &&UnprovenName| {
+            routine_lookups(name).iter().any(|(owner, object, types)| {
+                rows.iter().any(|row| {
+                    row.text("OWNER") == *owner
+                        && row.text("NAME") == Some(object)
+                        // The target of some synonyms is remote, a synonym or not visible.
+                        && row.text("KIND").is_none_or(|kind| {
+                            types.contains(&kind) || matches!(kind, "SYNONYM" | "REMOTE")
+                        })
+                })
+            })
+        };
+        if let Some(name) = names.iter().find(is_routine) {
+            return Ok(UnprovenNameLookup::Routine(name.clone()));
+        }
+        if rows.len() >= UNPROVEN_NAME_ROW_LIMIT {
+            return Ok(UnprovenNameLookup::TooMany);
+        }
+    }
+    Ok(UnprovenNameLookup::NoRoutine)
 }
 
 impl CatalogResolver for OracleCatalogResolver {
@@ -3207,6 +3359,37 @@ struct DictionaryLookup<'a> {
 }
 
 impl DictionaryLookup<'_> {
+    /// Whether Oracle takes `name` in `name.routine(…)` for a schema. A package,
+    /// a type or a synonym of the current schema comes first, whether or not it
+    /// has that routine; a table or sequence does not count.
+    async fn names_a_schema(&self, name: &str) -> Result<bool, DbError> {
+        let current = self.context.current_schema.as_str();
+        let facts = self.object_rows(current, name).await?;
+        if facts.incomplete || !facts.objects.is_empty() {
+            return Ok(!facts.incomplete
+                && facts.objects.iter().all(|object| {
+                    matches!(
+                        object.kind,
+                        CatalogObjectKind::Table
+                            | CatalogObjectKind::View
+                            | CatalogObjectKind::MaterializedView
+                            | CatalogObjectKind::Sequence
+                    )
+                }));
+        }
+        for owner in [current, "PUBLIC"] {
+            let binds = [owner.into(), name.into(), 2_i64.into()];
+            // Any row counts, also an invalid synonym: Oracle compiles it on use.
+            if !run_catalog_query(self.cx, self.conn, CatalogQueryId::Synonyms, &binds)
+                .await?
+                .is_empty()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     async fn exact_routine(
         &self,
         owner: &str,
@@ -4320,6 +4503,8 @@ fn normalize_parts(parts: &[RawNamePart]) -> Option<Vec<String>> {
                 return None;
             }
             Some(match part.quoting {
+                // Another spelling can be a column while Oracle calls a function.
+                QuoteSemantics::Unquoted if !ascii_fold_is_exact(&part.text) => return None,
                 QuoteSemantics::Unquoted => part.text.to_ascii_uppercase(),
                 QuoteSemantics::Quoted => part.text.clone(),
             })
@@ -4755,6 +4940,255 @@ mod tests {
             ..textual.clone()
         };
         assert!(!routine_arguments_match(&[&textual, &nested], &named));
+    }
+
+    #[test]
+    fn unproven_names_match_only_the_catalog_entries_oracle_would_call() {
+        run_with_cx(|cx| async move {
+            let names = |sql: &str| oraclemcp_guard::classifier::dml_unproven_names(sql).unwrap();
+            let entry = |owner: Option<&str>, name: &str, kind: &str| {
+                row(&[("OWNER", owner), ("NAME", Some(name)), ("KIND", Some(kind))])
+            };
+            for (value, found, is_routine) in [
+                ("fx", entry(None, "FX", "FUNCTION"), true),
+                ("fx", entry(None, "FX", "SYNONYM"), true),
+                ("fx", entry(None, "FX", "REMOTE"), true),
+                // A package alone is no value, and another owner's function is not visible.
+                ("fx", entry(None, "FX", "PACKAGE"), false),
+                ("fx", entry(Some("APP"), "FX", "FUNCTION"), false),
+                ("\"fx\"", entry(None, "FX", "FUNCTION"), false),
+                ("\"fx\"", entry(None, "fx", "FUNCTION"), true),
+                ("fx", entry(None, "FX", "TYPE"), false),
+                ("fx", entry(None, "FX", "OPERATOR"), false),
+                (
+                    "substring('1', '1')",
+                    entry(None, "SUBSTRING", "FUNCTION"),
+                    true,
+                ),
+                (
+                    "substring('1', '1')",
+                    entry(None, "SUBSTRING", "TYPE"),
+                    true,
+                ),
+                (
+                    "substring('1', '1')",
+                    entry(None, "SUBSTRING", "OPERATOR"),
+                    true,
+                ),
+                (
+                    "substring('1', '1')",
+                    entry(None, "SUBSTRING", "SYNONYM"),
+                    true,
+                ),
+                (
+                    "substring('1', '1')",
+                    entry(None, "SUBSTRING", "PACKAGE"),
+                    false,
+                ),
+                ("app.fx", entry(Some("APP"), "FX", "FUNCTION"), true),
+                ("app.fx", entry(None, "APP", "PACKAGE"), true),
+                ("app.fx", entry(None, "APP", "REMOTE"), true),
+                ("app.fx", entry(None, "APP", "FUNCTION"), false),
+                ("app.fx", entry(Some("APP"), "FX", "PACKAGE"), false),
+                ("app.pkg.fx", entry(Some("APP"), "PKG", "PACKAGE"), true),
+                ("app.pkg.fx", entry(None, "APP", "PACKAGE"), true),
+                ("app.pkg.fx", entry(None, "PKG", "PACKAGE"), false),
+                // TA is the table of the statement, whatever its synonym points to.
+                ("ta.fx", entry(None, "TA", "REMOTE"), false),
+                ("ta.fx", entry(Some("TA"), "FX", "FUNCTION"), true),
+            ] {
+                let names = names(&format!("UPDATE ta SET id = {value} WHERE n = 1"));
+                let conn = ScriptedRows::new([vec![found]]);
+                let lookup = find_unproven_routine(&cx, &conn, &names).await.unwrap();
+                assert_eq!(
+                    matches!(lookup, UnprovenNameLookup::Routine(_)),
+                    is_routine,
+                    "{value}: {lookup:?}"
+                );
+                assert_eq!(conn.queries.lock().unwrap().len(), 1, "{value}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_function_with_a_mandatory_parameter_is_a_routine_only_with_parentheses() {
+        run_with_cx(|cx| async move {
+            for (value, kind, is_routine) in [
+                ("left", "FUNCTION WITH ARGUMENTS", false),
+                ("app.left", "FUNCTION WITH ARGUMENTS", false),
+                ("left", "FUNCTION", true),
+                ("substring('1', '1')", "FUNCTION WITH ARGUMENTS", true),
+            ] {
+                let sql = format!("UPDATE ta SET id = {value} WHERE 1 = 1");
+                let names = oraclemcp_guard::classifier::dml_unproven_names(&sql).unwrap();
+                let parts = &names[0].parts;
+                let (owner, name) = match parts.as_slice() {
+                    [owner, name] => (Some(owner.as_str()), name),
+                    [name] => (None, name),
+                    _ => panic!("{names:?}"),
+                };
+                let found = row(&[("OWNER", owner), ("NAME", Some(name)), ("KIND", Some(kind))]);
+                let conn = ScriptedRows::new([vec![found]]);
+                let lookup = find_unproven_routine(&cx, &conn, &names).await.unwrap();
+                assert_eq!(
+                    matches!(lookup, UnprovenNameLookup::Routine(_)),
+                    is_routine,
+                    "{value} {kind}: {lookup:?}"
+                );
+            }
+        });
+        // What the query answers is only seen on a database. It has to keep these
+        // two parts: proof of a mandatory parameter, and a synonym without a target.
+        let sql = CatalogQueryId::UnprovenNameRoutines.spec().sql;
+        assert!(sql.contains("o.status = 'VALID' AND EXISTS (SELECT 1 FROM SYS.all_arguments a"));
+        assert!(sql.contains("c.is_synonym = 1 AND NOT EXISTS (SELECT 1 FROM SYS.all_objects o"));
+    }
+
+    #[test]
+    fn letters_that_oracle_folds_and_ascii_does_not_are_never_looked_up() {
+        run_with_cx(|cx| async move {
+            // `gä` is GÄ in Oracle, which can be a function next to a column "Gä".
+            let context = issue32_context(None);
+            for name in ["gä", "ƛ"] {
+                let conn = ScriptedRows::new([]);
+                let lookup = DictionaryLookup {
+                    cx: &cx,
+                    conn: &conn,
+                    context: &context,
+                };
+                assert!(matches!(
+                    lookup.resolve_name(&issue32_value(&[name])).await.unwrap(),
+                    Resolution::Unresolved
+                ));
+                assert!(conn.queries.lock().unwrap().is_empty(), "{name}");
+                assert!(normalize_parts(&[RawNamePart::quoted(name)]).is_some());
+            }
+            assert_eq!(
+                normalize_parts(&[RawNamePart::unquoted("GÄß_a")]).unwrap(),
+                ["GÄß_A"]
+            );
+        });
+    }
+
+    #[test]
+    fn a_qualifier_is_a_schema_only_if_the_current_schema_has_nothing_to_call_there() {
+        run_with_cx(|cx| async move {
+            let context = ResolveCtx::new("APP", "APP", oraclemcp_guard::CatalogGeneration(1));
+            let object = |kind: &str| {
+                row(&[
+                    ("OWNER", Some("APP")),
+                    ("OBJECT_NAME", Some("T")),
+                    ("OBJECT_TYPE", Some(kind)),
+                    ("OBJECT_ID", Some("91")),
+                    ("STATUS", Some("VALID")),
+                    ("EDITION_NAME", None),
+                ])
+            };
+            let synonym = |owner: &str| vec![synthetic_synonym(owner, "OWNER")];
+            for (rows, is_schema) in [
+                (vec![vec![], vec![], vec![]], true),
+                (vec![vec![object("TABLE")]], true),
+                (vec![vec![object("VIEW")]], true),
+                (vec![vec![object("SEQUENCE")]], true),
+                (vec![vec![object("PACKAGE")]], false),
+                (vec![vec![object("TYPE")]], false),
+                (vec![vec![object("FUNCTION")]], false),
+                (vec![vec![object("TABLE"), object("TYPE")]], false),
+                (vec![vec![], synonym("APP")], false),
+                (vec![vec![], vec![], synonym("PUBLIC")], false),
+                // An unreadable row is no proof.
+                (vec![vec![row(&[("OWNER", Some("APP"))])]], false),
+            ] {
+                let conn = ScriptedRows::new(rows.clone());
+                let lookup = DictionaryLookup {
+                    cx: &cx,
+                    conn: &conn,
+                    context: &context,
+                };
+                assert_eq!(
+                    lookup.names_a_schema("T").await.unwrap(),
+                    is_schema,
+                    "{rows:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn unproven_name_lookup_is_one_bounded_query_and_never_guesses() {
+        run_with_cx(|cx| async move {
+            let names = |sql: &str| oraclemcp_guard::classifier::dml_unproven_names(sql).unwrap();
+            let conn = ScriptedRows::new([Vec::new()]);
+            let plain = names("UPDATE ta t SET a = t.b, b = c WHERE id = 1");
+            assert_eq!(
+                find_unproven_routine(&cx, &conn, &plain).await.unwrap(),
+                UnprovenNameLookup::NoRoutine
+            );
+            assert_eq!(
+                conn.queries.lock().unwrap()[0].1,
+                [
+                    OracleBind::from(r#"[[null,"C"],[null,"ID"],[null,"T"],["T","B"]]"#),
+                    OracleBind::I64(257)
+                ]
+            );
+
+            // Nothing to ask, and nothing the local catalog could answer.
+            let conn = ScriptedRows::new([]);
+            let binds = names("INSERT INTO ta (a, b) VALUES (:1, SYSDATE)");
+            assert_eq!(
+                find_unproven_routine(&cx, &conn, &binds).await.unwrap(),
+                UnprovenNameLookup::NoRoutine
+            );
+            let remote = names("UPDATE ta SET id = fx@lnk WHERE id = 1");
+            assert!(matches!(
+                find_unproven_routine(&cx, &conn, &remote).await.unwrap(),
+                UnprovenNameLookup::Routine(name) if name.parts == ["FX"]
+            ));
+            let table_function = names("INSERT INTO ta SELECT * FROM pkg.fx()");
+            assert!(matches!(
+                find_unproven_routine(&cx, &conn, &table_function).await.unwrap(),
+                UnprovenNameLookup::Routine(name) if name.parts == ["PKG", "FX"]
+            ));
+            assert!(conn.queries.lock().unwrap().is_empty());
+
+            let wide = |columns: usize| {
+                let columns: Vec<_> = (0..columns).map(|n| format!("s.column_{n:04}")).collect();
+                names(&format!(
+                    "INSERT INTO ta SELECT {} FROM tb s",
+                    columns.join(",")
+                ))
+            };
+            let conn = ScriptedRows::new((0..4).map(|_| Vec::new()));
+            assert_eq!(
+                find_unproven_routine(&cx, &conn, &wide(500)).await.unwrap(),
+                UnprovenNameLookup::NoRoutine
+            );
+            for (_, binds) in conn.queries.lock().unwrap().iter() {
+                assert!(matches!(&binds[0], OracleBind::String(list)
+                    if list.len() <= 4000 && serde_json::from_str::<Vec<(Option<String>, String)>>(list).is_ok()));
+            }
+            let conn = ScriptedRows::new([]);
+            assert_eq!(
+                find_unproven_routine(&cx, &conn, &wide(2000))
+                    .await
+                    .unwrap(),
+                UnprovenNameLookup::TooMany
+            );
+            assert!(conn.queries.lock().unwrap().is_empty());
+
+            let conn = ScriptedRows::results([Err(DbError::Query("ORA-01031".into()))]);
+            assert!(find_unproven_routine(&cx, &conn, &plain).await.is_err());
+            let other = row(&[
+                ("OWNER", None),
+                ("NAME", Some("OTHER")),
+                ("KIND", Some("PACKAGE")),
+            ]);
+            let conn = ScriptedRows::new([vec![other; 257]]);
+            assert_eq!(
+                find_unproven_routine(&cx, &conn, &plain).await.unwrap(),
+                UnprovenNameLookup::TooMany
+            );
+        });
     }
 
     #[test]
@@ -6151,7 +6585,7 @@ mod tests {
     #[test]
     fn catalog_query_sql_is_const_for_every_variant() {
         let specs = CatalogQueryId::ALL.map(CatalogQueryId::spec);
-        assert_eq!(specs.len(), 216);
+        assert_eq!(specs.len(), 217);
         let physical = CatalogQueryId::ExecutionIdentity.spec();
         let names_only = CatalogQueryId::ExecutionIdentityNames.spec();
         for identity in [physical, names_only] {
@@ -7529,6 +7963,89 @@ mod tests {
                 .expect("user-defined source call is an ordinary refusal")
             );
             assert_eq!(conn.queries.lock().expect("queries lock").len(), 1);
+        });
+    }
+
+    /// The view runs with the rights of its owner, whose routines this user need not
+    /// see. Its dependencies tell whether `REMAINDER` is one of them.
+    #[test]
+    fn a_trusted_view_is_no_proof_for_a_routine_named_like_a_built_in() {
+        run_with_cx(|cx| async move {
+            let remainder = "SELECT REMAINDER(ID, 2) AS R FROM APP.ORDERS";
+            let argument = "SELECT REF(P.ID) AS R FROM APP.ORDERS P";
+            let text = |source: &str| {
+                let source_length = source.chars().count().to_string();
+                vec![row(&[
+                    ("TEXT_VC", Some(source)),
+                    ("TEXT_LENGTH", Some(source_length.as_str())),
+                    ("EDITIONING_VIEW", Some("N")),
+                ])]
+            };
+            let dependency = |name, kind| {
+                row(&[
+                    ("REFERENCED_NAME", Some(name)),
+                    ("REFERENCED_TYPE", Some(kind)),
+                ])
+            };
+            let orders = || dependency("ORDERS", "TABLE");
+            let dependencies = CatalogQueryId::DictionaryViewDependencies.spec().sql;
+            for (source, answer, goes_on) in [
+                (remainder, vec![orders()], true),
+                (remainder, vec![dependency("REMAINDER", "TABLE")], true),
+                (
+                    remainder,
+                    vec![orders(), dependency("REMAINDER", "OPERATOR")],
+                    false,
+                ),
+                (
+                    remainder,
+                    vec![orders(), dependency("REMAINDER", "SYNONYM")],
+                    false,
+                ),
+                (remainder, vec![], false),
+                (
+                    remainder,
+                    vec![orders(); MAX_DICTIONARY_VIEW_DEPENDENCIES + 1],
+                    false,
+                ),
+                (argument, vec![orders()], true),
+                (argument, vec![orders(), dependency("P", "PACKAGE")], false),
+                (
+                    argument,
+                    vec![orders(), dependency("ID", "FUNCTION")],
+                    false,
+                ),
+            ] {
+                let conn = ScriptedRows::new([text(source), answer]);
+                let mut view = dictionary_view_object("REPORTING_VIEW");
+                view.owner = "APP".to_owned();
+                view.synonym_chain.clear();
+                let proven = trusted_view_source_is_proven(
+                    &cx,
+                    &conn,
+                    &view,
+                    TrustedViewProofPolicy {
+                        cache: &OracleCatalogResolverCache::new(),
+                        context: TrustedViewProofContext {
+                            fga_policy: FgaEvidencePolicy::RequireProof,
+                            trusted_views: &["APP.REPORTING_VIEW".to_owned()],
+                            policy_functions: None,
+                            view_depth: 0,
+                            view_path: &[],
+                            state: &Mutex::new(StatementViewProofState::default()),
+                        },
+                    },
+                )
+                .await;
+                assert!(
+                    !matches!(proven, Ok(true)),
+                    "the script ends before a proof"
+                );
+                let queries = conn.queries.lock().expect("queries lock");
+                assert_eq!(queries[1].0, dependencies);
+                // The relations of the view are only read for a clean answer.
+                assert_eq!(queries.len() > 2, goes_on, "{}", queries.len());
+            }
         });
     }
 

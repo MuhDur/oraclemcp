@@ -1788,13 +1788,14 @@ pub oraclemcp_db::CatalogQueryId::TriggerMetadata
 pub oraclemcp_db::CatalogQueryId::TrustedViewText
 pub oraclemcp_db::CatalogQueryId::TrustedViewTextLegacyMetadata
 pub oraclemcp_db::CatalogQueryId::TypeAttribute
+pub oraclemcp_db::CatalogQueryId::UnprovenNameRoutines
 pub oraclemcp_db::CatalogQueryId::ViewMetadata
 pub oraclemcp_db::CatalogQueryId::VirtualColumn
 pub oraclemcp_db::CatalogQueryId::VirtualColumnsForRelations32
 pub oraclemcp_db::CatalogQueryId::VpdRlsPoliciesByObject
 pub oraclemcp_db::CatalogQueryId::VpdRlsPoliciesBySchema
 impl oraclemcp_db::CatalogQueryId
-pub const oraclemcp_db::CatalogQueryId::ALL: [Self; 216]
+pub const oraclemcp_db::CatalogQueryId::ALL: [Self; 217]
 pub const fn oraclemcp_db::CatalogQueryId::spec(self) -> oraclemcp_db::CatalogReadSpec
 impl core::clone::Clone for oraclemcp_db::CatalogQueryId
 pub fn oraclemcp_db::CatalogQueryId::clone(&self) -> oraclemcp_db::CatalogQueryId
@@ -4521,6 +4522,7 @@ pub oraclemcp_db::ReadPlanProofError::FgaEvidenceUnknown
 pub oraclemcp_db::ReadPlanProofError::FgaHandlerAutonomous
 pub oraclemcp_db::ReadPlanProofError::MissingColumn(oraclemcp_guard::resolver::RawName)
 pub oraclemcp_db::ReadPlanProofError::MissingRelation(oraclemcp_guard::resolver::RawName)
+pub oraclemcp_db::ReadPlanProofError::ShadowedBuiltin(alloc::string::String)
 pub oraclemcp_db::ReadPlanProofError::Unproven(&'static str)
 impl core::fmt::Debug for oraclemcp_db::ReadPlanProofError
 pub fn oraclemcp_db::ReadPlanProofError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -5938,6 +5940,62 @@ pub type oraclemcp_db::TypeRepr::Output = T
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_db::TypeRepr where T: ?core::marker::Sized
 impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_db::TypeRepr where V: ppv_lite86::types::MultiLane<T>
 pub fn oraclemcp_db::TypeRepr::vzip(self) -> V
+pub enum oraclemcp_db::UnprovenNameLookup
+pub oraclemcp_db::UnprovenNameLookup::NoRoutine
+pub oraclemcp_db::UnprovenNameLookup::Routine(oraclemcp_guard::classifier::UnprovenName)
+pub oraclemcp_db::UnprovenNameLookup::TooMany
+impl core::clone::Clone for oraclemcp_db::UnprovenNameLookup
+pub fn oraclemcp_db::UnprovenNameLookup::clone(&self) -> oraclemcp_db::UnprovenNameLookup
+impl core::cmp::Eq for oraclemcp_db::UnprovenNameLookup
+impl core::cmp::PartialEq for oraclemcp_db::UnprovenNameLookup
+pub fn oraclemcp_db::UnprovenNameLookup::eq(&self, &oraclemcp_db::UnprovenNameLookup) -> bool
+impl core::fmt::Debug for oraclemcp_db::UnprovenNameLookup
+pub fn oraclemcp_db::UnprovenNameLookup::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for oraclemcp_db::UnprovenNameLookup
+impl core::marker::Freeze for oraclemcp_db::UnprovenNameLookup
+impl core::marker::Send for oraclemcp_db::UnprovenNameLookup
+impl core::marker::Sync for oraclemcp_db::UnprovenNameLookup
+impl core::marker::Unpin for oraclemcp_db::UnprovenNameLookup
+impl core::marker::UnsafeUnpin for oraclemcp_db::UnprovenNameLookup
+impl core::panic::unwind_safe::RefUnwindSafe for oraclemcp_db::UnprovenNameLookup
+impl core::panic::unwind_safe::UnwindSafe for oraclemcp_db::UnprovenNameLookup
+impl<'a, T, E> asn1_rs::traits::AsTaggedExplicit<'a, E> for oraclemcp_db::UnprovenNameLookup where T: 'a
+impl<'a, T, E> asn1_rs::traits::AsTaggedImplicit<'a, E> for oraclemcp_db::UnprovenNameLookup where T: 'a
+impl<Q, K> equivalent::Equivalent<K> for oraclemcp_db::UnprovenNameLookup where Q: core::cmp::Eq + ?core::marker::Sized, K: core::borrow::Borrow<Q> + ?core::marker::Sized
+pub fn oraclemcp_db::UnprovenNameLookup::equivalent(&self, &K) -> bool
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for oraclemcp_db::UnprovenNameLookup where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for oraclemcp_db::UnprovenNameLookup where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<T, U> core::convert::Into<U> for oraclemcp_db::UnprovenNameLookup where U: core::convert::From<T>
+pub fn oraclemcp_db::UnprovenNameLookup::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for oraclemcp_db::UnprovenNameLookup where U: core::convert::Into<T>
+pub type oraclemcp_db::UnprovenNameLookup::Error = core::convert::Infallible
+pub fn oraclemcp_db::UnprovenNameLookup::try_from(U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for oraclemcp_db::UnprovenNameLookup where U: core::convert::TryFrom<T>
+pub type oraclemcp_db::UnprovenNameLookup::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn oraclemcp_db::UnprovenNameLookup::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> alloc::borrow::ToOwned for oraclemcp_db::UnprovenNameLookup where T: core::clone::Clone
+pub type oraclemcp_db::UnprovenNameLookup::Owned = T
+pub fn oraclemcp_db::UnprovenNameLookup::clone_into(&self, &mut T)
+pub fn oraclemcp_db::UnprovenNameLookup::to_owned(&self) -> T
+impl<T> asupersync::tracing_compat::Instrument for oraclemcp_db::UnprovenNameLookup
+impl<T> core::any::Any for oraclemcp_db::UnprovenNameLookup where T: 'static + ?core::marker::Sized
+pub fn oraclemcp_db::UnprovenNameLookup::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for oraclemcp_db::UnprovenNameLookup where T: ?core::marker::Sized
+pub fn oraclemcp_db::UnprovenNameLookup::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for oraclemcp_db::UnprovenNameLookup where T: ?core::marker::Sized
+pub fn oraclemcp_db::UnprovenNameLookup::borrow_mut(&mut self) -> &mut T
+impl<T> core::clone::CloneToUninit for oraclemcp_db::UnprovenNameLookup where T: core::clone::Clone
+pub unsafe fn oraclemcp_db::UnprovenNameLookup::clone_to_uninit(&self, *mut u8)
+impl<T> core::convert::From<T> for oraclemcp_db::UnprovenNameLookup
+pub fn oraclemcp_db::UnprovenNameLookup::from(T) -> T
+impl<T> opentelemetry::context::future_ext::FutureExt for oraclemcp_db::UnprovenNameLookup
+impl<T> tracing::instrument::Instrument for oraclemcp_db::UnprovenNameLookup
+impl<T> tracing::instrument::WithSubscriber for oraclemcp_db::UnprovenNameLookup
+impl<T> typenum::type_operators::Same for oraclemcp_db::UnprovenNameLookup
+pub type oraclemcp_db::UnprovenNameLookup::Output = T
+impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_db::UnprovenNameLookup where T: ?core::marker::Sized
+impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_db::UnprovenNameLookup where V: ppv_lite86::types::MultiLane<T>
+pub fn oraclemcp_db::UnprovenNameLookup::vzip(self) -> V
 pub enum oraclemcp_db::ViewProofBasis
 pub oraclemcp_db::ViewProofBasis::ObjectOracleMaintained
 pub oraclemcp_db::ViewProofBasis::OwnerOracleMaintained
@@ -15291,6 +15349,7 @@ pub async fn oraclemcp_db::extract_closure_facts(&asupersync::cx::cx::Cx, &dyn o
 pub fn oraclemcp_db::extract_hints(&str) -> oraclemcp_db::TnsDescriptorHints
 pub fn oraclemcp_db::fact_record_valid(&oraclemcp_db::catalog_facts::ClosureFacts) -> bool
 pub async fn oraclemcp_db::fga_closure(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &[oraclemcp_guard::resolver::ResolvedObject], oraclemcp_db::FgaStatementKind) -> oraclemcp_db::FgaClosure
+pub async fn oraclemcp_db::find_unproven_routine(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &[oraclemcp_guard::classifier::UnprovenName]) -> core::result::Result<oraclemcp_db::UnprovenNameLookup, oraclemcp_db::DbError>
 pub fn oraclemcp_db::find_unused_declarations(&[oraclemcp_db::PlscopeIdentifier]) -> alloc::vec::Vec<alloc::string::String>
 pub const fn oraclemcp_db::gate_native_redaction(bool, bool, oraclemcp_db::NativeRedactionAvailability) -> oraclemcp_db::NativeRedactionGate
 pub async fn oraclemcp_db::get_ddl(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &str, &str) -> core::result::Result<core::option::Option<oraclemcp_db::DdlText>, oraclemcp_db::DbError>

@@ -789,6 +789,7 @@ pub(super) async fn resolve_hard_parse_relations(
             ReadPlanProofError::MissingRelation(name) => missing_semantic_relation(&name),
             ReadPlanProofError::MissingColumn(name) => missing_semantic_column(&name),
             ReadPlanProofError::Unproven(reason) => unresolved_semantic_read(reason),
+            ReadPlanProofError::ShadowedBuiltin(name) => shadowed_builtin(&name),
             ReadPlanProofError::FgaHandlerAutonomous => fga_refusal("fga_handler_autonomous"),
             ReadPlanProofError::FgaEvidenceUnknown => fga_refusal("fga_evidence_unknown"),
         })
@@ -854,6 +855,7 @@ async fn resolve_query_block_read_with_routines(
         ReadPlanProofError::MissingRelation(name) => missing_semantic_relation(&name),
         ReadPlanProofError::MissingColumn(name) => missing_semantic_column(&name),
         ReadPlanProofError::Unproven(reason) => unresolved_semantic_read(reason),
+        ReadPlanProofError::ShadowedBuiltin(name) => shadowed_builtin(&name),
         ReadPlanProofError::FgaHandlerAutonomous => fga_refusal("fga_handler_autonomous"),
         ReadPlanProofError::FgaEvidenceUnknown => fga_refusal("fga_evidence_unknown"),
     })?;
@@ -949,6 +951,21 @@ fn govern_read_sql(
     let base = READ_PRECHECK_CLASSIFIER.classify(sql);
     let admission = scope.admit_read(&READ_PRECHECK_CLASSIFIER, &base, sql, session)?;
     Ok(admission.effective_sql.unwrap_or_else(|| sql.to_owned()))
+}
+
+fn shadowed_builtin(name: &str) -> ErrorEnvelope {
+    ErrorEnvelope::new(
+        ErrorClass::ForbiddenStatement,
+        format!(
+            "{name} is the name of a function, type or synonym in this database, which Oracle can call here, and its effects are not proven"
+        ),
+    )
+    .with_structured_reason(
+        StructuredReason::new(ReasonCategory::UnprovenSideEffect).with_offending_construct(name),
+    )
+    .with_next_step(format!(
+        "leave {name} out, or have the owner rename the function"
+    ))
 }
 
 fn fga_refusal(code: &'static str) -> ErrorEnvelope {
@@ -3496,6 +3513,33 @@ mod read_shape_binding_tests {
             assert!(read_shape_oracle().is_none());
             assert_eq!(level, Some(oraclemcp_guard::OperatingLevel::ReadWrite));
             assert!(!planned);
+        }
+    }
+
+    /// Only the engine reads these, and Oracle 23ai runs a function of that name.
+    #[cfg(feature = "plsql-intelligence")]
+    #[test]
+    fn the_shape_fallback_names_the_calls_that_only_look_built_in() {
+        for (sql, word) in [
+            ("SELECT ID + SOME(ID) FROM APP.ORDERS", "SOME"),
+            ("SELECT NEW(ID IN ID) FROM APP.ORDERS", "NEW"),
+            (
+                "SELECT - CONNECT_BY_ROOT(ID IN ID) FROM APP.ORDERS",
+                "CONNECT_BY_ROOT",
+            ),
+            (
+                "SELECT MAX(ID) KEEP (DENSE_RANK LAST ORDER BY MAXVALUE) FROM APP.ORDERS",
+                "MAXVALUE",
+            ),
+            (
+                "SELECT MAX(ID) KEEP (DENSE_RANK LAST ORDER BY MINVALUE) FROM APP.ORDERS",
+                "MINVALUE",
+            ),
+        ] {
+            let plan = semantic_read_plan_checked_with_shape(sql, read_shape_oracle().as_deref());
+            let calls = plan.expect(sql).shadowed_calls;
+            assert_eq!(calls.len(), 1, "{sql}: {calls:?}");
+            assert_eq!(calls[0].parts, [word]);
         }
     }
 }

@@ -894,6 +894,7 @@ pub(super) fn build(query: &Query) -> Result<SemanticReadPlan, PlanMismatch> {
         values,
         statement_scope: root_scope,
         blocks: walker.blocks,
+        shadowed_calls: Vec::new(),
     })
 }
 

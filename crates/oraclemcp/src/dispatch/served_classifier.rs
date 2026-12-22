@@ -4,9 +4,10 @@
 use super::*;
 #[cfg(feature = "plsql-intelligence")]
 use oraclemcp_db::ClosureFacts;
-use oraclemcp_db::{ClosureFactKey, RoutineClosure};
+use oraclemcp_db::{ClosureFactKey, RoutineClosure, UnprovenNameLookup};
 #[cfg(feature = "plsql-intelligence")]
 use oraclemcp_guard::OperatorPureFunctionAllowlist;
+use oraclemcp_guard::classifier::{UnprovenForm, dml_unproven_names};
 use oraclemcp_guard::{ObjectRef, SideEffectOracle};
 
 pub(super) struct ProfileClassifier {
@@ -487,6 +488,76 @@ impl PreparedClassifier {
     }
 }
 
+/// Refuse DML with a name that Oracle would call without a routine proof.
+///
+/// This asks the catalog, so it comes after the level, policy and grant checks,
+/// and again in every request that executes: a function created after the preview
+/// is found.
+pub(super) async fn require_no_unproven_routine(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    quarantine: &SyncMutex<Option<ConnectionQuarantine>>,
+    sql: &str,
+) -> Result<(), ErrorEnvelope> {
+    let refuse = |message: String| {
+        Err(write_not_started(ErrorEnvelope::new(
+            ErrorClass::ForbiddenStatement,
+            message,
+        )))
+    };
+    let names = match dml_unproven_names(sql) {
+        Ok(names) => names,
+        // The impact facts need the same parser, and DML does not run without them.
+        Err(oraclemcp_guard::PlanMismatch::UnsupportedShape) => return Ok(()),
+        Err(_) => {
+            return refuse(
+                "this statement is too complex to check which functions it calls".into(),
+            );
+        }
+    };
+    let name = match oraclemcp_db::find_unproven_routine(cx, conn, &names).await {
+        Ok(UnprovenNameLookup::NoRoutine) => return Ok(()),
+        Ok(UnprovenNameLookup::Routine(name)) => name,
+        Ok(UnprovenNameLookup::TooMany) => {
+            return refuse("this statement has too many names to check which of them Oracle would call as a function; split it into smaller statements".into());
+        }
+        Err(error) if error.is_uncertain_session_state() => {
+            return Err(impact_grants::probe_lost_session(quarantine, &error));
+        }
+        Err(error) => {
+            tracing::debug!(%error, "names in DML stay unproven");
+            return refuse("the catalog could not be read, so it is not proven that no name in this statement calls a function; retry, or check that this user can read SYS.ALL_OBJECTS and SYS.ALL_SYNONYMS".into());
+        }
+    };
+    let word = name.parts.join(".");
+    refuse(match name.form {
+        UnprovenForm::Value => {
+            let column = if name.parts.len() == 1 {
+                "qualify it with its table name or alias"
+            } else {
+                "use a table alias that is not the name of a schema or package"
+            };
+            format!(
+                "{word} can be a function, which Oracle also calls without parentheses, and its effects are not proven. If a column is meant, {column}. If the function is meant, write it with parentheses so that its effects are checked"
+            )
+        }
+        UnprovenForm::Call => format!(
+            "{word} is the name of a function in this database, and its effects cannot be checked in this form. Use another function, or pass the value as a bind"
+        ),
+        UnprovenForm::Routine => format!(
+            "the effects of {word} cannot be checked, because it is called as a table function or as a method. Pass the values as binds instead"
+        ),
+        UnprovenForm::Unclear => format!(
+            "{word} has letters whose uppercase differs between databases, so it is not clear which name Oracle looks up. Write it in double quotes, exactly as the catalog has it"
+        ),
+        UnprovenForm::Remote => {
+            format!(
+                "{word} is called over a database link, where its effects cannot be proven. Pass the value as a bind instead"
+            )
+        }
+    })
+}
+
 fn sql_routine_calls(sql: &str) -> Result<Vec<ObjectRef>, ()> {
     oraclemcp_guard::classifier::hard_parse_sql_routine_calls(sql).map_err(|_| ())
 }
@@ -567,7 +638,10 @@ mod engine {
                     .0
                     .iter()
                     .map(|part| match part {
-                        ObjectNamePart::Identifier(id) if id.quote_style.is_none() => {
+                        // `fn@link` runs in another database.
+                        ObjectNamePart::Identifier(id)
+                            if id.quote_style.is_none() && !id.value.contains('@') =>
+                        {
                             Some(id.value.to_ascii_uppercase())
                         }
                         _ => None,
@@ -1696,6 +1770,42 @@ mod engine {
                 None,
                 "another owner cannot borrow the source proof"
             );
+            // Oracle calls the method FX of the row, not the function APP.FX.
+            for sql in [
+                "SELECT app.fx(1) FROM tobjt app",
+                "SELECT (app.o).fx(1), app.fx(1) FROM tobj t",
+            ] {
+                assert_eq!(classifier.classify(sql).required_level, None, "{sql}");
+            }
+        }
+
+        #[test]
+        fn a_method_or_remote_function_is_no_call_of_the_local_routine() {
+            let read =
+                prepared_for("FUNCTION FX(n NUMBER) RETURN NUMBER IS BEGIN RETURN n+1; END;");
+            for sql in [
+                "INSERT INTO ta (id) SELECT app.fx(1) FROM tobjt app",
+                "INSERT INTO ta (id) SELECT app.fx(1) FROM tobj t WHERE (t.o).fx(1) = 1",
+            ] {
+                let calls = read.call_effects(sql).expect("a method call has effects");
+                assert!(
+                    calls
+                        .calls
+                        .iter()
+                        .any(|(name, effects)| name.starts_with('(')
+                            && names(effects) == [RoutineEffect::Unknown]),
+                    "{sql}"
+                );
+            }
+            let found = |sql: &str| {
+                let mut calls = Calls(Vec::new());
+                let _ = Parser::parse_sql(&OracleDialect {}, sql)
+                    .unwrap()
+                    .visit(&mut calls);
+                calls.0.len()
+            };
+            assert_eq!(found("SELECT fx(1) FROM dual"), 1);
+            assert_eq!(found("SELECT fx@lnk(1) FROM dual"), 0);
         }
 
         #[test]

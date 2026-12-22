@@ -519,6 +519,69 @@ pub type oraclemcp_guard::classifier::StageA::Output = T
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_guard::classifier::StageA where T: ?core::marker::Sized
 impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::classifier::StageA where V: ppv_lite86::types::MultiLane<T>
 pub fn oraclemcp_guard::classifier::StageA::vzip(self) -> V
+pub enum oraclemcp_guard::classifier::UnprovenForm
+pub oraclemcp_guard::classifier::UnprovenForm::Call
+pub oraclemcp_guard::classifier::UnprovenForm::Remote
+pub oraclemcp_guard::classifier::UnprovenForm::Routine
+pub oraclemcp_guard::classifier::UnprovenForm::Unclear
+pub oraclemcp_guard::classifier::UnprovenForm::Value
+impl core::clone::Clone for oraclemcp_guard::classifier::UnprovenForm
+pub fn oraclemcp_guard::classifier::UnprovenForm::clone(&self) -> oraclemcp_guard::classifier::UnprovenForm
+impl core::cmp::Eq for oraclemcp_guard::classifier::UnprovenForm
+impl core::cmp::Ord for oraclemcp_guard::classifier::UnprovenForm
+pub fn oraclemcp_guard::classifier::UnprovenForm::cmp(&self, &oraclemcp_guard::classifier::UnprovenForm) -> core::cmp::Ordering
+impl core::cmp::PartialEq for oraclemcp_guard::classifier::UnprovenForm
+pub fn oraclemcp_guard::classifier::UnprovenForm::eq(&self, &oraclemcp_guard::classifier::UnprovenForm) -> bool
+impl core::cmp::PartialOrd for oraclemcp_guard::classifier::UnprovenForm
+pub fn oraclemcp_guard::classifier::UnprovenForm::partial_cmp(&self, &oraclemcp_guard::classifier::UnprovenForm) -> core::option::Option<core::cmp::Ordering>
+impl core::fmt::Debug for oraclemcp_guard::classifier::UnprovenForm
+pub fn oraclemcp_guard::classifier::UnprovenForm::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for oraclemcp_guard::classifier::UnprovenForm
+impl core::marker::StructuralPartialEq for oraclemcp_guard::classifier::UnprovenForm
+impl core::marker::Freeze for oraclemcp_guard::classifier::UnprovenForm
+impl core::marker::Send for oraclemcp_guard::classifier::UnprovenForm
+impl core::marker::Sync for oraclemcp_guard::classifier::UnprovenForm
+impl core::marker::Unpin for oraclemcp_guard::classifier::UnprovenForm
+impl core::marker::UnsafeUnpin for oraclemcp_guard::classifier::UnprovenForm
+impl core::panic::unwind_safe::RefUnwindSafe for oraclemcp_guard::classifier::UnprovenForm
+impl core::panic::unwind_safe::UnwindSafe for oraclemcp_guard::classifier::UnprovenForm
+impl<Q, K> equivalent::Comparable<K> for oraclemcp_guard::classifier::UnprovenForm where Q: core::cmp::Ord + ?core::marker::Sized, K: core::borrow::Borrow<Q> + ?core::marker::Sized
+pub fn oraclemcp_guard::classifier::UnprovenForm::compare(&self, &K) -> core::cmp::Ordering
+impl<Q, K> equivalent::Equivalent<K> for oraclemcp_guard::classifier::UnprovenForm where Q: core::cmp::Eq + ?core::marker::Sized, K: core::borrow::Borrow<Q> + ?core::marker::Sized
+pub fn oraclemcp_guard::classifier::UnprovenForm::equivalent(&self, &K) -> bool
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for oraclemcp_guard::classifier::UnprovenForm where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for oraclemcp_guard::classifier::UnprovenForm where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<T, U> core::convert::Into<U> for oraclemcp_guard::classifier::UnprovenForm where U: core::convert::From<T>
+pub fn oraclemcp_guard::classifier::UnprovenForm::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for oraclemcp_guard::classifier::UnprovenForm where U: core::convert::Into<T>
+pub type oraclemcp_guard::classifier::UnprovenForm::Error = core::convert::Infallible
+pub fn oraclemcp_guard::classifier::UnprovenForm::try_from(U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for oraclemcp_guard::classifier::UnprovenForm where U: core::convert::TryFrom<T>
+pub type oraclemcp_guard::classifier::UnprovenForm::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn oraclemcp_guard::classifier::UnprovenForm::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> alloc::borrow::ToOwned for oraclemcp_guard::classifier::UnprovenForm where T: core::clone::Clone
+pub type oraclemcp_guard::classifier::UnprovenForm::Owned = T
+pub fn oraclemcp_guard::classifier::UnprovenForm::clone_into(&self, &mut T)
+pub fn oraclemcp_guard::classifier::UnprovenForm::to_owned(&self) -> T
+impl<T> asupersync::tracing_compat::Instrument for oraclemcp_guard::classifier::UnprovenForm
+impl<T> core::any::Any for oraclemcp_guard::classifier::UnprovenForm where T: 'static + ?core::marker::Sized
+pub fn oraclemcp_guard::classifier::UnprovenForm::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for oraclemcp_guard::classifier::UnprovenForm where T: ?core::marker::Sized
+pub fn oraclemcp_guard::classifier::UnprovenForm::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for oraclemcp_guard::classifier::UnprovenForm where T: ?core::marker::Sized
+pub fn oraclemcp_guard::classifier::UnprovenForm::borrow_mut(&mut self) -> &mut T
+impl<T> core::clone::CloneToUninit for oraclemcp_guard::classifier::UnprovenForm where T: core::clone::Clone
+pub unsafe fn oraclemcp_guard::classifier::UnprovenForm::clone_to_uninit(&self, *mut u8)
+impl<T> core::convert::From<T> for oraclemcp_guard::classifier::UnprovenForm
+pub fn oraclemcp_guard::classifier::UnprovenForm::from(T) -> T
+impl<T> opentelemetry::context::future_ext::FutureExt for oraclemcp_guard::classifier::UnprovenForm
+impl<T> tracing::instrument::Instrument for oraclemcp_guard::classifier::UnprovenForm
+impl<T> tracing::instrument::WithSubscriber for oraclemcp_guard::classifier::UnprovenForm
+impl<T> typenum::type_operators::Same for oraclemcp_guard::classifier::UnprovenForm
+pub type oraclemcp_guard::classifier::UnprovenForm::Output = T
+impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_guard::classifier::UnprovenForm where T: ?core::marker::Sized
+impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::classifier::UnprovenForm where V: ppv_lite86::types::MultiLane<T>
+pub fn oraclemcp_guard::classifier::UnprovenForm::vzip(self) -> V
 #[non_exhaustive] pub enum oraclemcp_guard::classifier::VerdictCertificateBindingError
 pub oraclemcp_guard::classifier::VerdictCertificateBindingError::CoreHashMismatch
 pub oraclemcp_guard::classifier::VerdictCertificateBindingError::InvalidAuditEntryHash
@@ -852,6 +915,66 @@ pub type oraclemcp_guard::classifier::StatementClass::Output = T
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_guard::classifier::StatementClass where T: ?core::marker::Sized
 impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::classifier::StatementClass where V: ppv_lite86::types::MultiLane<T>
 pub fn oraclemcp_guard::classifier::StatementClass::vzip(self) -> V
+pub struct oraclemcp_guard::classifier::UnprovenName
+pub oraclemcp_guard::classifier::UnprovenName::form: oraclemcp_guard::classifier::UnprovenForm
+pub oraclemcp_guard::classifier::UnprovenName::is_relation_column: bool
+pub oraclemcp_guard::classifier::UnprovenName::parts: alloc::vec::Vec<alloc::string::String>
+impl core::clone::Clone for oraclemcp_guard::classifier::UnprovenName
+pub fn oraclemcp_guard::classifier::UnprovenName::clone(&self) -> oraclemcp_guard::classifier::UnprovenName
+impl core::cmp::Eq for oraclemcp_guard::classifier::UnprovenName
+impl core::cmp::Ord for oraclemcp_guard::classifier::UnprovenName
+pub fn oraclemcp_guard::classifier::UnprovenName::cmp(&self, &oraclemcp_guard::classifier::UnprovenName) -> core::cmp::Ordering
+impl core::cmp::PartialEq for oraclemcp_guard::classifier::UnprovenName
+pub fn oraclemcp_guard::classifier::UnprovenName::eq(&self, &oraclemcp_guard::classifier::UnprovenName) -> bool
+impl core::cmp::PartialOrd for oraclemcp_guard::classifier::UnprovenName
+pub fn oraclemcp_guard::classifier::UnprovenName::partial_cmp(&self, &oraclemcp_guard::classifier::UnprovenName) -> core::option::Option<core::cmp::Ordering>
+impl core::fmt::Debug for oraclemcp_guard::classifier::UnprovenName
+pub fn oraclemcp_guard::classifier::UnprovenName::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for oraclemcp_guard::classifier::UnprovenName
+impl core::marker::Freeze for oraclemcp_guard::classifier::UnprovenName
+impl core::marker::Send for oraclemcp_guard::classifier::UnprovenName
+impl core::marker::Sync for oraclemcp_guard::classifier::UnprovenName
+impl core::marker::Unpin for oraclemcp_guard::classifier::UnprovenName
+impl core::marker::UnsafeUnpin for oraclemcp_guard::classifier::UnprovenName
+impl core::panic::unwind_safe::RefUnwindSafe for oraclemcp_guard::classifier::UnprovenName
+impl core::panic::unwind_safe::UnwindSafe for oraclemcp_guard::classifier::UnprovenName
+impl<Q, K> equivalent::Comparable<K> for oraclemcp_guard::classifier::UnprovenName where Q: core::cmp::Ord + ?core::marker::Sized, K: core::borrow::Borrow<Q> + ?core::marker::Sized
+pub fn oraclemcp_guard::classifier::UnprovenName::compare(&self, &K) -> core::cmp::Ordering
+impl<Q, K> equivalent::Equivalent<K> for oraclemcp_guard::classifier::UnprovenName where Q: core::cmp::Eq + ?core::marker::Sized, K: core::borrow::Borrow<Q> + ?core::marker::Sized
+pub fn oraclemcp_guard::classifier::UnprovenName::equivalent(&self, &K) -> bool
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for oraclemcp_guard::classifier::UnprovenName where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for oraclemcp_guard::classifier::UnprovenName where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<T, U> core::convert::Into<U> for oraclemcp_guard::classifier::UnprovenName where U: core::convert::From<T>
+pub fn oraclemcp_guard::classifier::UnprovenName::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for oraclemcp_guard::classifier::UnprovenName where U: core::convert::Into<T>
+pub type oraclemcp_guard::classifier::UnprovenName::Error = core::convert::Infallible
+pub fn oraclemcp_guard::classifier::UnprovenName::try_from(U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for oraclemcp_guard::classifier::UnprovenName where U: core::convert::TryFrom<T>
+pub type oraclemcp_guard::classifier::UnprovenName::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn oraclemcp_guard::classifier::UnprovenName::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> alloc::borrow::ToOwned for oraclemcp_guard::classifier::UnprovenName where T: core::clone::Clone
+pub type oraclemcp_guard::classifier::UnprovenName::Owned = T
+pub fn oraclemcp_guard::classifier::UnprovenName::clone_into(&self, &mut T)
+pub fn oraclemcp_guard::classifier::UnprovenName::to_owned(&self) -> T
+impl<T> asupersync::tracing_compat::Instrument for oraclemcp_guard::classifier::UnprovenName
+impl<T> core::any::Any for oraclemcp_guard::classifier::UnprovenName where T: 'static + ?core::marker::Sized
+pub fn oraclemcp_guard::classifier::UnprovenName::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for oraclemcp_guard::classifier::UnprovenName where T: ?core::marker::Sized
+pub fn oraclemcp_guard::classifier::UnprovenName::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for oraclemcp_guard::classifier::UnprovenName where T: ?core::marker::Sized
+pub fn oraclemcp_guard::classifier::UnprovenName::borrow_mut(&mut self) -> &mut T
+impl<T> core::clone::CloneToUninit for oraclemcp_guard::classifier::UnprovenName where T: core::clone::Clone
+pub unsafe fn oraclemcp_guard::classifier::UnprovenName::clone_to_uninit(&self, *mut u8)
+impl<T> core::convert::From<T> for oraclemcp_guard::classifier::UnprovenName
+pub fn oraclemcp_guard::classifier::UnprovenName::from(T) -> T
+impl<T> opentelemetry::context::future_ext::FutureExt for oraclemcp_guard::classifier::UnprovenName
+impl<T> tracing::instrument::Instrument for oraclemcp_guard::classifier::UnprovenName
+impl<T> tracing::instrument::WithSubscriber for oraclemcp_guard::classifier::UnprovenName
+impl<T> typenum::type_operators::Same for oraclemcp_guard::classifier::UnprovenName
+pub type oraclemcp_guard::classifier::UnprovenName::Output = T
+impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_guard::classifier::UnprovenName where T: ?core::marker::Sized
+impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::classifier::UnprovenName where V: ppv_lite86::types::MultiLane<T>
+pub fn oraclemcp_guard::classifier::UnprovenName::vzip(self) -> V
 pub struct oraclemcp_guard::classifier::VerdictCertificate
 pub oraclemcp_guard::classifier::VerdictCertificate::bound_audit_hash: core::option::Option<alloc::string::String>
 pub oraclemcp_guard::classifier::VerdictCertificate::classifier_version: alloc::string::String
@@ -984,9 +1107,11 @@ pub const oraclemcp_guard::classifier::MAX_QUERY_BLOCKS: usize
 pub const oraclemcp_guard::classifier::VERDICT_CERTIFICATE_CLASSIFIER_VERSION: &str
 pub const oraclemcp_guard::classifier::VERDICT_CERTIFICATE_REGISTRY_GENERATION: u16
 pub fn oraclemcp_guard::classifier::analyze_batch(&str) -> oraclemcp_guard::classifier::BatchShape
+pub fn oraclemcp_guard::classifier::ascii_fold_is_exact(&str) -> bool
 pub fn oraclemcp_guard::classifier::builtin_only_virtual_column_expression(&str, &str) -> bool
 pub fn oraclemcp_guard::classifier::compile_static_sql_relations(&str) -> core::result::Result<alloc::vec::Vec<oraclemcp_guard::resolver::RawName>, oraclemcp_guard::PlanMismatch>
 pub fn oraclemcp_guard::classifier::conditional_ddl_analysis_sql(&str) -> core::option::Option<alloc::string::String>
+pub fn oraclemcp_guard::classifier::dml_unproven_names(&str) -> core::result::Result<alloc::vec::Vec<oraclemcp_guard::classifier::UnprovenName>, oraclemcp_guard::PlanMismatch>
 pub fn oraclemcp_guard::classifier::function_free_virtual_column_expression(&str) -> bool
 pub fn oraclemcp_guard::classifier::hard_parse_sql_routine_calls(&str) -> core::result::Result<alloc::vec::Vec<oraclemcp_guard::purity::ObjectRef>, oraclemcp_guard::PlanMismatch>
 pub fn oraclemcp_guard::classifier::hard_parse_user_calls(&str) -> core::result::Result<alloc::vec::Vec<oraclemcp_guard::purity::ObjectRef>, oraclemcp_guard::PlanMismatch>
@@ -9507,6 +9632,7 @@ pub fn oraclemcp_guard::resolver::ResolvedOverload::vzip(self) -> V
 pub struct oraclemcp_guard::resolver::SemanticReadPlan
 pub oraclemcp_guard::resolver::SemanticReadPlan::blocks: alloc::vec::Vec<oraclemcp_guard::resolver::QueryBlock>
 pub oraclemcp_guard::resolver::SemanticReadPlan::relations: alloc::vec::Vec<oraclemcp_guard::resolver::RawName>
+pub oraclemcp_guard::resolver::SemanticReadPlan::shadowed_calls: alloc::vec::Vec<oraclemcp_guard::classifier::UnprovenName>
 pub oraclemcp_guard::resolver::SemanticReadPlan::statement_scope: oraclemcp_guard::resolver::StatementScope
 pub oraclemcp_guard::resolver::SemanticReadPlan::values: alloc::vec::Vec<oraclemcp_guard::resolver::RawName>
 impl oraclemcp_guard::resolver::SemanticReadPlan
@@ -23203,6 +23329,7 @@ pub fn oraclemcp_guard::ScopedGrantStore::vzip(self) -> V
 pub struct oraclemcp_guard::SemanticReadPlan
 pub oraclemcp_guard::SemanticReadPlan::blocks: alloc::vec::Vec<oraclemcp_guard::resolver::QueryBlock>
 pub oraclemcp_guard::SemanticReadPlan::relations: alloc::vec::Vec<oraclemcp_guard::resolver::RawName>
+pub oraclemcp_guard::SemanticReadPlan::shadowed_calls: alloc::vec::Vec<oraclemcp_guard::classifier::UnprovenName>
 pub oraclemcp_guard::SemanticReadPlan::statement_scope: oraclemcp_guard::resolver::StatementScope
 pub oraclemcp_guard::SemanticReadPlan::values: alloc::vec::Vec<oraclemcp_guard::resolver::RawName>
 impl oraclemcp_guard::resolver::SemanticReadPlan

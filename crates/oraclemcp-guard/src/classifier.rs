@@ -32,7 +32,7 @@
 //! `ProvenReadOnly` is classified ≥ `Guarded`. The batch danger is the max over
 //! statements; any `Forbidden` sub-statement rejects the whole batch.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -40,16 +40,17 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, OrderByKind, Query,
-    Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Visit,
-    Visitor,
+    Assignment, AssignmentTarget, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgOperator, FunctionArguments, Ident, JsonPathElem, MergeAction, MergeUpdateExpr,
+    MergeUpdateKind, OrderByKind, Query, Select, SelectItem, SetExpr, Statement, TableAlias,
+    TableFactor, TableWithJoins, Visit, Visitor,
 };
 use sqlparser::dialect::OracleDialect;
 
 use crate::shape_oracle::{StatementShapeOracle, fallback_read_analysis, fallback_read_statement};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Word};
 
 use oraclemcp_error::ReasonCategory;
 
@@ -1667,9 +1668,10 @@ impl StatementClass {
 
 /// Known Oracle SQL built-in functions that are pure (never trigger the UDF
 /// purity consult). Every name must be one Oracle binds to the built-in even when
-/// the schema has a routine of that name, so `extract` is not here: only its
-/// `EXTRACT(field FROM …)` form is grammar. Anything *not* here that is called as `ident(` is treated
-/// as a user-defined function → consult the oracle (default `Unknown`).
+/// the schema has a routine of that name, or be in [`SHADOWED_WORDS`]. So `extract`
+/// and `case` are not here: only `EXTRACT(field FROM …)` and `CASE … END` are
+/// grammar. Anything *not* here that is called as `ident(` is treated as a
+/// user-defined function → consult the oracle (default `Unknown`).
 fn is_builtin_function(name: &str, verified_local_vector_embedding: bool) -> bool {
     const BUILTINS: &[&str] = &[
         "count",
@@ -1725,7 +1727,6 @@ fn is_builtin_function(name: &str, verified_local_vector_embedding: bool) -> boo
         "regexp_substr",
         "regexp_like",
         "nullif",
-        "case",
         "exists",
         "cardinality",
         "vector_distance",
@@ -1773,6 +1774,133 @@ fn is_builtin_function(name: &str, verified_local_vector_embedding: bool) -> boo
     let name = name.to_ascii_lowercase();
     BUILTINS.contains(&name.as_str())
         || (verified_local_vector_embedding && name == "vector_embedding")
+}
+
+/// Words that the parser or [`is_builtin_function`] takes for SQL before a
+/// parenthesis, although Oracle calls a function, operator or object type of that
+/// name on some release or with some arguments. Checked on Oracle 18c, 21c and 23ai
+/// for every such word. Only the catalog tells what they call.
+const SHADOWED_WORDS: &[&str] = &[
+    "CONNECT_BY_ROOT",
+    "NEW",
+    "REGEXP_LIKE",
+    "REMAINDER",
+    "ROWID",
+    "SOME",
+    "VECTOR_DISTANCE",
+];
+
+fn is_shadowed_word(word: &Word) -> bool {
+    word.quote_style.is_none()
+        && SHADOWED_WORDS
+            .iter()
+            .any(|shadowed| word.value.eq_ignore_ascii_case(shadowed))
+}
+
+/// Words that the engine's grammar takes for constants, although Oracle calls a
+/// function of that name without parentheses.
+const SHADOWED_CONSTANTS: &[&str] = &["MAXVALUE", "MINVALUE"];
+
+/// Whether the tokens are `VERSIONS BETWEEN SCN MINVALUE AND MAXVALUE`, the only place
+/// where Oracle has these constants. With another bound it calls the function.
+fn is_every_version(tokens: &[Token]) -> bool {
+    let words = ["VERSIONS", "BETWEEN", "", "MINVALUE", "AND", "MAXVALUE"];
+    tokens.len() == words.len()
+        && tokens.iter().zip(words).all(|(token, expected)| {
+            matches!(token, Token::Word(word) if word.quote_style.is_none()
+                && (word.value.eq_ignore_ascii_case(expected)
+                    || expected.is_empty()
+                        && ["SCN", "TIMESTAMP"]
+                            .iter()
+                            .any(|kind| word.value.eq_ignore_ascii_case(kind))))
+        })
+}
+
+/// Whether the word is the function `REF` or `VALUE`, which take a row alias.
+fn takes_row_alias(word: &Word) -> bool {
+    word.quote_style.is_none()
+        && ["REF", "VALUE"]
+            .iter()
+            .any(|name| word.value.eq_ignore_ascii_case(name))
+}
+
+/// The name in `REF(name)` and `VALUE(name)`, if `tokens` start with that. Oracle takes
+/// it for a row alias or a routine, and calls the routine although a column has the name.
+fn row_argument(tokens: &[Token]) -> Option<Vec<&Word>> {
+    let [Token::Word(function), Token::LParen, argument @ ..] = tokens else {
+        return None;
+    };
+    if !takes_row_alias(function) {
+        return None;
+    }
+    let end = argument
+        .iter()
+        .position(|token| matches!(token, Token::RParen))?;
+    argument[..end]
+        .split(|token| matches!(token, Token::Period))
+        .map(|part| match part {
+            [Token::Word(word)] => Some(word),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The distinct names that a read takes for SQL or for a column, and Oracle for a
+/// routine if there is one: [`SHADOWED_WORDS`], [`SHADOWED_CONSTANTS`], [`row_argument`].
+fn shadowed_calls(sql: &str) -> Result<Vec<UnprovenName>, PlanMismatch> {
+    let mut tokens = Tokenizer::new(&OracleDialect {}, sql)
+        .tokenize()
+        .map_err(|_| PlanMismatch::UnsupportedShape)?;
+    tokens.retain(|token| !matches!(token, Token::Whitespace(_)));
+    let versions: HashSet<usize> = tokens
+        .windows(6)
+        .enumerate()
+        .filter(|(_, window)| is_every_version(window))
+        .flat_map(|(at, _)| [at + 3, at + 5])
+        .collect();
+    let mut names = BTreeSet::new();
+    for (at, token) in tokens.iter().enumerate() {
+        let Token::Word(word) = token else { continue };
+        if at > 0 && matches!(tokens[at - 1], Token::Period) {
+            continue;
+        }
+        if let Some(argument) = row_argument(&tokens[at..]) {
+            let is_unclear = argument.iter().any(|word| {
+                word.quote_style.is_none()
+                    && (word.value.contains('@') || !folds_alike(&word.value))
+            });
+            names.insert(UnprovenName {
+                parts: argument
+                    .iter()
+                    .map(|word| oracle_name(&word.value, word.quote_style))
+                    .collect(),
+                form: if is_unclear {
+                    UnprovenForm::Unclear
+                } else {
+                    UnprovenForm::Value
+                },
+                is_relation_column: false,
+            });
+            continue;
+        }
+        let name = oracle_name(&word.value, word.quote_style);
+        let form = if is_shadowed_word(word) && matches!(tokens.get(at + 1), Some(Token::LParen)) {
+            UnprovenForm::Call
+        } else if word.quote_style.is_none()
+            && SHADOWED_CONSTANTS.contains(&name.as_str())
+            && !versions.contains(&at)
+        {
+            UnprovenForm::Value
+        } else {
+            continue;
+        };
+        names.insert(UnprovenName {
+            parts: vec![name],
+            form,
+            is_relation_column: false,
+        });
+    }
+    Ok(names.into_iter().collect())
 }
 
 /// Prove the complete Oracle expression stored for a hidden virtual column
@@ -1978,8 +2106,32 @@ struct QueryWords {
     called: HashSet<String>,
     /// Names of columns, relations and aliases, once per occurrence.
     names: HashMap<String, usize>,
+    /// Where a name stands that Oracle never evaluates: a relation, an alias or a
+    /// column that is written to.
+    labels: HashSet<Location>,
+    /// Where the calls stand that `hard_parse_sql_routine_calls` covers, and the
+    /// functions that are read like a table.
+    expression_calls: HashSet<Location>,
+    table_calls: HashSet<Location>,
+    /// Unqualified relations as Oracle looks them up, and the CTEs among them.
+    relations: HashSet<String>,
+    ctes: HashSet<String>,
+    /// Aliases of rows as Oracle looks them up.
+    row_aliases: HashSet<String>,
+    /// Whether the parser took `key : value` of a JSON object for a path into it.
+    has_json_colon: bool,
     /// Whether the text changes rows. Only the names of a query are all reported.
     is_dml: bool,
+}
+
+fn is_row_change(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::Merge { .. }
+    )
 }
 
 impl QueryWords {
@@ -1989,15 +2141,7 @@ impl QueryWords {
         let mut words = Self::default();
         if let Ok(statements) = Parser::parse_sql(&OracleDialect {}, &sql) {
             let _ = statements.visit(&mut words);
-            words.is_dml = statements.iter().any(|statement| {
-                matches!(
-                    statement,
-                    Statement::Insert(_)
-                        | Statement::Update(_)
-                        | Statement::Delete(_)
-                        | Statement::Merge { .. }
-                )
-            });
+            words.is_dml = statements.iter().any(is_row_change);
             return Some(words);
         }
         let mut parser = Parser::new(&OracleDialect {}).try_with_sql(&sql).ok()?;
@@ -2018,6 +2162,37 @@ impl QueryWords {
         }
     }
 
+    fn label(&mut self, ident: &Ident) {
+        self.labels.insert(ident.span.start);
+        self.name(ident);
+    }
+
+    fn written(&mut self, column: &sqlparser::ast::ObjectName) {
+        if let Some(first) = column.0.first().and_then(|part| part.as_ident()) {
+            self.labels.insert(first.span.start);
+        }
+    }
+
+    fn assigned(&mut self, assignments: &[Assignment]) {
+        for assignment in assignments {
+            match &assignment.target {
+                AssignmentTarget::ColumnName(column) => self.written(column),
+                AssignmentTarget::Tuple(columns) => {
+                    columns.iter().for_each(|column| self.written(column));
+                }
+            }
+        }
+    }
+
+    fn table_call(&mut self, name: &sqlparser::ast::ObjectName) {
+        if let Some(first) = name.0.first().and_then(|part| part.as_ident()) {
+            self.table_calls.insert(first.span.start);
+        }
+        if let Some(name) = Self::object(name) {
+            self.call(&name.value);
+        }
+    }
+
     fn call(&mut self, word: &str) {
         self.called.insert(word.to_ascii_uppercase());
     }
@@ -2033,10 +2208,12 @@ impl QueryWords {
         if let Some(alias) = alias {
             // Followed by its column list, it is not a bare word.
             if alias.columns.is_empty() {
-                self.name(&alias.name);
+                self.label(&alias.name);
+            } else {
+                self.labels.insert(alias.name.span.start);
             }
             for column in &alias.columns {
-                self.name(&column.name);
+                self.label(&column.name);
             }
         }
     }
@@ -2059,7 +2236,7 @@ impl QueryWords {
                 join_constraint(&join.join_operator)
             {
                 for column in columns.iter().filter_map(Self::object) {
-                    self.name(column);
+                    self.label(column);
                 }
             }
         }
@@ -2085,8 +2262,48 @@ fn join_constraint(
 impl Visitor for QueryWords {
     type Break = ();
 
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Self::Break> {
+        match statement {
+            Statement::Update(update) => self.assigned(&update.assignments),
+            Statement::Insert(insert) => {
+                insert.columns.iter().for_each(|name| self.written(name));
+                self.assigned(&insert.assignments);
+                let alias = insert.table_alias.iter().map(|table| &table.alias);
+                for name in insert.after_columns.iter().chain(alias) {
+                    self.labels.insert(name.span.start);
+                }
+                self.row_aliases.extend(
+                    insert
+                        .table_alias
+                        .iter()
+                        .map(|table| oracle_name(&table.alias.value, table.alias.quote_style)),
+                );
+            }
+            Statement::Merge(merge) => {
+                for clause in &merge.clauses {
+                    match &clause.action {
+                        MergeAction::Insert(insert) => {
+                            insert.columns.iter().for_each(|name| self.written(name));
+                        }
+                        MergeAction::Update(MergeUpdateExpr {
+                            kind: MergeUpdateKind::Set(assignments),
+                            ..
+                        }) => self.assigned(assignments),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
         for table in query.with.iter().flat_map(|with| &with.cte_tables) {
+            self.ctes.insert(oracle_name(
+                &table.alias.name.value,
+                table.alias.name.quote_style,
+            ));
             self.alias(Some(&table.alias));
         }
         ControlFlow::Continue(())
@@ -2095,11 +2312,11 @@ impl Visitor for QueryWords {
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
         for item in &select.projection {
             if let sqlparser::ast::SelectItem::ExprWithAlias { alias, .. } = item {
-                self.name(alias);
+                self.label(alias);
             }
         }
         for window in &select.named_window {
-            self.name(&window.0);
+            self.label(&window.0);
         }
         for table in &select.from {
             self.joins(table);
@@ -2111,28 +2328,35 @@ impl Visitor for QueryWords {
         &mut self,
         relation: &sqlparser::ast::ObjectName,
     ) -> ControlFlow<Self::Break> {
-        if let Some(name) = Self::object(relation) {
+        self.written(relation);
+        if let [part] = relation.0.as_slice()
+            && let Some(name) = part.as_ident()
+        {
             self.name(name);
+            if name.quote_style.is_some() || folds_alike(&name.value) {
+                self.relations
+                    .insert(oracle_name(&name.value, name.quote_style));
+            }
         }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+        self.row_aliases.extend(
+            factor_alias(factor)
+                .map(|alias| oracle_name(&alias.name.value, alias.name.quote_style)),
+        );
         match factor {
             TableFactor::Table {
                 name, args, alias, ..
             } => {
-                if args.is_some()
-                    && let Some(name) = Self::object(name)
-                {
-                    self.call(&name.value);
+                if args.is_some() {
+                    self.table_call(name);
                 }
                 self.alias(alias.as_ref());
             }
             TableFactor::Function { name, alias, .. } => {
-                if let Some(name) = Self::object(name) {
-                    self.call(&name.value);
-                }
+                self.table_call(name);
                 self.alias(alias.as_ref());
             }
             TableFactor::Derived { alias, .. } | TableFactor::NestedJoin { alias, .. } => {
@@ -2150,7 +2374,7 @@ impl Visitor for QueryWords {
                 };
                 for item in aggregate_functions.iter().chain(values) {
                     if let Some(alias) = &item.alias {
-                        self.name(alias);
+                        self.label(alias);
                     }
                 }
                 self.alias(alias.as_ref());
@@ -2167,6 +2391,9 @@ impl Visitor for QueryWords {
         match expr {
             Expr::Identifier(name) => self.name(name),
             Expr::Function(function) => {
+                if let Some(first) = function.name.0.first().and_then(|part| part.as_ident()) {
+                    self.expression_calls.insert(first.span.start);
+                }
                 if let Some(name) = Self::object(&function.name) {
                     // Oracle evaluates these built-ins without parentheses.
                     if matches!(function.args, FunctionArguments::None)
@@ -2178,21 +2405,32 @@ impl Visitor for QueryWords {
                     }
                 }
                 match &function.over {
-                    Some(sqlparser::ast::WindowType::NamedWindow(name)) => self.name(name),
+                    Some(sqlparser::ast::WindowType::NamedWindow(name)) => self.label(name),
                     Some(sqlparser::ast::WindowType::WindowSpec(window)) => {
                         if let Some(name) = &window.window_name {
-                            self.name(name);
+                            self.label(name);
                         }
                     }
                     None => {}
                 }
                 if let FunctionArguments::List(list) = &function.args {
                     for argument in &list.args {
-                        if let FunctionArg::Named { name, .. } = argument {
-                            self.name(name);
+                        match argument {
+                            FunctionArg::Named {
+                                name,
+                                operator: FunctionArgOperator::RightArrow,
+                                ..
+                            } => self.label(name),
+                            // `JSON_OBJECT(name VALUE 1)` evaluates the name.
+                            FunctionArg::Named { name, .. } => self.name(name),
+                            _ => {}
                         }
                     }
                 }
+            }
+            Expr::JsonAccess { path, .. } => {
+                self.has_json_colon |=
+                    !matches!(path.path.first(), Some(JsonPathElem::Bracket { .. }));
             }
             // `INTERVAL id` and `TIME "x"` are a call with an alias in Oracle.
             Expr::Interval(interval) if !matches!(interval.value.as_ref(), Expr::Value(value) if is_string(&value.value)) =>
@@ -2211,6 +2449,67 @@ impl Visitor for QueryWords {
         }
         ControlFlow::Continue(())
     }
+}
+
+fn factor_alias(factor: &TableFactor) -> Option<&TableAlias> {
+    match factor {
+        TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::JsonTable { alias, .. }
+        | TableFactor::OpenJsonTable { alias, .. }
+        | TableFactor::NestedJoin { alias, .. }
+        | TableFactor::Pivot { alias, .. }
+        | TableFactor::Unpivot { alias, .. }
+        | TableFactor::MatchRecognize { alias, .. }
+        | TableFactor::XmlTable { alias, .. }
+        | TableFactor::SemanticView { alias, .. } => alias.as_ref(),
+        TableFactor::UnpivotExpr { .. } => None,
+    }
+}
+
+/// The method call whose argument list opens at `open`: `(expr).name(`, or
+/// `alias.name(` where Oracle prefers the row to a package or schema of that name.
+///
+/// No routine proof covers a method, so its reference starts with a parenthesis,
+/// which no routine name does. See [`is_method_call`].
+fn method_call(toks: &[&Token], open: usize, words: &QueryWords) -> Option<ObjectRef> {
+    // An outer join mark, as in `alias.column(+)`.
+    if matches!(toks.get(open + 1), Some(Token::Plus))
+        && matches!(toks.get(open + 2), Some(Token::RParen))
+    {
+        return None;
+    }
+    let is_dot = |at: usize| matches!(toks[at], Token::Period);
+    let mut start = open - 1;
+    while start >= 2 && is_dot(start - 1) && matches!(toks[start - 2], Token::Word(_)) {
+        start -= 2;
+    }
+    let path =
+        |from: usize| -> String { toks[from..open].iter().map(ToString::to_string).collect() };
+    let before = start.checked_sub(1).map(|at| toks[at]);
+    if matches!(before, Some(Token::Period | Token::Colon)) {
+        return Some(ObjectRef::new(None, format!("(object).{}", path(start))));
+    }
+    let Token::Word(root) = toks[start] else {
+        return None;
+    };
+    let is_row = || {
+        words
+            .row_aliases
+            .contains(&oracle_name(&root.value, root.quote_style))
+            || (root.quote_style.is_none() && !folds_alike(&root.value))
+    };
+    (start + 1 < open && is_row())
+        .then(|| ObjectRef::new(None, format!("({root}){}", path(start + 1))))
+}
+
+/// Whether `call` is a method of an object value or a value in a JSON object, which
+/// have no routine proof.
+fn is_method_call(call: &ObjectRef) -> bool {
+    call.schema.is_none() && call.name.starts_with('(')
 }
 
 /// Whether the parenthesis at `open` starts the column list of a CTE:
@@ -2261,10 +2560,14 @@ fn user_defined_calls(sql: &str, verified_local_vector_embedding: bool) -> Vec<O
             && (!words.called.contains(&word) || is_builtin_function(&word, false))
     };
     let mut calls = Vec::new();
+    // Oracle evaluates the name after the colon, and the parser does not report it.
+    if words.has_json_colon {
+        calls.push(ObjectRef::new(None, "(key):value"));
+    }
     // Oracle needs no parentheses to call a routine. A keyword without them must be
     // syntax, a bind name or one of the names the parser reported. Text it cannot
     // read is not checked: the read path only gets there with the analysis text.
-    // Neither is DML, which needs READ_WRITE whatever it calls.
+    // DML has `dml_unproven_names` for these.
     for (i, token) in toks.iter().enumerate().filter(|_| is_checked) {
         let is_dotted = |at: Option<usize>| {
             at.and_then(|at| toks.get(at))
@@ -2293,6 +2596,10 @@ fn user_defined_calls(sql: &str, verified_local_vector_embedding: bool) -> Vec<O
             continue;
         }
         if let Token::Word(name) = toks[i - 1] {
+            if let Some(call) = method_call(&toks, i, &words) {
+                calls.push(call);
+                continue;
+            }
             let is_qualified = i >= 3
                 && matches!(toks[i - 2], Token::Period)
                 && matches!(toks[i - 3], Token::Word(_));
@@ -2313,7 +2620,7 @@ fn user_defined_calls(sql: &str, verified_local_vector_embedding: bool) -> Vec<O
             // so it is NEVER skipped — closing the headline `billing.purge()`
             // fail-open. A *bare* keyword is skipped only where Oracle has that
             // syntax and the parser saw no call (AS/IN/VALUES/OVER/OR/JOIN/…).
-            // `(object).name(` is a member call, which no built-in is.
+            // A dotted name is no built-in.
             let is_member = i >= 2 && matches!(toks[i - 2], Token::Period);
             if !is_member
                 && name.keyword != Keyword::NoKeyword
@@ -2393,12 +2700,275 @@ fn user_defined_calls(sql: &str, verified_local_vector_embedding: bool) -> Vec<O
 /// effects before asking Oracle to hard-parse the statement. Tokenization
 /// failures are surfaced so callers can refuse rather than treating an empty
 /// result as proof that the statement has no calls. A routine named without
-/// parentheses in DML is not reported.
+/// parentheses in DML is not reported; see [`dml_unproven_names`].
 pub fn hard_parse_user_calls(sql: &str) -> Result<Vec<ObjectRef>, PlanMismatch> {
     Tokenizer::new(&OracleDialect {}, sql)
         .tokenize()
         .map_err(|_| PlanMismatch::UnsupportedShape)?;
     Ok(user_defined_calls(sql, false))
+}
+
+/// Unquoted words that never name a routine, with or without parentheses unless they
+/// are in [`SHADOWED_WORDS`]: Oracle reserves them or evaluates them itself. Checked on
+/// Oracle 18c, 21c and 23ai against functions of the same names. Most built-ins are not
+/// here, because Oracle calls a user's `RANK` or `COUNT` where the parentheses are missing.
+#[rustfmt::skip]
+const NEVER_ROUTINES: &[&str] = &[
+    "ALL", "AND", "ANY", "AS", "ASC", "BETWEEN", "BY", "CHAR", "CONNECT", "CURRENT_DATE",
+    "CURRENT_TIMESTAMP", "DATE", "DBTIMEZONE", "DECIMAL", "DEFAULT", "DELETE", "DESC", "DISTINCT",
+    "ELSE", "EXISTS", "FLOAT", "FOR", "FROM", "GROUP", "HAVING", "IN", "INSERT",
+    "INTEGER", "INTERSECT", "INTO", "IS", "LEVEL", "LIKE", "LOCALTIMESTAMP", "LONG", "MINUS",
+    "NOT", "NOWAIT", "NULL", "NUMBER", "OF", "ON", "OPTION", "OR", "ORDER", "PRIOR", "RAW",
+    "ROWID", "ROWNUM", "SELECT", "SESSIONTIMEZONE", "SET", "SMALLINT", "START", "SYSDATE",
+    "SYSTIMESTAMP", "TABLE", "THEN", "TO", "UID", "UNION", "UNIQUE", "UPDATE", "USER", "VALUES",
+    "VARCHAR", "VARCHAR2", "WHERE", "WITH",
+];
+
+/// A name as Oracle looks it up in its catalog.
+fn oracle_name(word: &str, quote_style: Option<char>) -> String {
+    if quote_style.is_some() {
+        return word.to_owned();
+    }
+    // Oracle folds letter by letter, so `ß` stays as it is.
+    word.chars()
+        .map(|letter| {
+            let mut upper = letter.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(upper), None) => upper,
+                _ => letter,
+            }
+        })
+        .collect()
+}
+
+/// Whether [`oracle_name`] is right on every release. Oracle's tables differ for
+/// rare letters, and a database character set can lack the uppercase letter.
+fn folds_alike(word: &str) -> bool {
+    word.chars().all(|letter| {
+        let mut upper = letter.to_uppercase();
+        ascii_fold_is_exact(letter.encode_utf8(&mut [0; 4]))
+            || matches!(letter, 'à'..='þ' | 'ā'..='ž' | 'ά'..='ώ' | 'а'..='џ')
+                && upper
+                    .next()
+                    .is_some_and(|upper| upper.to_lowercase().eq([letter]))
+                && upper.next().is_none()
+    })
+}
+
+/// Whether an unquoted name needs no more than its ASCII letters in uppercase to
+/// be the name that Oracle looks up. False for `größe`: Oracle reads `GRÖßE`.
+#[must_use]
+pub fn ascii_fold_is_exact(word: &str) -> bool {
+    word.chars()
+        .all(|letter| letter.is_ascii() || letter == 'ß' || letter.to_uppercase().eq([letter]))
+}
+
+/// Where words stand that are syntax in this place, whatever functions exist:
+/// `EXTRACT(YEAR FROM …)` and `INTERVAL '1' DAY(3) TO SECOND`.
+fn datetime_syntax(tokens: &[TokenWithSpan]) -> HashSet<usize> {
+    const UNITS: &[&str] = &["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"];
+    const ZONE: &[&str] = &[
+        "TIMEZONE_HOUR",
+        "TIMEZONE_MINUTE",
+        "TIMEZONE_REGION",
+        "TIMEZONE_ABBR",
+    ];
+    let token = |at: usize| tokens.get(at).map(|token| &token.token);
+    let is_word = |at: usize, words: &[&str]| {
+        matches!(token(at), Some(Token::Word(found)) if found.quote_style.is_none()
+            && words.iter().any(|word| found.value.eq_ignore_ascii_case(word)))
+    };
+    let mut syntax = HashSet::new();
+    for at in 0..tokens.len() {
+        if at > 0 && matches!(token(at - 1), Some(Token::Period | Token::Colon)) {
+            continue;
+        }
+        if is_word(at, &["EXTRACT"])
+            && matches!(token(at + 1), Some(Token::LParen))
+            && (is_word(at + 2, UNITS) || is_word(at + 2, ZONE))
+            && is_word(at + 3, &["FROM"])
+        {
+            syntax.extend([at, at + 2]);
+        }
+        if is_word(at, &["INTERVAL"])
+            && matches!(token(at + 1), Some(Token::SingleQuotedString(_)))
+            && is_word(at + 2, UNITS)
+        {
+            syntax.extend([at, at + 2]);
+            let mut next = at + 3;
+            // The precision, such as `(3)` or `(2, 6)`.
+            if matches!(token(next), Some(Token::LParen)) {
+                next += 1;
+                while matches!(token(next), Some(Token::Number(..) | Token::Comma)) {
+                    next += 1;
+                }
+                next += 1;
+            }
+            if is_word(next, &["TO"]) && is_word(next + 1, UNITS) {
+                syntax.insert(next + 1);
+            }
+        }
+    }
+    syntax
+}
+
+/// How a name stands in the statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UnprovenForm {
+    /// Without parentheses: a column or a routine, which only the catalog tells.
+    Value,
+    /// One word before a parenthesis: SQL syntax or a routine, which only the
+    /// catalog tells.
+    Call,
+    /// A function that is read like a table, or a method of an object value. No
+    /// SQL syntax looks like this.
+    Routine,
+    /// With a database link. Only a routine or a sequence has one here.
+    Remote,
+    /// Without quotes, with letters whose uppercase depends on the database.
+    Unclear,
+}
+
+/// A name in DML that Oracle may call without a routine proof.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UnprovenName {
+    /// `a`, `a.b`, …: uppercase unless quoted, without the database link.
+    pub parts: Vec<String>,
+    /// How the name stands in the statement.
+    pub form: UnprovenForm,
+    /// Whether the first part is also a relation of this statement. A schema
+    /// object of that name is then a table or view, not a package.
+    pub is_relation_column: bool,
+}
+
+/// The distinct names in an INSERT, UPDATE, DELETE or MERGE that Oracle may call
+/// although [`hard_parse_sql_routine_calls`] does not report them: names without
+/// parentheses, and calls that the parser does not read as a function expression.
+/// Empty for every other statement.
+///
+/// The names come from the tokens, because the parser reads words as syntax that
+/// Oracle takes for names. Left out are binds, sequence values, words that Oracle
+/// never takes for a routine, and the places where the parser reports a relation,
+/// an alias or a column that is written to. Keywords can be in the list: the
+/// caller asks the catalog what they are.
+pub fn dml_unproven_names(sql: &str) -> Result<Vec<UnprovenName>, PlanMismatch> {
+    if exceeds_sqlparser_square_bracket_budget(sql) {
+        return Err(PlanMismatch::ParserWorkBudgetExceeded);
+    }
+    let statements =
+        Parser::parse_sql(&OracleDialect {}, sql).map_err(|_| PlanMismatch::UnsupportedShape)?;
+    if !statements.iter().any(is_row_change) {
+        return Ok(Vec::new());
+    }
+    let mut words = QueryWords::default();
+    let _ = statements.visit(&mut words);
+    let mut tokens = Tokenizer::new(&OracleDialect {}, sql)
+        .tokenize_with_location()
+        .map_err(|_| PlanMismatch::UnsupportedShape)?;
+    tokens.retain(|token| !matches!(token.token, Token::Whitespace(_)));
+    let token = |at: usize| tokens.get(at).map(|token| &token.token);
+    let syntax = datetime_syntax(&tokens);
+    let mut names = BTreeSet::new();
+    // The first word is the verb.
+    let mut next = 1;
+    while next < tokens.len() {
+        let start = next;
+        next += 1;
+        if syntax.contains(&start) {
+            continue;
+        }
+        let Some(Token::Word(first)) = token(start) else {
+            continue;
+        };
+        let mut chain = vec![first];
+        while matches!(token(next), Some(Token::Period))
+            && let Some(Token::Word(word)) = token(next + 1)
+        {
+            chain.push(word);
+            next += 2;
+        }
+        // Oracle takes `(+)` for a join mark and still calls the function before it.
+        let is_call = matches!(token(next), Some(Token::LParen))
+            && !(matches!(token(next + 1), Some(Token::Plus))
+                && matches!(token(next + 2), Some(Token::RParen)));
+        // The parser reads the word after these operators as an alias.
+        let is_operand = matches!(token(start - 1), Some(Token::Word(word))
+            if word.quote_style.is_none()
+                && ["UNIQUE", "PRIOR", "CONNECT_BY_ROOT"]
+                    .iter()
+                    .any(|operator| word.value.eq_ignore_ascii_case(operator)));
+        let at = tokens[start].span.start;
+        let is_table_call = is_call && words.table_calls.contains(&at);
+        // After a parenthesis, as in `VALUE(t).name(…)`. Oracle has no method
+        // call without parentheses.
+        let is_method = matches!(token(start - 1), Some(Token::Period));
+        let is_shadowed = is_call && chain.len() == 1 && is_shadowed_word(first);
+        if matches!(token(start - 1), Some(Token::Colon))
+            || matches!(token(next), Some(Token::Period))
+            || (is_method && !is_call)
+            || (is_call && !is_method && !is_shadowed && words.expression_calls.contains(&at))
+            || (words.labels.contains(&at) && !is_operand && !is_table_call)
+        {
+            continue;
+        }
+        let mut parts = Vec::new();
+        let mut is_remote = false;
+        let mut is_unclear = false;
+        for word in &chain {
+            // The tokenizer keeps `fn@link` in one word. A domain can follow.
+            let linked = word
+                .value
+                .split_once('@')
+                .filter(|_| word.quote_style.is_none());
+            let local = linked.map_or(word.value.as_str(), |(name, _)| name);
+            parts.push(oracle_name(local, word.quote_style));
+            is_unclear |= word.quote_style.is_none() && !folds_alike(local);
+            if linked.is_some() {
+                is_remote = true;
+                break;
+            }
+        }
+        let is_skipped = match parts.as_slice() {
+            _ if is_method => false,
+            [name] => {
+                first.quote_style.is_none()
+                    && !is_remote
+                    && !is_shadowed
+                    && (NEVER_ROUTINES.contains(&name.as_str())
+                        || (is_call && is_builtin_function(name, false)))
+            }
+            [.., last] => !is_call && matches!(last.as_str(), "NEXTVAL" | "CURRVAL"),
+            [] => true,
+        };
+        if !is_skipped {
+            let form = if is_remote {
+                UnprovenForm::Remote
+            } else if is_unclear {
+                UnprovenForm::Unclear
+            } else if is_method || is_table_call || (is_call && parts.len() > 1) {
+                UnprovenForm::Routine
+            } else if is_call {
+                UnprovenForm::Call
+            } else {
+                UnprovenForm::Value
+            };
+            let is_row_argument = matches!(
+                (token(start.wrapping_sub(2)), token(start - 1), token(next)),
+                (Some(Token::Word(function)), Some(Token::LParen), Some(Token::RParen))
+                    if takes_row_alias(function)
+            );
+            let is_relation_column = parts.len() > 1
+                && !is_row_argument
+                && words.relations.contains(&parts[0])
+                && !words.ctes.contains(&parts[0]);
+            names.insert(UnprovenName {
+                parts,
+                form,
+                is_relation_column,
+            });
+        }
+    }
+    Ok(names.into_iter().collect())
 }
 
 /// A SQL intrinsic with exactly one primitive positional bind cannot invoke an
@@ -2485,10 +3055,12 @@ pub fn hard_parse_sql_routine_calls(sql: &str) -> Result<Vec<ObjectRef>, PlanMis
     }
     let mut calls = hard_parse_user_calls(sql)?;
     calls.retain(|call| {
-        names.0.contains(&match &call.schema {
-            Some(schema) => format!("{schema}.{}", call.name).to_ascii_uppercase(),
-            None => call.name.to_ascii_uppercase(),
-        })
+        // The parser splits some paths, so it cannot confirm every method.
+        is_method_call(call)
+            || names.0.contains(&match &call.schema {
+                Some(schema) => format!("{schema}.{}", call.name).to_ascii_uppercase(),
+                None => call.name.to_ascii_uppercase(),
+            })
     });
     Ok(calls)
 }
@@ -3815,7 +4387,8 @@ pub fn semantic_read_plan_checked_with_shape(
     let [sqlparser::ast::Statement::Query(query)] = statements.as_slice() else {
         return Err(PlanMismatch::UnsupportedShape);
     };
-    let plan = query_blocks::build(query)?;
+    let mut plan = query_blocks::build(query)?;
+    plan.shadowed_calls = shadowed_calls(sql)?;
     planned_relations_match_base_objects(&plan, &query_base_objects(query))?;
     let mut value_check = SemanticValueVisitor::default();
     let _ = query.visit(&mut value_check);
@@ -4871,7 +5444,7 @@ impl Classifier {
                 None => call.name.clone(),
             }
             .to_ascii_uppercase();
-            if !names.0.contains(&key) {
+            if !is_method_call(&call) && !names.0.contains(&key) {
                 continue;
             }
             if let Some(effects) = self.oracle.routine_call_effects(&call) {
@@ -7751,6 +8324,603 @@ mod tests {
         assert!(hard_parse_sql_routine_calls("INSERT INTO app.t(").is_err());
     }
 
+    fn unproven_names(sql: &str) -> Vec<String> {
+        dml_unproven_names(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
+            .iter()
+            .map(|name| name.parts.join("."))
+            .collect()
+    }
+
+    #[test]
+    fn dml_reports_every_name_oracle_calls_without_parentheses() {
+        // Each of these ran the function on Oracle 23ai.
+        for (sql, name) in [
+            ("UPDATE ta SET id = fx WHERE id = 1", "FX"),
+            ("UPDATE ta SET id = 1 WHERE id = fx", "FX"),
+            ("UPDATE ta SET id = 1 WHERE id = fx(+)", "FX"),
+            ("UPDATE ta SET id = app.fx WHERE id = 1", "APP.FX"),
+            ("UPDATE ta SET id = app.pkg.fx WHERE id = 1", "APP.PKG.FX"),
+            ("UPDATE ta SET id = \"Fx\" WHERE id = 1", "Fx"),
+            ("UPDATE ta SET id = größe WHERE id = 1", "GRÖßE"),
+            (
+                "UPDATE ta SET (id) = (SELECT fx FROM tb) WHERE id = 1",
+                "FX",
+            ),
+            ("DELETE FROM ta WHERE id = fx", "FX"),
+            ("DELETE ta WHERE id = fx", "FX"),
+            ("INSERT INTO ta VALUES (fx)", "FX"),
+            ("INSERT INTO ta SELECT fx FROM tb", "FX"),
+            ("INSERT INTO ta SELECT * FROM TABLE(fx)", "FX"),
+            ("INSERT INTO ta SELECT id FROM tb ORDER BY fx", "FX"),
+            (
+                "MERGE INTO ta x USING tb y ON (x.id = fx) WHEN MATCHED THEN UPDATE SET x.n = 1",
+                "FX",
+            ),
+            (
+                "MERGE INTO ta x USING tb y ON (x.id = y.id) WHEN MATCHED THEN UPDATE SET x.n = fx",
+                "FX",
+            ),
+            (
+                "MERGE INTO ta x USING tb y ON (x.id = y.id) WHEN NOT MATCHED THEN INSERT (id) VALUES (fx)",
+                "FX",
+            ),
+            // Words that the parser takes for syntax or a built-in.
+            (
+                "UPDATE ta SET id = session_user WHERE id = 1",
+                "SESSION_USER",
+            ),
+            ("UPDATE ta SET id = notify WHERE id = 1", "NOTIFY"),
+            ("UPDATE ta SET id = rank WHERE id = 1", "RANK"),
+            ("INSERT INTO ta SELECT count FROM tb", "COUNT"),
+            ("INSERT INTO ta SELECT uuid \"X\" FROM tb", "UUID"),
+            // The parser takes the function for an alias of the operator.
+            ("INSERT INTO ta SELECT UNIQUE fx FROM tb", "FX"),
+            (
+                "INSERT INTO ta SELECT PRIOR fx FROM tb CONNECT BY LEVEL < 2",
+                "FX",
+            ),
+            (
+                "INSERT INTO ta SELECT CONNECT_BY_ROOT fx FROM tb CONNECT BY LEVEL < 2",
+                "FX",
+            ),
+            // The same word as a label elsewhere does not hide the call.
+            ("UPDATE fx SET fx = fx WHERE id = 1", "FX"),
+            ("INSERT INTO ta (fx) SELECT fx AS fx FROM tb fx", "FX"),
+            (
+                "MERGE INTO ta fx USING tb y ON (fx.id = y.id) WHEN MATCHED THEN UPDATE SET fx.n = fx",
+                "FX",
+            ),
+        ] {
+            let names = unproven_names(sql);
+            assert!(names.iter().any(|found| found == name), "{sql}: {names:?}");
+        }
+    }
+
+    #[test]
+    fn dml_reports_a_word_that_only_some_releases_reserve() {
+        // Oracle 18c calls a function EXCEPT, and 18c and 21c a VECTOR_DISTANCE.
+        assert_eq!(
+            unproven_names("UPDATE ta SET id = except WHERE n = 1"),
+            ["EXCEPT", "N"]
+        );
+        let sql = "UPDATE ta SET id = vector_distance(:1, :2) WHERE n = 1";
+        let names = dml_unproven_names(sql).unwrap();
+        assert!(
+            names
+                .iter()
+                .any(|name| name.parts == ["VECTOR_DISTANCE"] && name.form == UnprovenForm::Call),
+            "{names:?}"
+        );
+    }
+
+    /// Each of these ran a routine of that name on Oracle 18c, 21c or 23ai.
+    const SHADOWED: [(&str, &str); 4] = [
+        ("vector_distance(v, '1')", "VECTOR_DISTANCE"),
+        ("REMAINDER /* c */ (v, 1)", "REMAINDER"),
+        ("CASE WHEN REGEXP_LIKE(v, 'x') THEN 1 END", "REGEXP_LIKE"),
+        ("ROWID(v)", "ROWID"),
+    ];
+
+    #[test]
+    fn a_read_plan_names_the_calls_that_only_look_built_in() {
+        for (value, word) in SHADOWED {
+            for sql in [
+                format!("SELECT {value} AS x FROM ta t"),
+                format!("SELECT id FROM ta t WHERE id IN (SELECT {value} FROM tb)"),
+            ] {
+                let plan = semantic_read_plan_checked(&sql).unwrap();
+                let found: Vec<_> = plan.shadowed_calls.iter().collect();
+                assert!(
+                    matches!(found[..], [call] if call.parts == [word] && call.form == UnprovenForm::Call),
+                    "{sql}: {found:?}"
+                );
+            }
+        }
+        for sql in [
+            "SELECT NVL(v, '1'), COUNT(*) FROM ta t WHERE ROWID = :1 GROUP BY v",
+            "SELECT t.value, value, remainder FROM ta t",
+            "SELECT 'REF(id)' FROM ta t -- REMAINDER(id)",
+            "SELECT t.value, REF(t.id + 1), VALUE((id)) FROM ta t",
+            "SELECT t.maxvalue, \"MINVALUE\", CONNECT_BY_ROOT id FROM ta t CONNECT BY PRIOR id = v",
+            // These need a routine proof already.
+            "SELECT \"VECTOR_DISTANCE\"(v) FROM ta t",
+            "SELECT app.remainder(v) FROM ta t",
+        ] {
+            let plan = semantic_read_plan_checked(sql).unwrap();
+            assert_eq!(plan.shadowed_calls, [], "{sql}");
+        }
+        // Oracle calls a function ID here, although the table has a column ID.
+        for (value, parts) in [
+            ("REF(id)", &["ID"][..]),
+            ("value /* c */ ( \"Id\" )", &["Id"]),
+            ("VALUE(p.id)", &["P", "ID"]),
+            ("REF(app.p.id)", &["APP", "P", "ID"]),
+        ] {
+            let plan = semantic_read_plan_checked(&format!("SELECT {value} FROM ta p")).unwrap();
+            let expected = UnprovenName {
+                parts: parts.iter().map(ToString::to_string).collect(),
+                form: UnprovenForm::Value,
+                is_relation_column: false,
+            };
+            assert_eq!(plan.shadowed_calls, [expected], "{value}");
+        }
+        for value in ["REF(kᾀ)", "VALUE(id@far)"] {
+            let names = shadowed_calls(&format!("SELECT {value} FROM ta t")).unwrap();
+            assert_eq!(names[0].form, UnprovenForm::Unclear, "{value}");
+        }
+        // Oracle has the two constants only as the bounds of all versions of a row.
+        for (clause, expected) in [
+            ("VERSIONS BETWEEN SCN MINVALUE AND MAXVALUE", 0),
+            ("VERSIONS BETWEEN timestamp minvalue AND maxvalue t", 0),
+            ("VERSIONS BETWEEN SCN MAXVALUE AND MINVALUE", 2),
+            ("VERSIONS BETWEEN SCN (MINVALUE) AND MAXVALUE", 2),
+            ("VERSIONS BETWEEN SCN 1 AND MAXVALUE", 1),
+            ("AS OF SCN MAXVALUE", 1),
+            ("WHERE id BETWEEN MINVALUE AND MAXVALUE", 2),
+        ] {
+            let names = shadowed_calls(&format!("SELECT id FROM ta {clause}")).unwrap();
+            assert_eq!(names.len(), expected, "{clause}: {names:?}");
+        }
+        // Only the served engine can read these; see `read_executor`.
+        for (sql, word) in [
+            ("SELECT 1 + SOME(v) FROM ta t", "SOME"),
+            ("SELECT NEW(v IN v) FROM ta t", "NEW"),
+            (
+                "SELECT - CONNECT_BY_ROOT(v IN v) FROM ta t",
+                "CONNECT_BY_ROOT",
+            ),
+            (
+                "SELECT MAX(id) KEEP (DENSE_RANK LAST ORDER BY maxvalue) FROM ta t",
+                "MAXVALUE",
+            ),
+            (
+                "SELECT MAX(id) KEEP (DENSE_RANK LAST ORDER BY id, MINVALUE) FROM ta t",
+                "MINVALUE",
+            ),
+        ] {
+            assert!(semantic_read_plan_checked(sql).is_err());
+            assert_eq!(shadowed_calls(sql).unwrap()[0].parts, [word]);
+        }
+    }
+
+    #[test]
+    fn dml_reports_the_calls_that_only_look_built_in() {
+        for (value, word) in SHADOWED {
+            for sql in [
+                format!("UPDATE ta SET id = {value} WHERE n = 1"),
+                format!("DELETE FROM ta WHERE id = {value}"),
+                format!("INSERT INTO ta (id) SELECT {value} FROM tb"),
+            ] {
+                let names = dml_unproven_names(&sql).unwrap();
+                assert!(
+                    names
+                        .iter()
+                        .any(|name| name.parts == [word] && name.form == UnprovenForm::Call),
+                    "{sql}: {names:?}"
+                );
+            }
+        }
+        assert!(unproven_names("DELETE FROM ta WHERE ROWID = :1").is_empty());
+        for (value, is_column) in [
+            ("REF(ta.id)", false),
+            ("value(ta.id)", false),
+            ("NVL(ta.id, 1)", true),
+        ] {
+            let names = dml_unproven_names(&format!("DELETE FROM ta WHERE id = {value}")).unwrap();
+            let name = names
+                .iter()
+                .find(|name| name.parts == ["TA", "ID"])
+                .unwrap();
+            assert_eq!(name.is_relation_column, is_column, "{value}");
+        }
+    }
+
+    #[test]
+    fn dml_reports_a_json_key_and_not_a_parameter_name() {
+        // Each of these ran the function on Oracle 18c, 21c and 23ai.
+        for (value, name) in [
+            ("JSON_OBJECT(fx VALUE 1)", "FX"),
+            ("JSON_OBJECT(\"Fx\" VALUE 1)", "Fx"),
+            ("(SELECT JSON_OBJECTAGG(fx VALUE 1) FROM tb)", "FX"),
+            ("(SELECT JSON_OBJECTAGG(\"Fx\" VALUE 1) FROM tb)", "Fx"),
+        ] {
+            let sql = format!("UPDATE ta SET v = {value} WHERE n = 1");
+            let names = unproven_names(&sql);
+            assert!(names.iter().any(|found| found == name), "{sql}: {names:?}");
+        }
+        assert_eq!(
+            unproven_names("UPDATE ta SET v = app.opt(fx => 1) WHERE n = 1"),
+            ["N"]
+        );
+    }
+
+    #[test]
+    fn datetime_fields_are_syntax_only_in_their_own_place() {
+        for value in [
+            "EXTRACT(YEAR FROM d)",
+            "EXTRACT(timezone_hour FROM d)",
+            "d + INTERVAL '1' YEAR",
+            "d + INTERVAL '1-2' YEAR TO MONTH",
+            "d + INTERVAL '1' DAY(3)",
+            "d + INTERVAL '1 2' DAY(3) TO HOUR",
+            "d + INTERVAL '1 2:3:4.5' DAY TO SECOND(2)",
+            "INTERVAL '1' HOUR + INTERVAL '1' MINUTE + d",
+        ] {
+            let sql = format!("UPDATE ta SET v = {value} WHERE n = 1");
+            assert_eq!(unproven_names(&sql), ["D", "N"], "{sql}");
+        }
+        // Each of these ran the function of that name.
+        for (value, name) in [
+            ("EXTRACT(YEAR)", "YEAR"),
+            ("INTERVAL('1')", "INTERVAL"),
+            ("TRIM(year FROM v)", "YEAR"),
+            ("TRIM(fx FROM v)", "FX"),
+            ("INTERVAL '1' DAY * year", "YEAR"),
+            ("year", "YEAR"),
+            // Oracle refuses these, and we do not vouch for the word.
+            ("EXTRACT(YEAR FROM fx)", "FX"),
+            ("EXTRACT(fx FROM d)", "FX"),
+        ] {
+            let sql = format!("UPDATE ta SET v = {value} WHERE n = 1");
+            // A statement that does not parse is refused.
+            if let Ok(names) = dml_unproven_names(&sql) {
+                assert!(
+                    names.iter().any(|found| found.parts == [name]),
+                    "{sql}: {names:?}"
+                );
+            }
+        }
+        // The parser may not know every form, so this reads the tokens alone.
+        let marked = |sql: &str| {
+            let mut tokens = Tokenizer::new(&OracleDialect {}, sql)
+                .tokenize_with_location()
+                .unwrap();
+            tokens.retain(|token| !matches!(token.token, Token::Whitespace(_)));
+            let mut marked: Vec<_> = datetime_syntax(&tokens)
+                .into_iter()
+                .map(|at| (at, tokens[at].token.to_string()))
+                .collect();
+            marked.sort();
+            marked.into_iter().map(|(_, word)| word).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            marked("INTERVAL '1' DAY(3, 2) TO SECOND"),
+            ["INTERVAL", "DAY", "SECOND"]
+        );
+        assert_eq!(
+            marked("INTERVAL '1' DAY(year) TO year"),
+            ["INTERVAL", "DAY"]
+        );
+        for sql in [
+            "EXTRACT(YEAR)",
+            "EXTRACT(\"YEAR\" FROM d)",
+            "\"EXTRACT\"(YEAR FROM d)",
+            "app.EXTRACT(YEAR FROM d)",
+            "INTERVAL fx DAY",
+            "INTERVAL :1 DAY",
+            "INTERVAL '1' \"DAY\"",
+            "TRIM(YEAR FROM d)",
+        ] {
+            assert_eq!(marked(sql), Vec::<String>::new(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn dml_reports_a_name_whose_uppercase_differs_between_databases() {
+        for (name, looked_up) in [
+            ("größe", "GRÖßE"),
+            ("žluť", "ŽLUŤ"),
+            ("имя", "ИМЯ"),
+            ("τιμή", "ΤΙΜΉ"),
+            ("名前", "名前"),
+            ("GRÖSSE", "GRÖSSE"),
+            ("\"ƛx\"", "ƛx"),
+        ] {
+            let sql = format!("DELETE FROM ta WHERE 1 = {name}");
+            let names = dml_unproven_names(&sql).unwrap();
+            assert_eq!(names.len(), 1, "{sql}: {names:?}");
+            assert_eq!(names[0].parts, [looked_up], "{sql}");
+            assert_eq!(names[0].form, UnprovenForm::Value, "{sql}");
+        }
+        // Oracle 18c, 21c and 23ai disagree about ა, none of them folds ƛ, all of
+        // them write ᾈ for ᾀ, and not every character set has the uppercase of
+        // ÿ, µ and ƒ.
+        for name in ["ƛx", "ა", "ᾀ", "ÿ", "µ", "ƒ", "ı", "ta.ÿ"] {
+            let sql = format!("DELETE FROM ta WHERE 1 = {name}");
+            let names = dml_unproven_names(&sql).unwrap();
+            assert_eq!(names.len(), 1, "{sql}: {names:?}");
+            assert_eq!(names[0].form, UnprovenForm::Unclear, "{sql}");
+        }
+        assert!(ascii_fold_is_exact("STRAßE_1") && ascii_fold_is_exact("GRÖßE"));
+        assert!(!ascii_fold_is_exact("größe"));
+    }
+
+    #[test]
+    fn a_routine_called_like_a_sequence_value_is_not_asked_about() {
+        // Oracle 18c, 21c and 23ai take these for a sequence, never for a function.
+        for value in ["pkg.\"NEXTVAL\"", "app.pkg.CURRVAL", "pkg.\"CURRVAL\""] {
+            let sql = format!("INSERT INTO ta VALUES ({value})");
+            assert_eq!(unproven_names(&sql), Vec::<String>::new(), "{sql}");
+        }
+        assert_eq!(
+            unproven_names("INSERT INTO ta VALUES (\"NEXTVAL\")"),
+            ["NEXTVAL"]
+        );
+    }
+
+    #[test]
+    fn dml_leaves_out_names_that_oracle_does_not_evaluate() {
+        for sql in [
+            "UPDATE ta SET fx = 1 WHERE id = 1",
+            "UPDATE ta fx SET fx.id = 1 WHERE fx.id = 1",
+            "UPDATE ta SET (fx, n) = (SELECT id, id FROM tb) WHERE id = 1",
+            "UPDATE ta SET id = :fx WHERE id = :\"FX\"",
+            "UPDATE ta SET id = 'fx' /* fx */ WHERE id = 1 -- fx",
+            "UPDATE fx SET id = 1 WHERE id = 1",
+            "UPDATE app.fx SET id = 1 WHERE id = 1",
+            "DELETE FROM ta fx WHERE id = 1",
+            "INSERT INTO ta (id, fx) VALUES (1, 1)",
+            "INSERT INTO ta fx (id) VALUES (1)",
+            "INSERT INTO ta (id) SELECT id AS fx FROM tb",
+            "INSERT INTO ta (id) SELECT id fx FROM tb",
+            "INSERT INTO ta (id) SELECT id FROM tb a JOIN tc b USING (fx)",
+            "INSERT INTO ta (id) WITH fx AS (SELECT id FROM tb) SELECT id FROM fx",
+            "INSERT INTO ta (id) SELECT SUM(id) OVER fx FROM tb WINDOW fx AS (ORDER BY id)",
+            "MERGE INTO ta x USING tb y ON (x.id = y.id) WHEN MATCHED THEN UPDATE SET x.fx = y.id WHEN NOT MATCHED THEN INSERT (id, fx) VALUES (y.id, 1)",
+            // `hard_parse_sql_routine_calls` reports these.
+            "UPDATE ta SET id = fx() WHERE id = 1",
+            "UPDATE ta SET id = app.fx(1) WHERE id = 1",
+            "INSERT INTO ta SELECT * FROM TABLE(fx())",
+        ] {
+            let names = unproven_names(sql);
+            assert!(
+                !names
+                    .iter()
+                    .any(|name| name == "FX" || name.ends_with(".FX")),
+                "{sql}: {names:?}"
+            );
+        }
+        // The target column is left out, the condition is not.
+        assert_eq!(
+            unproven_names("UPDATE ta SET fx = 1 WHERE ta.fx = 1"),
+            ["TA.FX"]
+        );
+        // Nothing to look up at all.
+        for sql in [
+            "UPDATE ta SET a = :1, b = SYSDATE, c = NULL, d = USER",
+            "INSERT INTO ta (a, b) VALUES (:1, seq.NEXTVAL)",
+            "INSERT INTO ta (a) VALUES (app.seq.CURRVAL)",
+            "INSERT INTO ta (a) SELECT * FROM tb t",
+            "DELETE FROM ta",
+            "SELECT fx FROM ta",
+            "CREATE TABLE ta (fx NUMBER)",
+        ] {
+            assert_eq!(unproven_names(sql), Vec::<String>::new(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn dml_unproven_names_carry_links_and_relation_prefixes() {
+        let find = |sql: &str, wanted: &str| {
+            dml_unproven_names(sql)
+                .unwrap()
+                .into_iter()
+                .find(|name| name.parts.join(".") == wanted)
+                .unwrap_or_else(|| panic!("{sql}: {wanted}"))
+        };
+        for (sql, name) in [
+            ("UPDATE ta SET id = fx@lnk WHERE id = 1", "FX"),
+            ("UPDATE ta SET id = app.fx@lnk.example.com", "APP.FX"),
+            ("UPDATE ta SET id = pkg.fx@lnk", "PKG.FX"),
+        ] {
+            assert_eq!(find(sql, name).form, UnprovenForm::Remote, "{sql}");
+        }
+        let is_remote = |name: UnprovenName| name.form == UnprovenForm::Remote;
+        assert!(!is_remote(find("UPDATE ta SET id = \"FX@LNK\"", "FX@LNK")));
+        // A remote sequence value and a remote table are no routines.
+        for sql in [
+            "INSERT INTO ta (id) VALUES (seq.NEXTVAL@lnk)",
+            "INSERT INTO ta (id) SELECT * FROM tb@lnk",
+        ] {
+            assert_eq!(unproven_names(sql), Vec::<String>::new(), "{sql}");
+        }
+
+        assert!(find("INSERT INTO ta (id) SELECT tb.id FROM tb", "TB.ID").is_relation_column);
+        // An alias or a CTE is only visible in its own query, a package everywhere.
+        for sql in [
+            "INSERT INTO ta (id) SELECT pkg.fx FROM tb pkg",
+            "INSERT INTO ta (id) WITH pkg AS (SELECT 1 AS id FROM tb) SELECT pkg.fx FROM pkg",
+        ] {
+            assert!(!find(sql, "PKG.FX").is_relation_column, "{sql}");
+        }
+        assert!(dml_unproven_names("INSERT INTO ta(").is_err());
+    }
+
+    #[test]
+    fn dml_reports_every_call_that_is_no_function_expression() {
+        use UnprovenForm::{Call, Remote, Routine};
+        // Each of these ran the function on Oracle 23ai.
+        for (sql, name, form) in [
+            ("INSERT INTO ta SELECT * FROM fx()", "FX", Routine),
+            ("INSERT INTO ta SELECT * FROM app.fx()", "APP.FX", Routine),
+            ("INSERT INTO ta SELECT * FROM pkg.fx(1)", "PKG.FX", Routine),
+            ("INSERT INTO ta SELECT * FROM \"Fx\"()", "Fx", Routine),
+            (
+                "INSERT INTO ta SELECT x.* FROM tb CROSS APPLY fx() x",
+                "FX",
+                Routine,
+            ),
+            (
+                "INSERT INTO ta SELECT x.* FROM tb, LATERAL (SELECT * FROM fx()) x",
+                "FX",
+                Routine,
+            ),
+            (
+                "DELETE FROM ta WHERE id IN (SELECT * FROM fx())",
+                "FX",
+                Routine,
+            ),
+            (
+                "MERGE INTO ta x USING (SELECT * FROM fx()) y ON (x.id = y.id) WHEN MATCHED THEN UPDATE SET x.n = 1 WHERE x.n = 2",
+                "FX",
+                Routine,
+            ),
+            // The parser gives these words an expression of their own.
+            (
+                "UPDATE ta SET id = substring('1', '1') WHERE id = 1",
+                "SUBSTRING",
+                Call,
+            ),
+            (
+                "UPDATE ta SET id = interval(1) WHERE id = 1",
+                "INTERVAL",
+                Call,
+            ),
+            ("INSERT INTO ta SELECT TOP(1) id FROM tb", "TOP", Call),
+            // The method runs, whatever function has the same name.
+            (
+                "UPDATE ta SET id = (SELECT VALUE(t).fx() FROM tb t) WHERE id = 1",
+                "FX",
+                Routine,
+            ),
+            (
+                "UPDATE ta SET id = (SELECT (t.o).fx() FROM tb t) WHERE id = 1",
+                "FX",
+                Routine,
+            ),
+            // Refused as well, although it was not tried there.
+            ("INSERT INTO ta SELECT * FROM fx@lnk()", "FX", Remote),
+        ] {
+            let names = dml_unproven_names(sql).unwrap();
+            assert!(
+                names
+                    .iter()
+                    .any(|found| found.parts.join(".") == name && found.form == form),
+                "{sql}: {names:?}"
+            );
+        }
+        // An unproven form does not hide behind a provable call of the same name.
+        let both = "INSERT INTO ta SELECT fx(1) FROM fx('a')";
+        assert!(!hard_parse_sql_routine_calls(both).unwrap().is_empty());
+        assert_eq!(unproven_names(both), ["FX"]);
+    }
+
+    /// Whatever the parser makes of a word before a parenthesis: it is a call to
+    /// prove, a name to look up, or a word that Oracle never takes for a routine.
+    #[test]
+    fn every_word_before_a_parenthesis_in_dml_is_accounted_for() {
+        let words = sqlparser::keywords::ALL_KEYWORDS
+            .iter()
+            .chain(ORACLE_SYNTAX_WORDS)
+            .chain(NEVER_ROUTINES)
+            .filter(|word| **word != "END-EXEC");
+        let mut parsed = 0;
+        for word in words {
+            for sql in [
+                format!("UPDATE ta SET id = {word}(1) WHERE n = 1"),
+                format!("UPDATE ta SET id = {word}('1', '1') WHERE n = 1"),
+                format!("UPDATE ta SET id = {word}() WHERE n = 1"),
+                format!("INSERT INTO ta SELECT {word}(1) FROM tb"),
+                format!("INSERT INTO ta SELECT * FROM {word}(1)"),
+                format!("INSERT INTO ta SELECT * FROM tb, {word}(1) x"),
+            ] {
+                // A statement that does not parse is refused.
+                let Ok(names) = dml_unproven_names(&sql) else {
+                    continue;
+                };
+                parsed += 1;
+                let calls = hard_parse_sql_routine_calls(&sql).unwrap();
+                assert!(
+                    names.iter().any(|name| name.parts == [*word])
+                        || calls
+                            .iter()
+                            .any(|call| call.name.eq_ignore_ascii_case(word))
+                        || NEVER_ROUTINES.contains(word)
+                        || is_builtin_function(word, false),
+                    "{sql}: {names:?} {calls:?}"
+                );
+            }
+        }
+        assert!(parsed > 3_000, "only {parsed} statements parsed");
+    }
+
+    #[test]
+    fn case_with_an_argument_list_is_a_call_and_case_expressions_are_not() {
+        for sql in [
+            "SELECT case(1) FROM ta",
+            "UPDATE ta SET id = case(1) WHERE id = 1",
+        ] {
+            assert_eq!(hard_parse_sql_routine_calls(sql).unwrap().len(), 1, "{sql}");
+        }
+        for sql in [
+            "SELECT CASE (id) WHEN 1 THEN 2 ELSE 3 END FROM ta",
+            "UPDATE ta SET id = CASE WHEN (id = 1) THEN (2) END WHERE id = 1",
+            "INSERT INTO ta (id) SELECT CASE (b.id) WHEN 1 THEN 2 END FROM tb b",
+        ] {
+            assert_eq!(hard_parse_sql_routine_calls(sql), Ok(Vec::new()), "{sql}");
+        }
+    }
+
+    #[test]
+    fn ordinary_dml_only_asks_about_words_that_the_catalog_can_answer() {
+        for (sql, words) in [
+            (
+                "INSERT INTO ta (id, d) SELECT NVL(b.id, 1), TO_DATE('2024', 'YYYY') FROM tb b JOIN (SELECT id FROM tc) c ON (b.id = c.id)",
+                vec!["JOIN"],
+            ),
+            (
+                "UPDATE ta t SET t.a = COALESCE(t.b, SUBSTR(t.c, 1, 2)), t.d = CAST(t.e AS VARCHAR2(30)) WHERE t.id IN (1, 2) AND EXISTS (SELECT 1 FROM tb b)",
+                vec![],
+            ),
+            (
+                "INSERT INTO ta (id) SELECT ROW_NUMBER() OVER (PARTITION BY b.a ORDER BY b.id) FROM tb b",
+                vec!["OVER"],
+            ),
+            (
+                "MERGE INTO ta t USING (SELECT id FROM tb) s ON (t.id = s.id) WHEN MATCHED THEN UPDATE SET t.n = 1 WHERE t.n = 2 WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)",
+                vec!["USING"],
+            ),
+            (
+                "INSERT INTO ta (id) WITH q (a) AS (SELECT id FROM tb) SELECT q.a FROM q",
+                vec![],
+            ),
+            ("DELETE FROM ta WHERE (id = 1) OR (id = 2)", vec![]),
+        ] {
+            let names = dml_unproven_names(sql).unwrap();
+            let called: Vec<_> = names
+                .iter()
+                .filter(|name| name.form != UnprovenForm::Value)
+                .map(|name| (name.parts.join("."), name.form))
+                .collect();
+            let expected: Vec<_> = words
+                .iter()
+                .map(|word| ((*word).to_owned(), UnprovenForm::Call))
+                .collect();
+            assert_eq!(called, expected, "{sql}");
+        }
+    }
+
     #[test]
     fn compile_sql_relations_include_targets_subqueries_and_preserve_quotes() {
         for (sql, expected) in [
@@ -10356,6 +11526,134 @@ mod tests {
             let plan = semantic_read_plan(&format!("SELECT {name} FROM t")).expect("plain read");
             assert_eq!(plan.values.len(), 1, "{name} must resolve to a column");
         }
+    }
+
+    /// Proves the harmless routines `MEM`, `O.MEM`, `T.MEM`, … by their plain
+    /// names, and every relation.
+    struct HarmlessMem;
+
+    impl SideEffectOracle for HarmlessMem {
+        fn routine_purity(&self, routine: &ObjectRef) -> Purity {
+            let name = match &routine.schema {
+                Some(schema) => format!("{schema}.{}", routine.name),
+                None => routine.name.clone(),
+            };
+            let plain = [
+                "MEM",
+                "O.MEM",
+                "T.MEM",
+                "X.MEM",
+                "T.O.MEM",
+                "\"MEM\"",
+                "\"T\".\"MEM\"",
+            ];
+            if plain.contains(&name.to_ascii_uppercase().as_str()) {
+                Purity::ProvenReadOnly
+            } else {
+                Purity::Unknown
+            }
+        }
+
+        fn statement_purity(&self, _: &[ObjectRef]) -> Purity {
+            Purity::ProvenReadOnly
+        }
+    }
+
+    #[test]
+    fn a_method_call_never_borrows_the_proof_of_a_routine() {
+        let guard = Classifier::default().with_oracle(Arc::new(HarmlessMem));
+        for (call, from) in [
+            ("(t.o).mem()", "tobj t"),
+            ("mem(), (t.o).mem()", "tobj t"),
+            ("(t.o) /* c */ . -- d\n mem ( )", "tobj t"),
+            ("(t.o).\"MEM\"()", "tobj t"),
+            ("o.mem(), (t.x).o.mem()", "tobj t"),
+            ("t.o.mem()", "tobj t"),
+            ("mem(), t.o.part().mem()", "tobj t"),
+            ("t.list[1].mem()", "tobj t"),
+            ("VALUE(t).mem()", "tobjt t"),
+            ("DEREF(REF(t)).mem()", "tobjt t"),
+            ("obj(1).mem()", "dual"),
+            ("mem(), :b.mem()", "dual"),
+            // Oracle prefers the row to a package or schema named T.
+            ("t.mem()", "tobjt t"),
+            ("t.mem()", "tobjt T"),
+            ("\"T\".\"MEM\"()", "tobjt t"),
+            ("MAX(t.mem())", "(tobjt t CROSS JOIN tb)"),
+            ("(SELECT t.mem() FROM tb)", "tobjt t"),
+            ("x.mem()", "TABLE(list) x"),
+        ] {
+            let read = format!("SELECT {call} FROM {from}");
+            assert_ne!(guard.classify(&read).danger, DangerLevel::Safe, "{read}");
+            let insert = format!("INSERT INTO ta (id) {read}");
+            for sql in [read, insert] {
+                for calls in [
+                    hard_parse_user_calls(&sql),
+                    hard_parse_sql_routine_calls(&sql),
+                ] {
+                    assert!(calls.unwrap().iter().any(is_method_call), "{sql}");
+                }
+            }
+        }
+        for sql in [
+            "UPDATE tobjt t SET n = t.mem() WHERE n = 1",
+            "DELETE FROM tobjt t WHERE t.mem() = 1",
+            "MERGE INTO ta a USING tobjt t ON (a.id = t.n) WHEN MATCHED THEN UPDATE SET a.id = t.mem()",
+        ] {
+            let calls = hard_parse_sql_routine_calls(sql).unwrap();
+            assert!(calls.iter().any(is_method_call), "{sql}: {calls:?}");
+        }
+    }
+
+    #[test]
+    fn a_value_after_a_json_colon_is_never_hidden_by_the_proof_of_a_routine() {
+        struct Harmless;
+        impl SideEffectOracle for Harmless {
+            fn routine_purity(&self, routine: &ObjectRef) -> Purity {
+                if routine.name.eq_ignore_ascii_case("json_object") {
+                    Purity::ProvenReadOnly
+                } else {
+                    Purity::Unknown
+                }
+            }
+            fn statement_purity(&self, _: &[ObjectRef]) -> Purity {
+                Purity::ProvenReadOnly
+            }
+        }
+        let guard = Classifier::default().with_oracle(Arc::new(Harmless));
+        // Each of these ran the function on Oracle 21c and 23ai.
+        for value in ["'a' : fx", "'a':fx", "'a':\"FX\"", "v : fx", "1, 'a' : fx"] {
+            let read = format!("SELECT JSON_OBJECT({value}) FROM ta");
+            assert_ne!(guard.classify(&read).danger, DangerLevel::Safe, "{read}");
+            let insert = format!("INSERT INTO ta (v) {read}");
+            let calls = hard_parse_sql_routine_calls(&insert).unwrap();
+            assert!(calls.iter().any(is_method_call), "{insert}: {calls:?}");
+        }
+        for sql in [
+            "SELECT JSON_OBJECT(:fx, :1) FROM ta WHERE v = :b OFFSET :n ROWS",
+            "SELECT t.doc.a[0].b FROM ta t",
+        ] {
+            assert_eq!(guard.classify(sql).danger, DangerLevel::Safe, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_function_next_to_a_parenthesis_or_an_alias_is_no_method() {
+        let guard = Classifier::default().with_oracle(Arc::new(HarmlessMem));
+        for sql in [
+            "SELECT (id + 1) * mem() FROM ta",
+            "SELECT (SELECT 1 FROM tb), mem() FROM ta",
+            "SELECT id FROM ta WHERE (id = 1) AND (mem() = 1)",
+            "SELECT o.mem() FROM tobj",
+            "SELECT o.mem() FROM tobj a",
+            "WITH o AS (SELECT id FROM ta) SELECT o.mem() FROM ta",
+            "SELECT t.j.a.b FROM ta t",
+        ] {
+            assert_eq!(guard.classify(sql).danger, DangerLevel::Safe, "{sql}");
+        }
+        // The outer join mark is no argument list.
+        let calls = hard_parse_user_calls("SELECT 1 FROM ta a, tb b WHERE a.id = b.id(+)").unwrap();
+        assert!(!calls.iter().any(is_method_call), "{calls:?}");
     }
 
     #[test]
