@@ -139,6 +139,77 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Before Oracle 23ai, which introduced it, a schema's own function named
   `vector_distance` is still taken for the built-in.
 
+## [0.11.1] — 2026-12-22
+
+Security update for 0.11.0. Upgrade if a profile relies on the read-only guard,
+on result masking, or on a `sql_policy`.
+
+### Security
+
+- **Subqueries no longer bypass the read-only proof
+  ([#52](https://github.com/MuhDur/oraclemcp/issues/52)).** A view, a table with
+  a VPD policy or an object with a function-based virtual column was refused at
+  the top level but accepted inside `EXISTS`, `IN` or a scalar subquery. Every
+  relation of every nested block now needs the same proof, for queries, diffs,
+  subscriptions and DML witnesses. A nested block with a `WITH` clause, an
+  inline view or a table function is refused.
+- **A name that Oracle cannot see as a column no longer passes as one.** In an
+  `ON` condition before a later join and in `OFFSET`/`FETCH`, Oracle calls the
+  function of that name instead of reading the column, so a read could run a
+  function that writes. Such a name is now refused.
+- **A function named like an SQL word is recognised as a call.** A schema function
+  called, for example, `notify`, `position`, `uuid`, `session_user` or `extract`
+  was taken for SQL syntax or a built-in, so a read could run it even if it writes.
+  A word now counts as syntax only where Oracle has that syntax, and as a built-in
+  only if Oracle prefers the built-in over a function of the same name.
+- **`oracle_sample_rows` and `oracle_read_clob` follow the rules of
+  `oracle_query` ([#53](https://github.com/MuhDur/oraclemcp/issues/53)).** Both
+  now prove the table read-only before reading it, so views and VPD-protected
+  tables are refused, and both apply the profile's result masking with an
+  audit-bound `mask_certificate`.
+- **Result masking covers operator-defined read tools and the witness rows of
+  `oracle_preview_dml`.** Both used to return unmasked values.
+- **A `sql_policy` rule governs every tool that returns application rows.**
+  Rules were not applied to `oracle_sample_rows`, `oracle_read_clob`,
+  `oracle_diff`, operator-defined read tools and `oracle_preview_dml`. Sampling
+  and LOB reads cannot carry a row predicate, so they refuse a table that has one
+  and point to `oracle_query`. The diff, preview and operator-defined tools
+  report the applied policy in their response.
+- **`require_level` binds reads.** The floor was ignored for every `SELECT`.
+- **A synonym or an updatable view no longer hides a governed table.** Rules were
+  matched against the name in the statement only. A read or write that reaches a
+  governed object through a synonym is refused, and so is an `UPDATE` or
+  `DELETE` on a view while a rule selects a schema or object.
+- **Vulnerable dependencies are updated**: rustls, rustls-webpki, webpki-roots,
+  serde_json, cap-primitives, ctutils, rustix, anyhow and Arrow, and in the dashboard
+  seroval, source-map-js, Vite and Vitest.
+  curve25519-dalek 4.1.3 (RUSTSEC-2026-0620) has no compatible fix yet, so the
+  release binaries, the images and `install.sh --source` select its unaffected
+  serial backend. For a direct `cargo install oraclemcp` on a nightly toolchain,
+  set `RUSTFLAGS='--cfg=curve25519_dalek_backend="serial"'`.
+
+### Fixed
+
+- A table with more than 31 partitions was refused as unresolved.
+
+### Changed
+
+- While a `sql_policy` has a rule that selects a schema or object, every
+  statement with a subquery is refused, whichever tables it names.
+
+### Known limitations
+
+- The read-only proof does not cover a fine-grained auditing (FGA) handler on the
+  table. That proof ships with 0.12.0.
+- Reads that call Oracle Text `CONTAINS(...)`, `COLLECT(...)`, `JSON(...)` or the
+  old `EXTRACT(xml, path)` are now refused: a schema can have its own function of
+  that name, and 0.11.1 cannot tell the two apart yet. `SELECT UNIQUE (id)` is
+  refused too; use `DISTINCT`.
+- Before Oracle 23ai, which introduced it, a schema's own function named
+  `vector_distance` is still taken for the built-in.
+- `oracle_explain_plan` shows the plan of a statement a `sql_policy` rule denies.
+  It returns no rows.
+
 ## [0.11.0] — 2026-09-17
 
 A hardening pass over the dashboard, the audit shipper, and the release /
