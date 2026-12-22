@@ -6,7 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.11.1] — unreleased
+## [0.11.1] — 2026-12-22
 
 Security update for 0.11.0. Upgrade if a profile relies on the read-only guard,
 on result masking, or on a `sql_policy`.
