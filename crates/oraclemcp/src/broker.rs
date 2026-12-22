@@ -1052,7 +1052,7 @@ mod tests {
     #[test]
     fn older_ipc_client_gets_typed_version_refusal_before_credential_challenge() {
         let root = tempfile::tempdir().unwrap();
-        let store = FileStore::open(root.path()).unwrap();
+        let store = FileStore::open(root.path().join("state")).unwrap();
         let broker = BrokerListener::bind(&store, identity()).unwrap();
         let locator: Locator =
             serde_json::from_slice(&std::fs::read(locator_path(&store).unwrap()).unwrap()).unwrap();
@@ -1342,7 +1342,7 @@ mod tests {
     #[test]
     fn broker_ipc_mismatch_refuses_before_dispatch_and_keeps_listener_usable() {
         let root = tempfile::tempdir().unwrap();
-        let store = FileStore::open(root.path()).unwrap();
+        let store = FileStore::open(root.path().join("state")).unwrap();
         let broker = BrokerListener::bind(&store, identity()).unwrap();
         let dispatched = Arc::new(AtomicUsize::new(0));
         let observed = dispatched.clone();
@@ -1412,7 +1412,7 @@ mod tests {
     #[test]
     fn broker_ipc_credential_mismatch_refuses_before_dispatch() {
         let root = tempfile::tempdir().unwrap();
-        let store = FileStore::open(root.path()).unwrap();
+        let store = FileStore::open(root.path().join("state")).unwrap();
         let broker = BrokerListener::bind(&store, identity()).unwrap();
         let dispatched = Arc::new(AtomicUsize::new(0));
         let observed = dispatched.clone();
@@ -1558,7 +1558,7 @@ mod tests {
     fn broker_reinitializes_only_handshake_and_rejects_unrelated_reply() {
         for correct_id in [true, false] {
             let root = tempfile::tempdir().unwrap();
-            let store = FileStore::open(root.path()).unwrap();
+            let store = FileStore::open(root.path().join("state")).unwrap();
             let broker = BrokerListener::bind(&store, identity()).unwrap();
             let worker = std::thread::spawn(move || {
                 broker.serve(Duration::from_millis(150), move |mut reader, mut writer, _| {
@@ -1590,7 +1590,7 @@ mod tests {
     #[test]
     fn active_session_prevents_idle_exit_and_disconnect_starts_timeout() {
         let root = tempfile::tempdir().unwrap();
-        let store = FileStore::open(root.path()).unwrap();
+        let store = FileStore::open(root.path().join("state")).unwrap();
         let broker = BrokerListener::bind(&store, identity()).unwrap();
         let (accepted_tx, accepted_rx) = mpsc::channel();
         let (finished_tx, finished_rx) = mpsc::channel();
@@ -1656,7 +1656,7 @@ mod tests {
     #[test]
     fn broker_real_ipc_five_clients_share_one_owner_with_distinct_sessions() {
         let root = tempfile::tempdir().unwrap();
-        let store = FileStore::open(root.path()).unwrap();
+        let store = FileStore::open(root.path().join("state")).unwrap();
         let broker = BrokerListener::bind(&store, identity()).unwrap();
         assert!(BrokerListener::bind(&store, identity()).is_err());
         #[cfg(unix)]
