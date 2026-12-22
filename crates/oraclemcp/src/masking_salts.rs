@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn active_profile_salt_loads_with_its_non_secret_configured_id() {
         let root = tempfile::tempdir().expect("temporary state root");
-        let store = FileStore::open(root.path()).expect("open private state root");
+        let store = FileStore::open(root.path().join("state")).expect("open private state root");
         let owner = store
             .acquire_service_owner("masking-salt-test")
             .expect("own temporary state root");
@@ -276,7 +276,7 @@ mod tests {
     #[test]
     fn absent_retired_or_ambiguous_state_never_selects_a_salt() {
         let root = tempfile::tempdir().expect("temporary state root");
-        let store = FileStore::open(root.path()).expect("open private state root");
+        let store = FileStore::open(root.path().join("state")).expect("open private state root");
         let owner = store
             .acquire_service_owner("masking-salt-test")
             .expect("own temporary state root");
@@ -333,7 +333,7 @@ mod tests {
     #[test]
     fn malformed_or_short_material_is_rejected_without_exposing_it() {
         let root = tempfile::tempdir().expect("temporary state root");
-        let store = FileStore::open(root.path()).expect("open private state root");
+        let store = FileStore::open(root.path().join("state")).expect("open private state root");
         let owner = store
             .acquire_service_owner("masking-salt-test")
             .expect("own temporary state root");

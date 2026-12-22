@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn durable_budget_accrues_refuses_at_limit_and_rolls_its_window() {
         let temp = tempfile::tempdir().expect("temporary state root");
-        let file_store = FileStore::open(temp.path()).expect("open state root");
+        let file_store = FileStore::open(temp.path().join("state")).expect("open state root");
         let owner = file_store
             .acquire_service_owner("query-cost-budget-test")
             .expect("own state root");
@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn budget_state_never_resets_for_a_backward_clock_or_invalid_record() {
         let temp = tempfile::tempdir().expect("temporary state root");
-        let file_store = FileStore::open(temp.path()).expect("open state root");
+        let file_store = FileStore::open(temp.path().join("state")).expect("open state root");
         let owner = file_store
             .acquire_service_owner("query-cost-budget-test")
             .expect("own state root");

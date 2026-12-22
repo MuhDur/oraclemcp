@@ -951,6 +951,31 @@ JSONL-style prunable stores recover by truncating a torn tail and rebuilding an
 offset index from complete lines. Retention is only for prunable data such as
 metrics snapshots; audit data is explicitly non-prunable.
 
+On Windows the state directory and its files are private to the account that
+runs the service. When you upgrade from 0.11 or earlier:
+
+- Stop the old service first, then start the new version as the same account.
+- An existing directory and everything in it is tightened at the first start. It
+  may belong to that account, to Administrators (after a start in an elevated
+  prompt) or to SYSTEM.
+- If another account owns it, or the service may not change its access list, the
+  start is refused. The error shows the `takeown` and `icacls` commands that
+  repair it; check the contents, run them in an elevated prompt and start again.
+  If `takeown` asks whether to replace the permissions of a folder, answer yes. A
+  file with an access list of its own may then be named in the next error.
+- Use one account per state directory. If the service runs as SYSTEM, run
+  `service backup` as SYSTEM too: a directory that is private to another account
+  is refused, and the error names that account. If the account was deleted, the
+  error shows the repair commands instead.
+- A path through a junction, symbolic link or mounted folder is refused, and the
+  error names that folder. Set `XDG_STATE_HOME` to the real path.
+
+The audit log, its WORM copy and the shipping spool follow the same rules. Give
+the audit log and the WORM copy a dedicated folder: a folder that others can open
+and that also holds other files, or the root of a drive, is refused, because
+making it private would lock out everyone else who uses it. Rotated logs may stay
+there if their name starts with the log's, such as `audit.jsonl.1`.
+
 Back up the service-owned files with:
 
 ```sh

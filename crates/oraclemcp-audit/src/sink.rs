@@ -1230,9 +1230,8 @@ const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
 const FILE_READ_DATA: u32 = 0x0000_0001;
 
 /// Retained no-follow handles for every lexical component of a Windows audit
-/// directory. Each handle denies delete/rename sharing, so once a component is
-/// checked as a non-reparse directory it cannot be swapped for a junction
-/// while a child path is opened through it.
+/// directory. They identify what was checked; they do not stop a rename, so
+/// `authenticate_current_path` compares the path again after a child is opened.
 #[cfg(windows)]
 pub(crate) struct WindowsAuditParent {
     _component_handles: Vec<File>,
@@ -1277,17 +1276,40 @@ fn lexically_normalize_windows_audit_directory(path: &Path) -> Result<PathBuf, A
 }
 
 #[cfg(windows)]
-fn open_windows_audit_directory_component(path: &Path) -> Result<File, AuditError> {
+fn require_real_windows_directory(
+    metadata: &std::fs::Metadata,
+    path: &Path,
+) -> Result<(), AuditError> {
     use std::os::windows::fs::MetadataExt as _;
+
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(AuditError::Io(format!(
+            "refusing the directory {}: it is a reparse point (a junction, symbolic link or \
+             mounted folder), which can be pointed somewhere else later; configure the real path \
+             instead (XDG_STATE_HOME for service state, [audit].path for the audit log)",
+            path.display()
+        )));
+    }
+    if !metadata.file_type().is_dir() {
+        return Err(AuditError::Io(format!(
+            "{} is not a directory",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_windows_audit_directory_component(path: &Path) -> Result<File, AuditError> {
     use windows_permissions::constants::AccessRights;
 
     let access = AccessRights::ReadControl.bits() | FILE_READ_ATTRIBUTES;
     let mut options = OpenOptions::new();
     options
         .access_mode(access)
-        // Deliberately omit FILE_SHARE_DELETE. The held handle is the binding
-        // that prevents an already-checked component becoming a junction or
-        // another directory before the next component is opened.
+        // This handle has no data access, so Windows ignores its share mode: it
+        // identifies the component but does not stop a rename. Callers check
+        // the path again afterwards (`authenticate_current_path`).
         .share_mode(FILE_SHARE_READ_WRITE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
     let directory = options.open(path).map_err(|error| {
@@ -1302,14 +1324,7 @@ fn open_windows_audit_directory_component(path: &Path) -> Result<File, AuditErro
             path.display()
         ))
     })?;
-    if !metadata.file_type().is_dir()
-        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    {
-        return Err(AuditError::Io(format!(
-            "audit directory component {} is a reparse point or non-directory",
-            path.display()
-        )));
-    }
+    require_real_windows_directory(&metadata, path)?;
     // `open_file_identity` reads the handle's FileIdInfo through the
     // windows_by_handle path. Refuse rather than accepting an unverifiable
     // component: pathname metadata is not an identity binding.
@@ -1323,10 +1338,9 @@ fn open_windows_audit_directory_component(path: &Path) -> Result<File, AuditErro
 }
 
 /// Open every existing Windows audit-directory component without following a
-/// reparse point, retaining each handle until the caller finishes its child
-/// operation. This closes the otherwise hidden intermediate-junction window:
-/// `FILE_FLAG_OPEN_REPARSE_POINT` alone protects only the final component of a
-/// single pathname open.
+/// reparse point: `FILE_FLAG_OPEN_REPARSE_POINT` alone protects only the final
+/// component of a single pathname open. After its child operation the caller
+/// compares the path again with `authenticate_current_path`.
 #[cfg(windows)]
 pub(crate) fn open_windows_audit_directory_nofollow(
     path: &Path,
@@ -1410,6 +1424,7 @@ impl WindowsAuditParent {
             &self.configured_path,
             true,
             &current_sid,
+            false,
         )
         .map_err(|error| {
             AuditError::Io(format!(
@@ -1424,6 +1439,226 @@ impl WindowsAuditParent {
 fn windows_private_dacl_sddl(sid: &str, directory: bool) -> String {
     let inheritance = if directory { "OICI" } else { "" };
     format!("D:P(A;{inheritance};FA;;;{sid})")
+}
+
+#[cfg(any(test, windows))]
+const WINDOWS_ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+#[cfg(any(test, windows))]
+const WINDOWS_SYSTEM_SID: &str = "S-1-5-18";
+#[cfg(any(test, windows))]
+const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// Whether an object that already exists may be used, judged by its owner.
+///
+/// Besides the process user, `BUILTIN\Administrators` and `NT AUTHORITY\SYSTEM`
+/// are trusted, as OpenSSH for Windows does. Windows makes Administrators the
+/// owner of whatever an elevated process creates, so refusing that owner would
+/// lock people out of their own state. It would also protect nothing: an
+/// administrator can take over any file, whoever owns it. The owner is only half
+/// of the check: the access list must still be, or become, private to the
+/// process user. Objects this process creates always get the user as owner.
+#[cfg(any(test, windows))]
+fn is_trusted_existing_windows_owner(owner_sid: &str, current_sid: &str) -> bool {
+    owner_sid == current_sid
+        || owner_sid == WINDOWS_ADMINISTRATORS_SID
+        || owner_sid == WINDOWS_SYSTEM_SID
+}
+
+/// Refuse an existing object and say how to repair it. Only `takeown` gets into
+/// an object whose access list shuts administrators out. The grant is inherited,
+/// and `/SKIPSL` stays out of links: `icacls /T` goes through a junction, even
+/// with `/L`, and would change files elsewhere. The next start then replaces the
+/// whole access list with the private one.
+#[cfg(any(test, windows))]
+fn windows_repair_refusal(
+    path: &Path,
+    directory: bool,
+    current_sid: &str,
+    reason: &str,
+) -> AuditError {
+    let display = path.display().to_string();
+    // `canonicalize` returns the verbatim form, which not every tool accepts.
+    let shell_path = match display.strip_prefix(r"\\?\") {
+        Some(rest) => match rest.strip_prefix(r"UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => rest.to_owned(),
+        },
+        None => display,
+    };
+    let kind = if directory { "directory" } else { "file" };
+    let advice = "Check its contents. If you do not trust them, move it away; if you do,";
+    if !is_plain_windows_shell_path(&shell_path) {
+        return AuditError::Io(format!(
+            "refusing the {kind} {shell_path}: {reason}. {advice} make BUILTIN\\Administrators its \
+             owner and give {current_sid} full access, including everything in it, then start \
+             again. No commands are shown because a shell would change this path"
+        ));
+    }
+    let take = format!("`takeown /F \"{shell_path}\" /A`");
+    let commands = if directory {
+        format!(
+            "{take}, `icacls \"{shell_path}\" /grant \"*{current_sid}:(OI)(CI)F\"`, \
+             `takeown /F \"{shell_path}\" /A /R /SKIPSL`"
+        )
+    } else {
+        format!("{take}, `icacls \"{shell_path}\" /grant \"*{current_sid}:F\" /L`")
+    };
+    AuditError::Io(format!(
+        "refusing the {kind} {shell_path}: {reason}. {advice} run these commands in this order in \
+         an elevated prompt and start again: {commands}"
+    ))
+}
+
+/// Whether cmd.exe and PowerShell both leave the double-quoted path as it is.
+/// U+201C to U+201E close a PowerShell string; U+FFFD marks a name that could
+/// not be shown exactly.
+#[cfg(any(test, windows))]
+fn is_plain_windows_shell_path(path: &str) -> bool {
+    !path.ends_with('\\')
+        && !path.contains([
+            '$', '`', '%', '"', '\u{201c}', '\u{201d}', '\u{201e}', '\u{fffd}',
+        ])
+}
+
+/// Whether `path` is the root of a drive or network share.
+#[cfg(any(test, windows))]
+fn is_volume_root(path: &Path) -> bool {
+    !path
+        .components()
+        .any(|component| matches!(component, Component::Normal(_)))
+}
+
+/// Refuse to make a directory private that others use too. It gets no repair
+/// commands: they would take that directory away from everyone else.
+#[cfg(any(test, windows))]
+fn windows_shared_directory_refusal(path: &Path, reason: &str) -> AuditError {
+    AuditError::Io(format!(
+        "refusing the directory {}: {reason}. Making it private would lock out everyone else who \
+         uses it. Use a dedicated folder for the audit log and for its WORM copy ([audit].path and \
+         [audit.shipping].worm_path)",
+        path.display()
+    ))
+}
+
+/// Whether a name in a log's directory belongs to one of `logs`: the log,
+/// whatever is named `<log>.…` (lock, anchor, spool and rotated copies) or a
+/// temporary anchor. Windows names have no case.
+#[cfg(any(test, windows))]
+fn is_log_directory_entry(name: &str, logs: &[&Path]) -> bool {
+    let name = name.to_lowercase();
+    logs.iter().filter_map(|log| log.file_name()).any(|log| {
+        let log = log.to_string_lossy().to_lowercase();
+        name.strip_prefix(log.as_str())
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.'))
+            || name.starts_with(&format!(".{log}.anchor.tmp."))
+    })
+}
+
+/// Refuse what is private to another account. A directory may be in use by that
+/// account, so it is left to it. There is a way out when the account has no name,
+/// because it was most likely deleted, and for what lies `inside` a directory
+/// that is already this account's: only this account can reach that.
+#[cfg(any(test, windows))]
+fn windows_other_account_refusal(
+    path: &Path,
+    directory: bool,
+    inside: bool,
+    current_sid: &str,
+    other_sid: &str,
+    other_name: Option<&str>,
+) -> AuditError {
+    let reason = match other_name {
+        Some(name) if inside => format!("it is private to {name} ({other_sid})"),
+        Some(name) => {
+            return AuditError::Io(format!(
+                "refusing the {} {}: it is private to {name} ({other_sid}), and only one account \
+                 can use it. Run oraclemcp as that account, or give this account a folder of its \
+                 own",
+                if directory { "directory" } else { "file" },
+                path.display()
+            ));
+        }
+        None => format!(
+            "it is private to {other_sid}, an account that Windows cannot find; it was deleted, \
+             or its domain cannot be reached"
+        ),
+    };
+    windows_repair_refusal(path, directory, current_sid, &reason)
+}
+
+/// Whether a SID can be the user a process runs as, and not only a group.
+/// A domain group looks like a domain user here, which errs towards refusing.
+#[cfg(any(test, windows))]
+fn is_windows_account_sid(sid: &str) -> bool {
+    matches!(sid, "S-1-5-18" | "S-1-5-19" | "S-1-5-20")
+        || ["S-1-5-21-", "S-1-5-80-", "S-1-5-82-", "S-1-12-1-"]
+            .iter()
+            .any(|prefix| sid.starts_with(prefix))
+}
+
+/// Call `harden` for everything below `root` that `include` accepts: a directory
+/// before what is in it, a link never. An entry that disappears meanwhile is not
+/// an error.
+#[cfg(any(test, windows))]
+fn visit_private_contents(
+    root: &Path,
+    include: impl Fn(&Path) -> bool,
+    mut harden: impl FnMut(&Path, bool) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let located = |path: &Path, error: std::io::Error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            // A refusal already names its path.
+            return error;
+        }
+        std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+    };
+    let missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if missing(&error) => continue,
+            Err(error) => return Err(located(&directory, error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| located(&directory, error))?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|error| located(&path, error))?;
+            if kind.is_symlink() || !include(&path) {
+                continue;
+            }
+            match harden(&path, kind.is_dir()) {
+                Ok(()) if kind.is_dir() => pending.push(path),
+                Ok(()) => {}
+                Err(error) if missing(&error) => {}
+                Err(error) => return Err(located(&path, error)),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Repeat `attempt` for about a second while another process is creating or
+/// tightening the same file. That takes milliseconds; a holder that stays is
+/// reported with its own OS error.
+#[cfg(any(test, windows))]
+fn retry_while_file_is_contended<T>(
+    mut attempt: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    const RETRIES: u32 = 40;
+    const DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+    for _ in 0..RETRIES {
+        match attempt() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    || error.raw_os_error() == Some(WINDOWS_ERROR_SHARING_VIOLATION) =>
+            {
+                std::thread::sleep(DELAY);
+            }
+            outcome => return outcome,
+        }
+    }
+    attempt()
 }
 
 #[cfg_attr(unix, allow(dead_code))]
@@ -1446,7 +1681,7 @@ fn windows_security_handle(
     directory: bool,
     freshly_created: bool,
     exclusive: bool,
-) -> Result<File, AuditError> {
+) -> std::io::Result<File> {
     use windows_permissions::constants::AccessRights;
 
     let mut access =
@@ -1464,7 +1699,10 @@ fn windows_security_handle(
     let mut options = OpenOptions::new();
     options
         .access_mode(access)
-        .share_mode(if exclusive {
+        // A directory is opened without data access, so an exclusive share mode
+        // would lock nobody out. It would only keep Windows from passing the new
+        // list on to what is in the directory.
+        .share_mode(if exclusive && !directory {
             0
         } else {
             FILE_SHARE_READ_WRITE_DELETE
@@ -1477,13 +1715,31 @@ fn windows_security_handle(
                     0
                 },
         );
-    options.open(path).map_err(|error| {
-        AuditError::Io(format!(
-            "cannot open audit {} {} for Windows ACL validation: {error}",
-            if directory { "directory" } else { "file" },
-            path.display()
-        ))
-    })
+    options.open(path)
+}
+
+#[cfg(windows)]
+fn windows_security_handle_error(
+    path: &Path,
+    directory: bool,
+    error: &std::io::Error,
+) -> AuditError {
+    AuditError::Io(format!(
+        "cannot open audit {} {} for Windows ACL validation: {error}",
+        if directory { "directory" } else { "file" },
+        path.display()
+    ))
+}
+
+/// Carry a refusal through `io::Error`, so that a plain OS error keeps its code
+/// and the caller can tell the two apart (`InvalidData` is a refusal).
+#[cfg(windows)]
+fn windows_refusal(error: AuditError) -> std::io::Error {
+    let reason = match error {
+        AuditError::Io(reason) => reason,
+        other => other.to_string(),
+    };
+    std::io::Error::new(std::io::ErrorKind::InvalidData, reason)
 }
 
 /// Hold an authenticated, non-replaceable private parent directory across a
@@ -1497,11 +1753,26 @@ fn windows_private_creation_parent(path: &Path) -> Result<WindowsAuditParent, Au
     Ok(directory)
 }
 
+/// Access required for a persistent private Windows file. An existing file needs a
+/// trusted owner and is made private; only a file this open creates gets a new owner.
 #[cfg(windows)]
 #[derive(Clone, Copy)]
-enum WindowsPrivateOpenMode {
+pub enum WindowsPrivateOpenMode {
+    /// Append without overwriting existing bytes.
     Append,
-    Lock,
+    /// Read and write without truncating, for lock metadata or tail repair.
+    ReadWrite,
+}
+
+#[cfg(windows)]
+impl WindowsPrivateOpenMode {
+    /// Open with a verified protected DACL. The flag records whether this exact
+    /// operation created the file. A refusal is `InvalidData`; anything else is the
+    /// OS error, such as the sharing violation of a file another process holds.
+    pub fn open(self, path: &Path) -> std::io::Result<(File, bool)> {
+        let opened = open_or_create_private_windows_file(path, self)?;
+        Ok((opened.file, opened.created))
+    }
 }
 
 #[cfg(windows)]
@@ -1511,7 +1782,7 @@ fn windows_private_open_options(mode: WindowsPrivateOpenMode) -> OpenOptions {
         WindowsPrivateOpenMode::Append => {
             options.read(true).append(true);
         }
-        WindowsPrivateOpenMode::Lock => {
+        WindowsPrivateOpenMode::ReadWrite => {
             options.read(true).write(true).truncate(false);
         }
     }
@@ -1523,76 +1794,64 @@ fn windows_private_open_options(mode: WindowsPrivateOpenMode) -> OpenOptions {
 fn open_or_create_private_windows_file(
     path: &Path,
     mode: WindowsPrivateOpenMode,
-    description: &str,
-) -> Result<OpenedPrivateAuditFile, AuditError> {
-    // Hold every parent component before the first child-path operation. This
-    // prevents an intermediate junction from redirecting the existing-file
-    // branch as well as the create branch below.
-    let parent = open_windows_audit_parent_for_file(path)?;
-    match windows_private_open_options(mode).open(path) {
-        Ok(file) => {
-            drop(file);
-            harden_existing_windows_path(path, false)?;
-            let file = windows_private_open_options(mode)
-                .open(path)
-                .map_err(|error| {
-                    AuditError::Io(format!(
-                        "cannot reopen authenticated {description} {}: {error}",
-                        path.display()
-                    ))
-                })?;
-            harden_open_regular_file(&file, path)?;
+) -> std::io::Result<OpenedPrivateAuditFile> {
+    // A second process can meet the file between its creation and its private
+    // DACL, or while it is being tightened. Both end by themselves.
+    retry_while_file_is_contended(|| try_open_or_create_private_windows_file(path, mode))
+}
+
+#[cfg(windows)]
+fn try_open_or_create_private_windows_file(
+    path: &Path,
+    mode: WindowsPrivateOpenMode,
+) -> std::io::Result<OpenedPrivateAuditFile> {
+    // Identify every parent component before the first child-path operation and
+    // compare them again after it, so an intermediate junction cannot redirect
+    // the existing-file branch or the create branch below.
+    let parent = open_windows_audit_parent_for_file(path).map_err(windows_refusal)?;
+    match harden_existing_windows_path(path, false, true) {
+        Ok(()) => {
+            let file = windows_private_open_options(mode).open(path)?;
+            harden_open_regular_file(&file, path).map_err(windows_refusal)?;
+            parent
+                .authenticate_current_path()
+                .map_err(windows_refusal)?;
             return Ok(OpenedPrivateAuditFile {
                 file,
                 created: false,
             });
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(AuditError::Io(format!(
-                "cannot open {description} {}: {error}",
-                path.display()
-            )));
-        }
+        Err(error) => return Err(error),
     }
 
-    parent.require_private_creation_policy()?;
+    parent
+        .require_private_creation_policy()
+        .map_err(windows_refusal)?;
     let mut create = windows_private_open_options(mode);
     create.create_new(true);
-    let (file, created) = match create.open(path) {
-        Ok(file) => (file, true),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let file = windows_private_open_options(mode)
-                .open(path)
-                .map_err(|error| {
-                    AuditError::Io(format!(
-                        "cannot authenticate concurrently created {description} {}: {error}",
-                        path.display()
-                    ))
-                })?;
-            (file, false)
-        }
-        Err(error) => {
-            return Err(AuditError::Io(format!(
-                "cannot create {description} {} beneath its private Windows parent: {error}",
-                path.display()
-            )));
-        }
-    };
-    harden_windows_private_acl(&file, path, false, created, false)?;
-    Ok(OpenedPrivateAuditFile { file, created })
+    let file = create.open(path)?;
+    harden_windows_private_acl(&file, path, false, true, false).map_err(windows_refusal)?;
+    parent
+        .authenticate_current_path()
+        .map_err(windows_refusal)?;
+    Ok(OpenedPrivateAuditFile {
+        file,
+        created: true,
+    })
 }
 
+/// `freshly_created` objects must belong to the process user itself; an existing
+/// one may have any owner that [`is_trusted_existing_windows_owner`] accepts.
 #[cfg(windows)]
 fn verify_windows_private_acl(
     handle: &File,
     path: &Path,
     directory: bool,
     current_sid: &windows_permissions::Sid,
+    freshly_created: bool,
 ) -> Result<(), AuditError> {
-    use windows_permissions::constants::{
-        AccessRights, AceFlags, AceType, SeObjectType, SecurityInformation,
-    };
+    use windows_permissions::constants::{SeObjectType, SecurityInformation};
 
     let descriptor = windows_permissions::wrappers::GetSecurityInfo(
         handle,
@@ -1605,12 +1864,33 @@ fn verify_windows_private_acl(
             path.display()
         ))
     })?;
-    if descriptor.owner() != Some(current_sid) {
+    let owner_accepted = descriptor.owner().is_some_and(|owner| {
+        owner == current_sid
+            || (!freshly_created
+                && is_trusted_existing_windows_owner(&owner.to_string(), &current_sid.to_string()))
+    });
+    if !owner_accepted {
         return Err(AuditError::Io(format!(
             "audit path {} is not owned by the current Windows process user",
             path.display()
         )));
     }
+    verify_private_windows_dacl(&descriptor, path, directory, current_sid, false)
+}
+
+/// Require the one-entry owner-only access list for `sid`. With
+/// `inherited_too` the entry may also come from the private parent, as it does
+/// on everything that plain file calls create below it.
+#[cfg(windows)]
+fn verify_private_windows_dacl(
+    descriptor: &windows_permissions::SecurityDescriptor,
+    path: &Path,
+    directory: bool,
+    sid: &windows_permissions::Sid,
+    inherited_too: bool,
+) -> Result<(), AuditError> {
+    use windows_permissions::constants::{AccessRights, AceFlags, AceType, SecurityInformation};
+
     let dacl = descriptor.dacl().ok_or_else(|| {
         AuditError::Io(format!(
             "audit path {} has no Windows DACL; refusing a null DACL",
@@ -1635,19 +1915,27 @@ fn verify_windows_private_acl(
     } else {
         AceFlags::empty()
     };
+    let flags = if inherited_too {
+        ace.flags() - AceFlags::Inherited
+    } else {
+        ace.flags()
+    };
     if ace.ace_type() != AceType::ACCESS_ALLOWED_ACE_TYPE
-        || ace.flags() != expected_flags
+        || flags != expected_flags
         || ace.mask() != AccessRights::FileAllAccess
-        || ace.sid() != Some(current_sid)
+        || ace.sid() != Some(sid)
     {
         return Err(AuditError::Io(format!(
             "audit path {} Windows DACL is not the exact protected owner-only policy",
             path.display()
         )));
     }
+    if inherited_too {
+        return Ok(());
+    }
     let dacl_sddl =
         windows_permissions::wrappers::ConvertSecurityDescriptorToStringSecurityDescriptor(
-            &descriptor,
+            descriptor,
             SecurityInformation::Dacl,
         )
         .map_err(|error| {
@@ -1675,6 +1963,181 @@ fn verify_windows_private_acl(
     Ok(())
 }
 
+/// Refuse a link, a wrong type or a multiply linked file on the open handle.
+#[cfg(windows)]
+fn require_plain_windows_object(
+    handle: &File,
+    path: &Path,
+    directory: bool,
+) -> Result<(), AuditError> {
+    use std::os::windows::fs::MetadataExt as _;
+
+    let metadata = handle.metadata().map_err(|error| {
+        AuditError::Io(format!(
+            "cannot stat the Windows ACL handle for audit path {}: {error}",
+            path.display()
+        ))
+    })?;
+    if directory {
+        return require_real_windows_directory(&metadata, path);
+    }
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || !metadata.file_type().is_file()
+    {
+        return Err(AuditError::Io(format!(
+            "audit path {} is a reparse point or not a regular file",
+            path.display()
+        )));
+    }
+    match metadata.number_of_links() {
+        Some(1) => Ok(()),
+        Some(links) => Err(AuditError::Io(format!(
+            "audit path {} has {links} hard links; refusing Windows ACL hardening",
+            path.display()
+        ))),
+        None => Err(AuditError::Io(format!(
+            "audit path {} did not report a link count for Windows ACL hardening",
+            path.display()
+        ))),
+    }
+}
+
+/// Refuse an object that this program already made private to another account.
+/// That account's service may be running on it.
+#[cfg(windows)]
+fn refuse_other_windows_account(
+    descriptor: &windows_permissions::SecurityDescriptor,
+    path: &Path,
+    directory: bool,
+    inside: bool,
+    current_sid: &windows_permissions::Sid,
+) -> Result<(), AuditError> {
+    let Some(account) = descriptor
+        .dacl()
+        .filter(|dacl| dacl.len() == 1)
+        .and_then(|dacl| dacl.get_ace(0))
+        .and_then(|ace| ace.sid())
+    else {
+        return Ok(());
+    };
+    let sid = account.to_string();
+    if account == current_sid
+        || !is_windows_account_sid(&sid)
+        || verify_private_windows_dacl(descriptor, path, directory, account, false).is_err()
+    {
+        return Ok(());
+    }
+    let name = windows_permissions::wrappers::LookupAccountSid(account)
+        .ok()
+        .map(|(name, domain)| format!("{}\\{}", domain.to_string_lossy(), name.to_string_lossy()));
+    Err(windows_other_account_refusal(
+        path,
+        directory,
+        inside,
+        &current_sid.to_string(),
+        &sid,
+        name.as_deref(),
+    ))
+}
+
+/// Refuse an existing object whose owner is not trusted.
+#[cfg(windows)]
+fn require_trusted_windows_owner(
+    handle: &File,
+    path: &Path,
+    directory: bool,
+    current_sid: &windows_permissions::Sid,
+) -> Result<(), AuditError> {
+    use windows_permissions::constants::{SeObjectType, SecurityInformation};
+
+    let descriptor = windows_permissions::wrappers::GetSecurityInfo(
+        handle,
+        SeObjectType::SE_FILE_OBJECT,
+        SecurityInformation::Owner,
+    )
+    .map_err(|error| {
+        AuditError::Io(format!(
+            "cannot validate the Windows owner for audit path {}: {error}",
+            path.display()
+        ))
+    })?;
+    let owner = descriptor.owner().map(ToString::to_string);
+    let current = current_sid.to_string();
+    if owner
+        .as_deref()
+        .is_some_and(|owner| is_trusted_existing_windows_owner(owner, &current))
+    {
+        return Ok(());
+    }
+    Err(windows_repair_refusal(
+        path,
+        directory,
+        &current,
+        &format!(
+            "it belongs to {} and is not owned by the current user, BUILTIN\\Administrators or \
+             NT AUTHORITY\\SYSTEM",
+            owner.as_deref().unwrap_or("nobody")
+        ),
+    ))
+}
+
+#[cfg(windows)]
+fn set_windows_private_acl(
+    security_handle: &mut File,
+    path: &Path,
+    directory: bool,
+    current_sid: &windows_permissions::Sid,
+    freshly_created: bool,
+) -> Result<(), AuditError> {
+    use windows_permissions::constants::{SeObjectType, SecurityInformation};
+    use windows_permissions::{LocalBox, SecurityDescriptor};
+
+    let desired: LocalBox<SecurityDescriptor> =
+        windows_private_dacl_sddl(&current_sid.to_string(), directory)
+            .parse()
+            .map_err(|error| {
+                AuditError::Io(format!(
+                    "cannot construct the private Windows DACL for audit path {}: {error}",
+                    path.display()
+                ))
+            })?;
+    let desired_dacl = desired.dacl().ok_or_else(|| {
+        AuditError::Io("constructed private Windows audit descriptor has no DACL".to_owned())
+    })?;
+    windows_permissions::wrappers::SetSecurityInfo(
+        security_handle,
+        SeObjectType::SE_FILE_OBJECT,
+        SecurityInformation::Dacl
+            | SecurityInformation::ProtectedDacl
+            | if freshly_created {
+                SecurityInformation::Owner
+            } else {
+                SecurityInformation::empty()
+            },
+        if freshly_created {
+            Some(current_sid)
+        } else {
+            None
+        },
+        None,
+        Some(desired_dacl),
+        None,
+    )
+    .map_err(|error| {
+        AuditError::Io(format!(
+            "cannot set the protected owner-only Windows DACL on audit path {}: {error}",
+            path.display()
+        ))
+    })?;
+    verify_windows_private_acl(
+        security_handle,
+        path,
+        directory,
+        current_sid,
+        freshly_created,
+    )
+}
+
 #[cfg(windows)]
 fn harden_windows_private_acl(
     opened: &File,
@@ -1683,10 +2146,6 @@ fn harden_windows_private_acl(
     freshly_created: bool,
     exclusive: bool,
 ) -> Result<(), AuditError> {
-    use std::os::windows::fs::MetadataExt as _;
-    use windows_permissions::constants::{SeObjectType, SecurityInformation};
-    use windows_permissions::{LocalBox, SecurityDescriptor};
-
     let expected_identity = open_file_identity(opened).map_err(|error| {
         AuditError::Io(format!(
             "cannot identify opened audit path {} before Windows ACL hardening: {error}",
@@ -1701,40 +2160,10 @@ fn harden_windows_private_acl(
             ))
         })?
     } else {
-        windows_security_handle(path, directory, freshly_created, false)?
+        windows_security_handle(path, directory, freshly_created, false)
+            .map_err(|error| windows_security_handle_error(path, directory, &error))?
     };
-    let security_metadata = security_handle.metadata().map_err(|error| {
-        AuditError::Io(format!(
-            "cannot stat the Windows ACL handle for audit path {}: {error}",
-            path.display()
-        ))
-    })?;
-    if security_metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || security_metadata.file_type().is_dir() != directory
-        || security_metadata.file_type().is_file() == directory
-    {
-        return Err(AuditError::Io(format!(
-            "audit path {} changed type or became a reparse point before Windows ACL hardening",
-            path.display()
-        )));
-    }
-    if !directory {
-        match security_metadata.number_of_links() {
-            Some(1) => {}
-            Some(links) => {
-                return Err(AuditError::Io(format!(
-                    "audit path {} has {links} hard links; refusing Windows ACL hardening",
-                    path.display()
-                )));
-            }
-            None => {
-                return Err(AuditError::Io(format!(
-                    "audit path {} did not report a link count for Windows ACL hardening",
-                    path.display()
-                )));
-            }
-        }
-    }
+    require_plain_windows_object(&security_handle, path, directory)?;
     let security_identity = open_file_identity(&security_handle).map_err(|error| {
         AuditError::Io(format!(
             "cannot identify the Windows ACL handle for audit path {}: {error}",
@@ -1754,77 +2183,34 @@ fn harden_windows_private_acl(
             path.display()
         ))
     })?;
-    let before = windows_permissions::wrappers::GetSecurityInfo(
-        &security_handle,
-        SeObjectType::SE_FILE_OBJECT,
-        SecurityInformation::Owner,
-    )
-    .map_err(|error| {
-        AuditError::Io(format!(
-            "cannot validate the Windows owner for audit path {}: {error}",
-            path.display()
-        ))
-    })?;
-    if !freshly_created && before.owner() != Some(&*current_sid) {
-        return Err(AuditError::Io(format!(
-            "audit path {} is not owned by the current Windows process user",
-            path.display()
-        )));
+    if !freshly_created {
+        require_trusted_windows_owner(&security_handle, path, directory, &current_sid)?;
     }
 
-    if !freshly_created
-        && !exclusive
-        && verify_windows_private_acl(&security_handle, path, directory, &current_sid).is_err()
-    {
-        return Err(AuditError::Io(format!(
-            "audit path {} has a non-private Windows DACL and requires an exclusive handle before hardening",
-            path.display()
-        )));
-    }
-
-    let desired: LocalBox<SecurityDescriptor> =
-        windows_private_dacl_sddl(&current_sid.to_string(), directory)
-            .parse()
-            .map_err(|error| {
+    if freshly_created || exclusive {
+        set_windows_private_acl(
+            &mut security_handle,
+            path,
+            directory,
+            &current_sid,
+            freshly_created,
+        )?;
+    } else {
+        // Already private, so there is nothing to set. Setting it again would
+        // also make Windows walk every child of a directory on each write.
+        verify_windows_private_acl(&security_handle, path, directory, &current_sid, false)
+            .map_err(|_| {
                 AuditError::Io(format!(
-                    "cannot construct the private Windows DACL for audit path {}: {error}",
+                    "audit path {} has a non-private Windows DACL and requires an exclusive handle before hardening",
                     path.display()
                 ))
             })?;
-    let desired_dacl = desired.dacl().ok_or_else(|| {
-        AuditError::Io("constructed private Windows audit descriptor has no DACL".to_owned())
-    })?;
-    windows_permissions::wrappers::SetSecurityInfo(
-        &mut security_handle,
-        SeObjectType::SE_FILE_OBJECT,
-        SecurityInformation::Dacl
-            | SecurityInformation::ProtectedDacl
-            | if freshly_created {
-                SecurityInformation::Owner
-            } else {
-                SecurityInformation::empty()
-            },
-        if freshly_created {
-            Some(&*current_sid)
-        } else {
-            None
-        },
-        None,
-        Some(desired_dacl),
-        None,
-    )
-    .map_err(|error| {
-        AuditError::Io(format!(
-            "cannot set the protected owner-only Windows DACL on audit path {}: {error}",
-            path.display()
-        ))
-    })?;
-    verify_windows_private_acl(&security_handle, path, directory, &current_sid)?;
+    }
 
-    // The exclusive handle itself pins the path and disallows a competing
-    // open, rename, or delete. A pathname metadata probe would conflict with
-    // our own share-mode-zero handle.
-    if exclusive {
+    // An exclusive file handle has data access, so nobody else can open, rename
+    // or delete the file meanwhile. A directory handle has none and holds
+    // nothing in place, so the path is checked again below.
+    if exclusive && !directory {
         return Ok(());
     }
 
@@ -1855,40 +2241,248 @@ fn harden_windows_private_acl(
 /// Tighten and authenticate an existing Windows audit parent directory before
 /// any control or record file is opened beneath it.
 ///
-/// The directory must already belong to the current process user. The helper
+/// The directory must already have a trusted owner. The helper
 /// installs and reads back the exact protected, inheritable owner-only DACL
 /// required for children to be created safely from their first observable
 /// instant.
 #[cfg(windows)]
 pub fn harden_windows_private_directory(path: &Path) -> Result<(), AuditError> {
-    harden_existing_windows_path(path, true)
+    retry_while_file_is_contended(|| harden_existing_windows_path(path, true, false)).map_err(
+        |error| {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                AuditError::Io(error.to_string())
+            } else {
+                windows_security_handle_error(path, true, &error)
+            }
+        },
+    )
+}
+
+/// Make an existing object private, or refuse it. An OS error on opening it
+/// (missing, held by another process) is returned as it is. `inside`: the
+/// directory it lies in is already private to this account.
+#[cfg(windows)]
+fn harden_existing_windows_path(path: &Path, directory: bool, inside: bool) -> std::io::Result<()> {
+    let current_sid = windows_permissions::utilities::current_process_sid().map_err(|error| {
+        windows_refusal(AuditError::Io(format!(
+            "cannot resolve current Windows process SID for audit path {}: {error}",
+            path.display()
+        )))
+    })?;
+    let volume_root = directory && is_volume_root(path);
+    let shared_root = || {
+        windows_refusal(windows_shared_directory_refusal(
+            path,
+            "it is the root of a drive or share",
+        ))
+    };
+    let open = |exclusive| {
+        windows_security_handle(path, directory, false, exclusive).map_err(|error| {
+            if error.kind() != std::io::ErrorKind::PermissionDenied {
+                return error;
+            }
+            if volume_root {
+                return shared_root();
+            }
+            if !directory && path.is_dir() {
+                return windows_refusal(AuditError::Io(format!(
+                    "{} is a directory, expected a file",
+                    path.display()
+                )));
+            }
+            // An owner may read the list even when it grants him nothing.
+            if let Ok(descriptor) = windows_permissions::wrappers::GetNamedSecurityInfo(
+                path.as_os_str(),
+                windows_permissions::constants::SeObjectType::SE_FILE_OBJECT,
+                windows_permissions::constants::SecurityInformation::Dacl,
+            ) && let Err(refusal) =
+                refuse_other_windows_account(&descriptor, path, directory, inside, &current_sid)
+            {
+                return windows_refusal(refusal);
+            }
+            windows_refusal(windows_repair_refusal(
+                path,
+                directory,
+                &current_sid.to_string(),
+                "its access list does not let this process open it and make it private; another \
+                 account may be using it",
+            ))
+        })
+    };
+    let probe = open(false)?;
+    require_plain_windows_object(&probe, path, directory).map_err(windows_refusal)?;
+    let private = verify_windows_private_acl(&probe, path, directory, &current_sid, false).is_ok();
+    if volume_root && !private {
+        return Err(shared_root());
+    }
+    if !private {
+        let descriptor = windows_permissions::wrappers::GetSecurityInfo(
+            &probe,
+            windows_permissions::constants::SeObjectType::SE_FILE_OBJECT,
+            windows_permissions::constants::SecurityInformation::Dacl,
+        )?;
+        refuse_other_windows_account(&descriptor, path, directory, inside, &current_sid)
+            .map_err(windows_refusal)?;
+    }
+    require_trusted_windows_owner(&probe, path, directory, &current_sid)
+        .map_err(windows_refusal)?;
+    if private {
+        return harden_windows_private_acl(&probe, path, directory, false, false)
+            .map_err(windows_refusal);
+    }
+    drop(probe);
+    let exclusive = open(true)?;
+    harden_windows_private_acl(&exclusive, path, directory, false, true).map_err(windows_refusal)
+}
+
+/// Make everything below an already private `root` private as well. Tightening
+/// a directory is not enough: entries that a file has of its own stay, and a
+/// file opened by plain read calls is never checked again.
+///
+/// What is private already, also by inheriting from a private parent, costs one
+/// open and is left alone. Links are not followed. A refusal is `InvalidData`.
+#[cfg(windows)]
+pub fn harden_windows_private_contents(root: &Path) -> std::io::Result<()> {
+    harden_included_windows_contents(root, |_| true)
 }
 
 #[cfg(windows)]
-fn harden_existing_windows_path(path: &Path, directory: bool) -> Result<(), AuditError> {
-    let probe = windows_security_handle(path, directory, false, false)?;
+fn harden_included_windows_contents(
+    root: &Path,
+    include: impl Fn(&Path) -> bool,
+) -> std::io::Result<()> {
+    let current_sid = windows_permissions::utilities::current_process_sid()?;
+    visit_private_contents(root, include, |path, directory| {
+        retry_while_file_is_contended(|| {
+            if is_private_windows_content(path, directory, &current_sid) {
+                return Ok(());
+            }
+            harden_existing_windows_path(path, directory, true)
+        })
+    })
+}
+
+#[cfg(windows)]
+fn is_private_windows_content(
+    path: &Path,
+    directory: bool,
+    current_sid: &windows_permissions::Sid,
+) -> bool {
+    use windows_permissions::constants::{SeObjectType, SecurityInformation};
+
+    windows_security_handle(path, directory, false, false)
+        .and_then(|handle| {
+            windows_permissions::wrappers::GetSecurityInfo(
+                &handle,
+                SeObjectType::SE_FILE_OBJECT,
+                SecurityInformation::Owner | SecurityInformation::Dacl,
+            )
+        })
+        .is_ok_and(|descriptor| {
+            descriptor.owner().is_some_and(|owner| {
+                is_trusted_existing_windows_owner(&owner.to_string(), &current_sid.to_string())
+            }) && verify_private_windows_dacl(&descriptor, path, directory, current_sid, true)
+                .is_ok()
+        })
+}
+
+/// Prepare the directory of an audit log or WORM copy. `logs` are the
+/// configured log files. The directory comes from the configuration, so it can
+/// be one that others use, such as `C:\ProgramData`. An existing one is
+/// therefore only made private if it is empty or holds nothing but these logs.
+#[cfg(windows)]
+pub fn create_windows_private_log_directory(path: &Path, logs: &[&Path]) -> Result<(), AuditError> {
+    let directory = lexically_normalize_windows_audit_directory(path)?;
+    match std::fs::symlink_metadata(&directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(AuditError::Io(format!(
+                "cannot inspect the directory {}: {error}",
+                directory.display()
+            )));
+        }
+        Ok(metadata) => {
+            require_real_windows_directory(&metadata, &directory)?;
+            require_dedicated_log_directory(&directory, logs)?;
+        }
+    }
+    create_windows_private_audit_directory(&directory)?;
+    // On every start: a private directory does not show that an earlier start,
+    // or an earlier version, got through all its audit files. Anything else in a
+    // directory that was private before is the user's own and stays as it is.
+    harden_included_windows_contents(&directory, |path| {
+        path.parent() != Some(directory.as_path())
+            || path
+                .file_name()
+                .is_some_and(|name| is_log_directory_entry(&name.to_string_lossy(), logs))
+    })
+    .map_err(|error| AuditError::Io(error.to_string()))
+}
+
+/// Refuse an existing directory that others use too.
+#[cfg(windows)]
+fn require_dedicated_log_directory(path: &Path, logs: &[&Path]) -> Result<(), AuditError> {
+    use windows_permissions::constants::{SeObjectType, SecurityInformation};
+
     let current_sid = windows_permissions::utilities::current_process_sid().map_err(|error| {
         AuditError::Io(format!(
-            "cannot resolve current Windows process SID for audit path {}: {error}",
+            "cannot resolve the current Windows process SID for {}: {error}",
             path.display()
         ))
     })?;
-    if verify_windows_private_acl(&probe, path, directory, &current_sid).is_ok() {
-        return harden_windows_private_acl(&probe, path, directory, false, false);
+    if let Ok(descriptor) = windows_permissions::wrappers::GetNamedSecurityInfo(
+        path.as_os_str(),
+        SeObjectType::SE_FILE_OBJECT,
+        SecurityInformation::Dacl,
+    ) {
+        // Also when the entry is inherited from a private parent.
+        if verify_private_windows_dacl(&descriptor, path, true, &current_sid, true).is_ok() {
+            return Ok(());
+        }
+        if !is_volume_root(path) {
+            refuse_other_windows_account(&descriptor, path, true, false, &current_sid)?;
+        }
     }
-    drop(probe);
-    let exclusive = windows_security_handle(path, directory, false, true)?;
-    harden_windows_private_acl(&exclusive, path, directory, false, true)
+    if is_volume_root(path) {
+        return Err(windows_shared_directory_refusal(
+            path,
+            "it is the root of a drive or share",
+        ));
+    }
+    let names = std::fs::read_dir(path)
+        .and_then(|entries| {
+            entries
+                .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .map_err(|error| {
+            windows_shared_directory_refusal(
+                path,
+                &format!("cannot tell whether only the audit log uses it ({error})"),
+            )
+        })?;
+    match names
+        .into_iter()
+        .find(|name| !is_log_directory_entry(name, logs))
+    {
+        Some(name) => Err(windows_shared_directory_refusal(
+            path,
+            &format!("it also holds {name:?}, which is not an audit file"),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Only call after this process's non-recursive `create_dir` succeeded for this
-/// exact path. Existing or concurrently planted paths must use the strict
-/// owner check in `harden_windows_private_directory`.
+/// exact path. Existing paths must use the owner check in
+/// `harden_windows_private_directory`; so does a new directory that already has
+/// an entry, because another process got there first.
 #[cfg(windows)]
 pub fn harden_fresh_windows_private_directory(path: &Path) -> Result<(), AuditError> {
     use std::os::windows::fs::MetadataExt as _;
 
-    let directory = windows_security_handle(path, true, true, false)?;
+    let directory = windows_security_handle(path, true, true, false)
+        .map_err(|error| windows_security_handle_error(path, true, &error))?;
     let identity = open_file_identity(&directory).map_err(|error| {
         AuditError::Io(format!(
             "cannot identify fresh Windows audit directory {}: {error}",
@@ -1920,10 +2514,7 @@ pub fn harden_fresh_windows_private_directory(path: &Path) -> Result<(), AuditEr
                 path.display()
             ))
         })?;
-        return Err(AuditError::Io(format!(
-            "fresh Windows audit directory {} gained an entry before ownership hardening",
-            path.display()
-        )));
+        return harden_windows_private_directory(path);
     }
     let current = std::fs::symlink_metadata(path).map_err(|error| {
         AuditError::Io(format!(
@@ -1948,7 +2539,7 @@ pub fn harden_fresh_windows_private_directory(path: &Path) -> Result<(), AuditEr
 
 /// Prepare startup's directory tree one component at a time. Each successful
 /// non-recursive creation carries its own fresh-object proof; a raced or
-/// pre-existing final directory must pass the strict owner check.
+/// pre-existing final directory needs a trusted owner and is made private.
 #[cfg(windows)]
 pub fn create_windows_private_audit_directory(path: &Path) -> Result<(), AuditError> {
     let normalized = lexically_normalize_windows_audit_directory(path)?;
@@ -1969,11 +2560,13 @@ pub fn create_windows_private_audit_directory(path: &Path) -> Result<(), AuditEr
                         hardened_final = current == normalized;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        open_windows_audit_directory_nofollow(&current)?;
+                        // The check inside also refuses a junction, and it names
+                        // the repair when the access list locks this process out.
                         if current == normalized || inside_private_subtree {
                             harden_windows_private_directory(&current)?;
                             hardened_final = current == normalized;
                         }
+                        open_windows_audit_directory_nofollow(&current)?;
                     }
                     Err(error) => {
                         return Err(AuditError::Io(format!(
@@ -2053,7 +2646,7 @@ pub(crate) fn harden_windows_private_file_handle(
 
 /// Normalize a spool file created by this process with `create_new(true)`
 /// beneath an authenticated private directory. A pre-existing file must use
-/// [`harden_windows_private_file_handle`] and keep its strict owner check.
+/// [`harden_windows_private_file_handle`], which checks its owner.
 #[cfg(windows)]
 pub(crate) fn harden_fresh_windows_private_file_handle(
     file: &File,
@@ -2065,9 +2658,8 @@ pub(crate) fn harden_fresh_windows_private_file_handle(
 /// After opening, confirm the OPEN handle is a regular file — catching a TOCTOU
 /// swap between [`reject_unsafe_existing`] and the open — and harden it to its
 /// platform's owner-only policy. Unix applies `0600` to the descriptor. Windows
-/// authenticates a second no-follow handle to the same file, requires current-
-/// user ownership, installs one protected full-control ACE for that SID, and
-/// reads it back before returning.
+/// authenticates a second no-follow handle to the same file and requires a
+/// trusted owner and one protected full-control ACE for the current user.
 #[cfg_attr(unix, allow(dead_code))]
 pub(crate) fn harden_open_regular_file(file: &File, path: &Path) -> Result<(), AuditError> {
     let metadata = file.metadata().map_err(|e| {
@@ -2162,7 +2754,9 @@ fn open_private_append_file_with_creation(
     reject_unsafe_existing(path)?;
     #[cfg(windows)]
     {
-        open_or_create_private_windows_file(path, WindowsPrivateOpenMode::Append, "audit log")
+        open_or_create_private_windows_file(path, WindowsPrivateOpenMode::Append).map_err(|error| {
+            AuditError::Io(format!("cannot open audit log {}: {error}", path.display()))
+        })
     }
     #[cfg(not(windows))]
     {
@@ -2228,10 +2822,13 @@ fn open_private_lock_file(path: &Path) -> Result<OpenedPrivateAuditFile, AuditEr
     reject_unsafe_existing(path)?;
     #[cfg(windows)]
     {
-        open_or_create_private_windows_file(
-            path,
-            WindowsPrivateOpenMode::Lock,
-            "audit lock sidecar",
+        open_or_create_private_windows_file(path, WindowsPrivateOpenMode::ReadWrite).map_err(
+            |error| {
+                AuditError::Io(format!(
+                    "cannot open audit lock sidecar {}: {error}",
+                    path.display()
+                ))
+            },
         )
     }
     #[cfg(not(windows))]
@@ -2291,9 +2888,9 @@ fn open_private_lock_file(path: &Path) -> Result<OpenedPrivateAuditFile, AuditEr
 /// exists (`O_CREAT|O_EXCL`, which also refuses a pre-planted symlink). Used for
 /// the anchor's unpredictable same-directory temporary (bead oraclemcp-qa100 .15).
 #[cfg_attr(unix, allow(dead_code))]
-pub(crate) fn create_new_private_file(path: &Path) -> Result<File, AuditError> {
+pub fn create_new_private_file(path: &Path) -> Result<File, AuditError> {
     #[cfg(windows)]
-    let _creation_parent = windows_private_creation_parent(path)?;
+    let creation_parent = windows_private_creation_parent(path)?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -2305,7 +2902,10 @@ pub(crate) fn create_new_private_file(path: &Path) -> Result<File, AuditError> {
         ))
     })?;
     #[cfg(windows)]
-    harden_windows_private_acl(&file, path, false, true, false)?;
+    {
+        harden_windows_private_acl(&file, path, false, true, false)?;
+        creation_parent.authenticate_current_path()?;
+    }
     #[cfg(not(windows))]
     harden_open_regular_file(&file, path)?;
     Ok(file)
@@ -5916,6 +6516,412 @@ mod tests {
         );
     }
 
+    #[test]
+    fn windows_existing_owner_policy_trusts_only_user_administrators_and_system() {
+        let user = "S-1-5-21-111-222-333-444";
+        for trusted in [user, "S-1-5-32-544", "S-1-5-18"] {
+            assert!(
+                is_trusted_existing_windows_owner(trusted, user),
+                "{trusted}"
+            );
+        }
+        // Another user, LocalService, NetworkService, Users, Everyone.
+        for foreign in [
+            "S-1-5-21-111-222-333-445",
+            "S-1-5-19",
+            "S-1-5-20",
+            "S-1-5-32-545",
+            "S-1-1-0",
+        ] {
+            assert!(
+                !is_trusted_existing_windows_owner(foreign, user),
+                "{foreign}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_repair_refusal_names_the_path_and_the_exact_commands() {
+        let text = |path: &str, directory| {
+            windows_repair_refusal(Path::new(path), directory, "S-1-5-21-7", "because").to_string()
+        };
+        let directory = text(r"\\?\C:\Users\me\state dir", true);
+        for part in [
+            r"the directory C:\Users\me\state dir: because.",
+            r#"`takeown /F "C:\Users\me\state dir" /A`, "#,
+            r#"`icacls "C:\Users\me\state dir" /grant "*S-1-5-21-7:(OI)(CI)F"`, "#,
+            r#"`takeown /F "C:\Users\me\state dir" /A /R /SKIPSL`"#,
+        ] {
+            assert!(directory.contains(part), "missing {part} in {directory}");
+        }
+        let file = text(r"\\?\UNC\host\share\a.jsonl", false);
+        for part in [
+            r#"`takeown /F "\\host\share\a.jsonl" /A`, "#,
+            r#"`icacls "\\host\share\a.jsonl" /grant "*S-1-5-21-7:F" /L`"#,
+        ] {
+            assert!(file.contains(part), "missing {part} in {file}");
+        }
+    }
+
+    #[test]
+    fn windows_repair_refusal_prints_no_commands_for_a_path_a_shell_changes() {
+        for path in [
+            r"C:\pay$roll",
+            r"C:\a`b",
+            r"C:\%TEMP%\state",
+            r"C:\state\",
+            "C:\\a\u{201d}b",
+        ] {
+            let text =
+                windows_repair_refusal(Path::new(path), true, "S-1-5-21-7", "because").to_string();
+            assert!(!text.contains('`') || path.contains('`'), "{text}");
+            assert!(
+                !text.contains("icacls") && !text.contains("takeown"),
+                "{text}"
+            );
+            assert!(text.contains(path) && text.contains("S-1-5-21-7"), "{text}");
+        }
+    }
+
+    #[test]
+    fn windows_shared_log_directory_is_recognised_and_refused_without_commands() {
+        let logs = [Path::new("logs/Audit.jsonl"), Path::new("logs/worm.jsonl")];
+        for name in [
+            "audit.jsonl",
+            "AUDIT.JSONL.lock",
+            "Audit.jsonl.anchor",
+            ".Audit.jsonl.anchor.tmp.7.1.2",
+            "Audit.jsonl.shipping-spool",
+            "audit.jsonl.1",
+            "audit.jsonl.2026-12-01.gz",
+            "worm.jsonl",
+        ] {
+            assert!(is_log_directory_entry(name, &logs), "{name}");
+        }
+        for name in ["Microsoft", "audit.jsonl-old", "my-audit.jsonl", "audit"] {
+            assert!(!is_log_directory_entry(name, &logs), "{name}");
+        }
+
+        let text = windows_shared_directory_refusal(Path::new("shared"), "because").to_string();
+        assert!(!text.contains("icacls"), "{text}");
+        assert!(text.contains("dedicated folder"), "{text}");
+
+        assert!(is_volume_root(Path::new("/")));
+        assert!(!is_volume_root(Path::new("/logs")));
+        assert!(!is_volume_root(Path::new("logs")));
+    }
+
+    #[test]
+    fn windows_repair_is_offered_unless_another_account_may_use_the_directory() {
+        let text = |inside, name| {
+            windows_other_account_refusal(
+                Path::new(r"C:\state"),
+                true,
+                inside,
+                "S-1-5-21-7",
+                "S-1-5-21-9",
+                name,
+            )
+            .to_string()
+        };
+        let live = text(false, Some(r"PC\service"));
+        assert!(live.contains(r"PC\service (S-1-5-21-9)"), "{live}");
+        assert!(!live.contains("icacls"), "{live}");
+        // What an earlier account left inside this account's own directory.
+        let leftover = text(true, Some(r"PC\service"));
+        assert!(leftover.contains(r"PC\service (S-1-5-21-9)"), "{leftover}");
+        for repairable in [text(false, None), text(true, None), leftover] {
+            assert!(repairable.contains("S-1-5-21-9"), "{repairable}");
+            assert!(
+                repairable.contains(r#"`icacls "C:\state" /grant "*S-1-5-21-7:(OI)(CI)F"`"#),
+                "{repairable}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_only_accounts_count_as_another_user_of_a_private_directory() {
+        for account in [
+            "S-1-5-18",
+            "S-1-5-19",
+            "S-1-5-21-1-2-3-1001",
+            "S-1-5-80-1-2-3-4-5",
+            "S-1-12-1-1-2-3-4",
+        ] {
+            assert!(is_windows_account_sid(account), "{account}");
+        }
+        for group in ["S-1-1-0", "S-1-5-11", "S-1-5-32-544", "S-1-5-32-545"] {
+            assert!(!is_windows_account_sid(group), "{group}");
+        }
+    }
+
+    #[test]
+    fn windows_contents_are_visited_parent_first_and_links_are_not_followed() {
+        let outside = tempfile::tempdir().expect("outside");
+        std::fs::write(outside.path().join("victim"), b"").expect("outside file");
+        let root = tempfile::tempdir().expect("root");
+        std::fs::create_dir_all(root.path().join("a/b")).expect("nested directories");
+        std::fs::create_dir(root.path().join("not-ours")).expect("excluded directory");
+        std::fs::write(root.path().join("not-ours/file"), b"").expect("excluded file");
+        let include = |path: &Path| !path.ends_with("not-ours");
+        for file in ["clients.json", "a/one", "a/b/two"] {
+            std::fs::write(root.path().join(file), b"").expect("nested file");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), root.path().join("a/link"))
+                .expect("directory link");
+            std::os::unix::fs::symlink(
+                outside.path().join("victim"),
+                root.path().join("file-link"),
+            )
+            .expect("file link");
+        }
+        let mut seen = Vec::new();
+        visit_private_contents(root.path(), include, |path, directory| {
+            let name = path.strip_prefix(root.path()).expect("below the root");
+            seen.push((name.to_string_lossy().replace('\\', "/"), directory));
+            if name.ends_with("one") {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            Ok(())
+        })
+        .expect("a vanished entry is not an error");
+        let position = |name: &str| seen.iter().position(|(seen, _)| seen == name);
+        assert!(position("a") < position("a/b") && position("a/b") < position("a/b/two"));
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                ("a".to_owned(), true),
+                ("a/b".to_owned(), true),
+                ("a/b/two".to_owned(), false),
+                ("a/one".to_owned(), false),
+                ("clients.json".to_owned(), false),
+            ]
+        );
+
+        let error = visit_private_contents(root.path(), include, |path, _| {
+            if path.ends_with("two") {
+                return Err(std::io::Error::from_raw_os_error(
+                    WINDOWS_ERROR_SHARING_VIOLATION,
+                ));
+            }
+            Ok(())
+        })
+        .expect_err("any other error stops the start");
+        assert!(error.to_string().contains("two"), "{error}");
+        assert!(error.to_string().contains("os error 32"), "{error}");
+    }
+
+    #[test]
+    fn windows_contended_open_is_retried_and_other_errors_are_not() {
+        let sharing = || std::io::Error::from_raw_os_error(WINDOWS_ERROR_SHARING_VIOLATION);
+        let mut calls = 0;
+        let opened = retry_while_file_is_contended(|| {
+            calls += 1;
+            match calls {
+                1 => Err(sharing()),
+                2 => Err(std::io::ErrorKind::AlreadyExists.into()),
+                _ => Ok(calls),
+            }
+        });
+        assert_eq!(opened.expect("the third attempt succeeds"), 3);
+
+        let mut calls = 0;
+        let refused = retry_while_file_is_contended(|| -> std::io::Result<()> {
+            calls += 1;
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(
+            refused.expect_err("not contention").kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(calls, 1, "only contention is retried");
+
+        // A holder that stays: bounded, and the OS error survives.
+        let held = retry_while_file_is_contended(|| -> std::io::Result<()> { Err(sharing()) });
+        assert_eq!(
+            held.expect_err("still held").raw_os_error(),
+            Some(WINDOWS_ERROR_SHARING_VIOLATION)
+        );
+    }
+
+    #[cfg(windows)]
+    fn assert_exact_windows_acl(path: &Path, directory: bool, owned_by_user: bool) {
+        let current_sid = windows_permissions::utilities::current_process_sid()
+            .expect("resolve current TokenUser SID");
+        let handle = windows_security_handle(path, directory, false, false).expect("ACL handle");
+        verify_windows_private_acl(&handle, path, directory, &current_sid, owned_by_user)
+            .unwrap_or_else(|error| panic!("{} is not private: {error}", path.display()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_audit_accepts_and_tightens_administrators_and_system_owned_objects() {
+        for owner in ["*S-1-5-32-544", "*S-1-5-18"] {
+            let root = tempfile::tempdir().expect("fresh test root");
+            let parent = root.path().join("audit");
+            std::fs::create_dir(&parent).expect("existing directory");
+            let path = parent.join("audit.jsonl");
+            std::fs::write(&path, b"").expect("existing file");
+            let status = std::process::Command::new("icacls.exe")
+                .arg(&parent)
+                .args(["/setowner", owner, "/T"])
+                .status()
+                .expect("set trusted owner fixture with icacls");
+            assert!(status.success(), "icacls must plant owner {owner}");
+
+            create_windows_private_audit_directory(&parent)
+                .unwrap_or_else(|error| panic!("{owner}: {error}"));
+            drop(
+                open_private_append_file(&path).unwrap_or_else(|error| panic!("{owner}: {error}")),
+            );
+            assert_exact_windows_acl(&parent, true, false);
+            assert_exact_windows_acl(&path, false, false);
+            let created = parent.join("new.jsonl");
+            drop(open_private_append_file(&created).expect("create beneath the accepted parent"));
+            assert_exact_windows_acl(&created, false, true);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_log_directory_shared_with_others_is_refused_and_left_alone() {
+        let root = tempfile::tempdir().expect("test root");
+        let shared = root.path().join("shared");
+        std::fs::create_dir(&shared).expect("shared directory");
+        let status = std::process::Command::new("icacls.exe")
+            .arg(&shared)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+            .status()
+            .expect("grant Everyone with icacls");
+        assert!(status.success(), "fixture must be shared");
+        std::fs::write(shared.join("their-file.txt"), b"theirs").expect("their file");
+        let log = shared.join("audit.jsonl");
+        let before = redacted_windows_dacl_sddl(&shared);
+        let error = create_windows_private_log_directory(&shared, &[&log])
+            .expect_err("a shared directory is refused")
+            .to_string();
+        assert!(error.contains("their-file.txt"), "{error}");
+        assert!(error.contains("dedicated folder"), "{error}");
+        assert!(!error.contains("icacls"), "{error}");
+        assert_eq!(redacted_windows_dacl_sddl(&shared), before);
+
+        // The root of the system drive, as for `[audit].path = "C:\\audit.jsonl"`.
+        let drive = PathBuf::from(format!(
+            "{}\\",
+            std::env::var("SystemDrive").expect("system drive")
+        ));
+        let before = redacted_windows_dacl_sddl(&drive);
+        for error in [
+            create_windows_private_log_directory(&drive, &[&drive.join("audit.jsonl")]),
+            create_windows_private_audit_directory(&drive),
+        ] {
+            let error = error.expect_err("a drive root is refused").to_string();
+            assert!(error.contains("root of a drive"), "{error}");
+            assert!(!error.contains("icacls"), "{error}");
+        }
+        assert_eq!(redacted_windows_dacl_sddl(&drive), before);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_log_directory_is_finished_by_the_next_start_after_an_error() {
+        let root = tempfile::tempdir().expect("test root");
+        let parent = root.path().join("audit");
+        std::fs::create_dir(&parent).expect("existing directory");
+        let log = parent.join("audit.jsonl");
+        let files =
+            ["audit.jsonl", "audit.jsonl.anchor", "audit.jsonl.1"].map(|name| parent.join(name));
+        for file in &files {
+            std::fs::write(file, b"").expect("existing audit file");
+            let status = std::process::Command::new("icacls.exe")
+                .arg(file)
+                .args(["/grant", "*S-1-1-0:R"])
+                .status()
+                .expect("grant Everyone with icacls");
+            assert!(status.success(), "fixture must grant Everyone");
+        }
+
+        let holder = File::open(&files[2]).expect("another program reads a rotated log");
+        let error = create_windows_private_log_directory(&parent, &[&log])
+            .expect_err("a file in use cannot be made private")
+            .to_string();
+        assert!(error.contains("audit.jsonl.1"), "{error}");
+        assert!(error.contains("os error 32"), "{error}");
+        assert_exact_windows_acl(&parent, true, false);
+        drop(holder);
+
+        create_windows_private_log_directory(&parent, &[&log]).expect("the next start");
+        for file in &files {
+            assert_exact_windows_acl(file, false, false);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_log_directory_private_by_inheritance_may_hold_other_files() {
+        let root = tempfile::tempdir().expect("test root");
+        let parent = root.path().join("private");
+        create_windows_private_audit_directory(&parent).expect("private parent");
+        let logs = parent.join("logs");
+        std::fs::create_dir(&logs).expect("inherits the private list");
+        let notes = logs.join("notes.txt");
+        std::fs::write(&notes, b"").expect("the user's own file");
+        let status = std::process::Command::new("icacls.exe")
+            .arg(&notes)
+            .args(["/grant", "*S-1-1-0:R"])
+            .status()
+            .expect("grant Everyone with icacls");
+        assert!(status.success(), "the user shares this file on purpose");
+        create_windows_private_log_directory(&logs, &[&logs.join("audit.jsonl")])
+            .expect("nobody else can use it");
+        assert_exact_windows_acl(&logs, true, false);
+        assert!(
+            redacted_windows_dacl_sddl(&notes).contains(";;;WD)"),
+            "only audit files are changed"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_audit_fresh_directory_with_a_racing_entry_is_still_made_private() {
+        let root = tempfile::tempdir().expect("fresh test root");
+        let parent = root.path().join("audit");
+        std::fs::create_dir(&parent).expect("this process creates the directory");
+        std::fs::write(parent.join("other.lock"), b"").expect("another process was faster");
+        harden_fresh_windows_private_directory(&parent).expect("the race is not an error");
+        assert_exact_windows_acl(&parent, true, false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_audit_open_waits_for_a_file_another_opener_is_still_creating() {
+        let root = tempfile::tempdir().expect("fresh test root");
+        let parent = root.path().join("audit");
+        create_windows_private_audit_directory(&parent).expect("private parent");
+        let path = parent.join("audit.jsonl");
+        let mut create = windows_private_open_options(WindowsPrivateOpenMode::Append);
+        let creator = create.create_new(true).open(&path).expect("create file");
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                WindowsPrivateOpenMode::Append
+                    .open(&path)
+                    .map(|(_, created)| created)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            harden_windows_private_acl(&creator, &path, false, true, false)
+                .expect("the creator finishes");
+            let created = second
+                .join()
+                .expect("second opener")
+                .expect("the second opener waits for the creator");
+            assert!(!created, "the file belongs to the first opener");
+        });
+        assert_exact_windows_acl(&path, false, true);
+    }
+
     #[cfg(windows)]
     fn redacted_windows_dacl_sddl(path: &Path) -> String {
         use windows_permissions::constants::{SeObjectType, SecurityInformation};
@@ -5987,7 +6993,7 @@ mod tests {
             .expect("resolve current process SID");
         let file_acl_handle =
             windows_security_handle(&file_path, false, false, false).expect("file ACL handle");
-        verify_windows_private_acl(&file_acl_handle, &file_path, false, &current_sid)
+        verify_windows_private_acl(&file_acl_handle, &file_path, false, &current_sid, true)
             .expect("file DACL must be exact after hardening");
         drop(file);
 
@@ -6006,15 +7012,21 @@ mod tests {
         harden_windows_private_directory(&directory_path).expect("harden broad directory DACL");
         let directory_acl_handle = windows_security_handle(&directory_path, true, false, false)
             .expect("directory ACL handle");
-        verify_windows_private_acl(&directory_acl_handle, &directory_path, true, &current_sid)
-            .expect("directory DACL must be exact after hardening");
+        verify_windows_private_acl(
+            &directory_acl_handle,
+            &directory_path,
+            true,
+            &current_sid,
+            true,
+        )
+        .expect("directory DACL must be exact after hardening");
 
         let created_child = directory_path.join("created-private.jsonl");
         let child = open_private_append_file(&created_child)
             .expect("create beneath an authenticated private parent");
         let child_acl_handle =
             windows_security_handle(&created_child, false, false, false).expect("child ACL handle");
-        verify_windows_private_acl(&child_acl_handle, &created_child, false, &current_sid)
+        verify_windows_private_acl(&child_acl_handle, &created_child, false, &current_sid, true)
             .expect("new child DACL must be exact after creation");
         drop(child);
     }
@@ -6031,11 +7043,11 @@ mod tests {
             .expect("resolve current TokenUser SID");
         let parent_handle =
             windows_security_handle(&parent, true, false, false).expect("open created parent ACL");
-        verify_windows_private_acl(&parent_handle, &parent, true, &current_sid)
+        verify_windows_private_acl(&parent_handle, &parent, true, &current_sid, true)
             .expect("fresh parent owner and DACL are exact");
         let file_handle = windows_security_handle(&file_path, false, false, false)
             .expect("open created file ACL");
-        verify_windows_private_acl(&file_handle, &file_path, false, &current_sid)
+        verify_windows_private_acl(&file_handle, &file_path, false, &current_sid, true)
             .expect("fresh file owner and DACL are exact");
         drop(file);
         eprintln!(
@@ -6063,7 +7075,7 @@ mod tests {
             .expect("resolve current TokenUser SID");
         let handle = windows_security_handle(&temporary, false, false, false)
             .expect("open temporary ACL handle");
-        verify_windows_private_acl(&handle, &temporary, false, &current_sid)
+        verify_windows_private_acl(&handle, &temporary, false, &current_sid, true)
             .expect("fresh temporary owner and DACL are exact");
         drop(handle);
         drop(file);
@@ -6076,7 +7088,7 @@ mod tests {
         use windows_permissions::{LocalBox, Sid};
 
         let root = tempfile::tempdir().expect("fresh test root");
-        let foreign_owner: LocalBox<Sid> = "S-1-5-18".parse().expect("parse SYSTEM SID");
+        let foreign_owner: LocalBox<Sid> = "S-1-5-19".parse().expect("parse LocalService SID");
         let current_sid = windows_permissions::utilities::current_process_sid()
             .expect("resolve current TokenUser SID");
         assert_ne!(
@@ -6088,20 +7100,24 @@ mod tests {
         std::fs::write(&file_path, b"").expect("preplant file");
         let status = std::process::Command::new("icacls.exe")
             .arg(&file_path)
-            .args(["/setowner", "*S-1-5-18"])
+            .args(["/setowner", "*S-1-5-19"])
             .status()
-            .expect("set SYSTEM owner fixture with icacls");
-        assert!(status.success(), "icacls must create SYSTEM-owner fixture");
+            .expect("set LocalService owner fixture with icacls");
+        assert!(
+            status.success(),
+            "icacls must create LocalService-owner fixture"
+        );
         let observed = windows_permissions::wrappers::GetNamedSecurityInfo(
             file_path.as_os_str(),
             SeObjectType::SE_FILE_OBJECT,
             SecurityInformation::Owner,
         )
-        .expect("read back SYSTEM file owner fixture");
+        .expect("read back LocalService file owner fixture");
         assert_eq!(observed.owner(), Some(&*foreign_owner));
         let file_error = open_private_append_file(&file_path)
             .expect_err("preplanted foreign-owned file must be refused");
         assert!(file_error.to_string().contains("not owned"), "{file_error}");
+        assert!(file_error.to_string().contains("takeown"), "{file_error}");
 
         eprintln!(
             "{}",
@@ -6110,7 +7126,7 @@ mod tests {
                 "fixture": "preplanted_file_with_foreign_owner",
                 "expected": "refused",
                 "actual": "refused",
-                "owner_sid_kind": "SYSTEM",
+                "owner_sid_kind": "LocalService",
                 "dacl_sddl": redacted_windows_dacl_sddl(&file_path)
             })
         );
@@ -6123,7 +7139,7 @@ mod tests {
         use windows_permissions::{LocalBox, Sid};
 
         let root = tempfile::tempdir().expect("fresh test root");
-        let foreign_owner: LocalBox<Sid> = "S-1-5-18".parse().expect("parse SYSTEM SID");
+        let foreign_owner: LocalBox<Sid> = "S-1-5-19".parse().expect("parse LocalService SID");
         let current_sid = windows_permissions::utilities::current_process_sid()
             .expect("resolve current TokenUser SID");
         assert_ne!(&*foreign_owner, &*current_sid);
@@ -6131,20 +7147,24 @@ mod tests {
         std::fs::create_dir(&path).expect("preplant directory");
         let status = std::process::Command::new("icacls.exe")
             .arg(&path)
-            .args(["/setowner", "*S-1-5-18"])
+            .args(["/setowner", "*S-1-5-19"])
             .status()
-            .expect("set SYSTEM owner fixture with icacls");
-        assert!(status.success(), "icacls must create SYSTEM-owner fixture");
+            .expect("set LocalService owner fixture with icacls");
+        assert!(
+            status.success(),
+            "icacls must create LocalService-owner fixture"
+        );
         let observed = windows_permissions::wrappers::GetNamedSecurityInfo(
             path.as_os_str(),
             SeObjectType::SE_FILE_OBJECT,
             SecurityInformation::Owner,
         )
-        .expect("read back SYSTEM directory owner fixture");
+        .expect("read back LocalService directory owner fixture");
         assert_eq!(observed.owner(), Some(&*foreign_owner));
         let error = create_windows_private_audit_directory(&path)
             .expect_err("preplanted foreign-owned directory must be refused");
         assert!(error.to_string().contains("not owned"), "{error}");
+        assert!(error.to_string().contains("takeown"), "{error}");
         eprintln!(
             "{}",
             serde_json::json!({
@@ -6152,7 +7172,7 @@ mod tests {
                 "fixture": "preplanted_directory_with_foreign_owner",
                 "expected": "refused",
                 "actual": "refused",
-                "owner_sid_kind": "SYSTEM",
+                "owner_sid_kind": "LocalService",
                 "dacl_sddl": redacted_windows_dacl_sddl(&path)
             })
         );
@@ -6212,7 +7232,7 @@ mod tests {
         );
         let error = open_private_append_file(&path)
             .expect_err("broad pre-existing DACL with foreign handle must be refused");
-        assert!(error.to_string().contains("cannot open audit"), "{error}");
+        assert!(error.to_string().contains("os error 32"), "{error}");
         assert!(child.try_wait().expect("poll holder").is_none());
         drop(child.stdin.take());
         assert!(child.wait().expect("wait for holder").success());

@@ -908,7 +908,8 @@ impl DemoClient {
 
 fn demo_config(dir: &Path, port: u16) -> Result<(PathBuf, PathBuf), String> {
     let config = dir.join("demo-profiles.toml");
-    let audit = dir.join("demo-audit.jsonl");
+    // Windows refuses an audit log beside other files.
+    let audit = dir.join("audit").join("demo-audit.jsonl");
     let quoted = |path: &Path| serde_json::to_string(&path.to_string_lossy()).unwrap_or_default();
     let source = format!(
         "schema_version = 2\ndefault_profile = \"demo\"\n\n[audit]\npath = {audit}\nkey_id = \"demo\"\nkey_ref = \"env:{AUDIT_KEY_ENV}\"\n\n\

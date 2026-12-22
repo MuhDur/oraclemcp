@@ -130,7 +130,8 @@ fn writable_profile_never_runs_without_audit_sink() {
 
     // Keyed, but another writer holds the sink: every tools/call is refused
     // typed with the holder's pid, and nothing connects.
-    create_private_audit_dir(audit_path.parent().expect("parent")).expect("private audit dir");
+    create_private_audit_dir(audit_path.parent().expect("parent"), &[&audit_path])
+        .expect("private audit dir");
     let _holder = oraclemcp_audit::FileAuditSink::open(&audit_path).expect("holder takes lock");
     let keyed = config_with(&format!(
         "[audit]\npath = {:?}\nkey_ref = \"env:T77_AUDIT_KEY\"",
@@ -203,7 +204,8 @@ pub(super) fn second_serve_instance_reports_audit_lock() {
 
     let root = tempfile::tempdir().expect("audit tempdir");
     let audit_path = root.path().join("audit/audit.jsonl");
-    create_private_audit_dir(audit_path.parent().expect("parent")).expect("private audit dir");
+    create_private_audit_dir(audit_path.parent().expect("parent"), &[&audit_path])
+        .expect("private audit dir");
     let holder = oraclemcp_audit::FileAuditSink::open(&audit_path).expect("instance 1 holds");
     let held_log = std::fs::read(&audit_path).expect("holder's log");
 
