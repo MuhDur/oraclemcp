@@ -99,13 +99,12 @@ DDL create/drop, drop back to READ_ONLY, audit hash-chain verify); details in
 [`operations.md`](operations.md) §5.7.1. An optional genuine-19c lane is
 documented there as an operator-run extra, not a gate requirement.
 
-### Advisory (not release-blocking)
+### No advisory lanes
 
-`windows-rust` and `plsql-intelligence` are advisory per-PR lanes (see
-[`test-tiers.md`](test-tiers.md) §3) and do **not** gate the tag; a red square
-there is a signal to investigate, not a blocker. `fuzz-build` is **required**:
-only its cargo-fuzz *install* step tolerates a flake (a bounded retry), while
-the four target builds and the planted-negative step block.
+`windows-rust` and `plsql-intelligence` are **required** per-PR lanes (see
+[`test-tiers.md`](test-tiers.md) §3). So is `fuzz-build`: only its cargo-fuzz
+*install* step tolerates a flake (a bounded retry), while the target builds and
+the planted-negative step block.
 
 ---
 
@@ -144,9 +143,9 @@ the four target builds and the planted-negative step block.
    ```
 4. **Confirm CI is green on the RC commit.** Open the CI run for that exact SHA
    and confirm every **required** gate in the table above is green, including
-   `fuzz-build`. The advisory `windows-rust` and `plsql-intelligence` lanes may
-   be red without blocking; the tier-C jobs (Kani, loom, feature-powerset,
-   `multi-nightly`) are dispatched separately and bound into the release proof.
+   `fuzz-build`, `windows-rust` and `plsql-intelligence`. The tier-C jobs (Kani,
+   loom, feature-powerset, `multi-nightly`) are dispatched separately and bound
+   into the release proof.
 5. **Link the run as evidence.** Record the CI run URL for the RC commit in the
    release notes / `CHANGELOG.md` entry for `vX.Y.Z`. For the current
    field-hardening train, also attach

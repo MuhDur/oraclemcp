@@ -395,8 +395,8 @@ require "$DOCKER_WORKFLOW" 'rolling_image=""'
 require "$DOCKER_WORKFLOW" 'echo "rolling_image=$rolling_image"'
 require "$DOCKER_WORKFLOW" "if: needs.verify-release.outputs.rolling_image != ''"
 
-# Check executable commands in the actual Windows steps. The runtime job stays
-# advisory until native runs pass; the release acceptance job must fail closed.
+# Check executable commands in the actual Windows steps. The runtime job and the
+# release acceptance job must both fail closed.
 require_exact "$CI_WORKFLOW" '      - name: Windows proof tier'
 while IFS= read -r command; do
   require_job_run_contract "$CI_WORKFLOW" windows-rust "$command" \

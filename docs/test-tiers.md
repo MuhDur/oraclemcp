@@ -71,9 +71,9 @@ exactly. Their result enters the release proof, not the per-push check.
 | `cargo deny check` (supply-chain) | local / `ci.yml:supply-chain` | pre-push + every push+PR | 0 → 1 | required |
 | public-API lock (`cargo public-api` + `cargo semver-checks`) | `ci.yml:api-lock` | every push+PR | 1 | required (planned 0.12.0 breaks are recorded in `CHANGELOG.md`; committed snapshots reject unreviewed API drift) |
 | installer lint + built-artifact smoke, Windows installer/service | `ci.yml:installer`, `windows-installer` | every push+PR | 1 | required |
-| native-Windows runtime workspace tests | `ci.yml:windows-rust`: `Windows proof tier`, then workspace `--lib --bins` | every push+PR+dispatch | 1 | advisory until T5.3 |
+| native-Windows runtime workspace tests | `ci.yml:windows-rust`: `Windows proof tier`, then workspace `--lib --bins` | every push+PR+dispatch | 1 | required |
 | installed Windows release audit and durable state | `release.yml:artifact-acceptance`: `Windows durable-state acceptance` | tag push + dispatch | 3 | release; native confirmation pending |
-| PL/SQL intelligence feature matrix | `ci.yml:plsql-intelligence` | every push+PR | 1 | advisory (operator steering 2026-09-16: feature build/tests are green locally, but the hosted 2-core runner OOMs/times out; runner sizing/parallelism follow-up `oraclemcp-xoflp.3.2` restores the required gate) |
+| PL/SQL intelligence feature matrix | `ci.yml:plsql-intelligence` | every push+PR | 1 | required |
 | thin-driver build (`cargo build -p oraclemcp --features dashboard-bundle`) | step of `ci.yml:pinned-nightly` (the `thin-db` job was removed as a duplicate) | every push+PR | 1 | required |
 | `sensitive-data` / `secret_scan.sh` structural + denylist scan | `ci.yml:sensitive-data` | every push+PR | 1 | required |
 | BMC formal proofs (Kani/CBMC) over guard + audit | `kani-safety.yml:kani-safety` | `workflow_dispatch` with `candidate_sha` (tier C) | 3 | release |

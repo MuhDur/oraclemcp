@@ -134,7 +134,7 @@
     },
     {
       "check_name": "Rust workspace (Windows)",
-      "tier": "advisory",
+      "tier": "required",
       "workflow": "CI",
       "workflow_file": "ci.yml",
       "job_id": "windows-rust",
@@ -1166,9 +1166,6 @@
     }
   },
   "groups": {
-    "advisory": [
-      "Rust workspace (Windows)"
-    ],
     "manual": [
       "OCI ADB acceptance",
       "Windows audit native workspace",
@@ -1219,6 +1216,7 @@
       "Oracle FREE 23ai cross-backend parity",
       "Oracle FREE 23ai matrix + VECTOR smoke",
       "PL/SQL intelligence feature matrix",
+      "Rust workspace (Windows)",
       "Windows installer PSSA and dry-run",
       "agent ergonomics drift guard",
       "broker IPC (macos-latest)",
