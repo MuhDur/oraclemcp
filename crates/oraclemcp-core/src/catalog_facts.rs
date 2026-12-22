@@ -129,7 +129,7 @@ mod tests {
     #[test]
     fn fact_store_corrupt_record_is_unknown() {
         let dir = tempdir().expect("temp dir");
-        let store = CatalogFactFileStore::open(dir.path()).expect("fact store");
+        let store = CatalogFactFileStore::open(dir.path().join("state")).expect("fact store");
         let key = ClosureFactKey {
             dbid: "db".into(),
             container: "pdb".into(),
@@ -160,7 +160,7 @@ mod tests {
     #[test]
     fn fact_store_unknown_schema_is_unknown() {
         let dir = tempdir().expect("temp dir");
-        let store = CatalogFactFileStore::open(dir.path()).expect("fact store");
+        let store = CatalogFactFileStore::open(dir.path().join("state")).expect("fact store");
         let root = oraclemcp_guard::purity::RoutineRef {
             schema: Some(oraclemcp_guard::purity::RoutineIdentifier::new(
                 "APP", false,

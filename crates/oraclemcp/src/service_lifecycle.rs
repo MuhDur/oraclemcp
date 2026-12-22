@@ -5532,6 +5532,15 @@ mod tests {
             fs::read(quarantine.join("metrics/snapshot.json")).expect("quarantined stale state"),
             b"stale-drifted\n"
         );
+        // The service must be able to start on what restore wrote.
+        let store = FileStore::open(&fixture.state_target).expect("restored state opens");
+        let owner = store
+            .acquire_service_owner("after-restore")
+            .expect("restored state can be owned");
+        let id = oraclemcp_core::StoreId::from_safe_segment("snapshot").expect("id");
+        store
+            .write_atomic(&owner, "metrics", &id, "json", b"after-restore\n")
+            .expect("restored collection is writable");
     }
 
     #[cfg(unix)]

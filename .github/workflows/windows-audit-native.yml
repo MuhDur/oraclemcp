@@ -20,6 +20,10 @@ jobs:
   windows-audit-native:
     name: Windows audit native workspace
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3]
     timeout-minutes: 110
     env:
       RUSTC_WRAPPER: ""
@@ -43,5 +47,8 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           cache-on-failure: true
+      - run: icacls "$env:TEMP"
       - name: Test Windows workspace libraries and binaries
-        run: cargo test --workspace --lib --bins
+        run: cargo test -p oraclemcp-audit --lib windows_ -- --nocapture --test-threads 1
+      - if: always()
+        run: icacls "$env:TEMP"

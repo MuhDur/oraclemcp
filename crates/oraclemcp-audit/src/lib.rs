@@ -72,7 +72,11 @@ pub use sink::{
     MemoryAuditSink, probe_audit_writer_lock,
 };
 #[cfg(windows)]
-pub use sink::{create_windows_private_audit_directory, harden_windows_private_directory};
+pub use sink::{
+    WindowsPrivateOpenMode, create_new_private_file as create_new_windows_private_file,
+    create_windows_private_audit_directory, create_windows_private_log_directory,
+    harden_windows_private_contents, harden_windows_private_directory,
+};
 pub use unified::{UnifiedAuditError, UnifiedAuditPolicy, is_simple_identifier};
 pub use verify::{
     BrokenReason, JsonlError, MAX_AUDIT_LINE_LEN, ParseError, VerifyOutcome, parse_jsonl,

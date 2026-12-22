@@ -84,7 +84,7 @@ use oraclemcp::dispatch::{
 };
 use oraclemcp::registry;
 #[cfg(windows)]
-use oraclemcp_audit::create_windows_private_audit_directory;
+use oraclemcp_audit::create_windows_private_log_directory;
 use oraclemcp_audit::{
     AuditCancel, AuditDecision, AuditEntryDraft, AuditError, AuditKeyring, AuditOutcome, AuditSink,
     AuditSubject, Auditor, AuthenticatedAuditTail, FileAuditSink, HmacSha256Key, ShippingAuditSink,
@@ -1496,11 +1496,15 @@ fn exposed_profiles_summary(config: &OracleMcpConfig) -> String {
 /// sink's exact protected owner-only DACL. Unlike a plain `create_dir_all`, this
 /// fails closed on an unsafe filesystem object and never leaves the audit
 /// directory group/world-accessible under a permissive umask or a custom
-/// layout.
-fn create_private_audit_dir(path: &Path) -> std::io::Result<()> {
+/// layout. On Windows an existing directory that holds anything but `logs` is
+/// refused instead: making it private would lock its other users out.
+fn create_private_audit_dir(
+    path: &Path,
+    #[cfg_attr(not(windows), allow(unused_variables))] logs: &[&Path],
+) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        create_windows_private_audit_directory(path)
+        create_windows_private_log_directory(path, logs)
             .map_err(|error| std::io::Error::other(error.to_string()))
     }
     #[cfg(not(windows))]
@@ -1611,11 +1615,11 @@ fn open_auditor(
     };
 
     let path = audit.path.clone().unwrap_or_else(default_audit_path);
-    if let Some(worm_path) = audit
+    let worm_path = audit
         .shipping
         .as_ref()
-        .and_then(|shipping| shipping.worm_path.as_deref())
-    {
+        .and_then(|shipping| shipping.worm_path.as_deref());
+    if let Some(worm_path) = worm_path {
         let primary = normalized_destination_path(&path).map_err(|error| {
             (
                 "ORACLEMCP_AUDIT_SHIPPING_INVALID",
@@ -1639,7 +1643,8 @@ fn open_auditor(
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        create_private_audit_dir(parent).map_err(|e| {
+        let logs: Vec<&Path> = std::iter::once(path.as_path()).chain(worm_path).collect();
+        create_private_audit_dir(parent, &logs).map_err(|e| {
             (
                 "ORACLEMCP_AUDIT_PATH_INVALID",
                 format!(
@@ -1956,7 +1961,7 @@ fn build_shipping_sink(
             && !parent.as_os_str().is_empty()
         {
             #[cfg(windows)]
-            let prepare_parent = create_private_audit_dir(parent);
+            let prepare_parent = create_private_audit_dir(parent, &[audit_path, worm_path]);
             #[cfg(not(windows))]
             let prepare_parent = fs::create_dir_all(parent);
 

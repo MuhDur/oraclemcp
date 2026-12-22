@@ -78,6 +78,10 @@ trybuild = "1.0"
 rustversion = "1"
 asupersync = { workspace = true, features = ["test-internals"] }
 
+# Reads owners and access lists back in the native file-store tests.
+[target.'cfg(windows)'.dev-dependencies]
+windows-permissions = "0.2.4"
+
 # Loom model checks for the admission permit/promotion accounting
 # (tests/loom_admission.rs, bead H6). Compiled ONLY when
 # the loom cfg is enabled for the model tests, so it never enters the
