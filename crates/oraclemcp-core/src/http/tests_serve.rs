@@ -1034,7 +1034,17 @@ fn serve_http_until_stops_accepting_and_drains_worker() {
             body.len()
         )
         .expect("write partial request");
-    std::thread::sleep(Duration::from_millis(30));
+    // The listener accepts in order, so an answer on a later connection proves
+    // that the server has accepted this one before the shutdown.
+    let mut later = TcpStream::connect(addr).expect("connect a second client");
+    later
+        .write_all(b"GET /accepted HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n")
+        .expect("write second request");
+    let mut later_response = String::new();
+    later
+        .read_to_string(&mut later_response)
+        .expect("read second response");
+    assert!(later_response.starts_with("HTTP/1.1 "));
     shutdown.store(true, Ordering::SeqCst);
     stream
         .write_all(body.as_bytes())
