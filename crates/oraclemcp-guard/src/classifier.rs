@@ -1978,6 +1978,8 @@ struct QueryWords {
     called: HashSet<String>,
     /// Names of columns, relations and aliases, once per occurrence.
     names: HashMap<String, usize>,
+    /// Whether the text changes rows. Only the names of a query are all reported.
+    is_dml: bool,
 }
 
 impl QueryWords {
@@ -1987,6 +1989,15 @@ impl QueryWords {
         let mut words = Self::default();
         if let Ok(statements) = Parser::parse_sql(&OracleDialect {}, &sql) {
             let _ = statements.visit(&mut words);
+            words.is_dml = statements.iter().any(|statement| {
+                matches!(
+                    statement,
+                    Statement::Insert(_)
+                        | Statement::Update(_)
+                        | Statement::Delete(_)
+                        | Statement::Merge { .. }
+                )
+            });
             return Some(words);
         }
         let mut parser = Parser::new(&OracleDialect {}).try_with_sql(&sql).ok()?;
@@ -2242,7 +2253,7 @@ fn user_defined_calls(sql: &str, verified_local_vector_embedding: bool) -> Vec<O
         .filter(|t| !matches!(t, Token::Whitespace(_)))
         .collect();
     let parsed_words = QueryWords::of(sql);
-    let is_parsed = parsed_words.is_some();
+    let is_checked = parsed_words.as_ref().is_some_and(|words| !words.is_dml);
     let mut words = parsed_words.unwrap_or_default();
     let is_syntax = |words: &QueryWords, word: &str| {
         let word = word.to_ascii_uppercase();
@@ -2253,7 +2264,8 @@ fn user_defined_calls(sql: &str, verified_local_vector_embedding: bool) -> Vec<O
     // Oracle needs no parentheses to call a routine. A keyword without them must be
     // syntax, a bind name or one of the names the parser reported. Text it cannot
     // read is not checked: the read path only gets there with the analysis text.
-    for (i, token) in toks.iter().enumerate().filter(|_| is_parsed) {
+    // Neither is DML, which needs READ_WRITE whatever it calls.
+    for (i, token) in toks.iter().enumerate().filter(|_| is_checked) {
         let is_dotted = |at: Option<usize>| {
             at.and_then(|at| toks.get(at))
                 .is_some_and(|token| matches!(token, Token::Period))
@@ -2380,7 +2392,8 @@ fn user_defined_calls(sql: &str, verified_local_vector_embedding: bool) -> Vec<O
 /// This is an observation helper for consumers that must inspect callback
 /// effects before asking Oracle to hard-parse the statement. Tokenization
 /// failures are surfaced so callers can refuse rather than treating an empty
-/// result as proof that the statement has no calls.
+/// result as proof that the statement has no calls. A routine named without
+/// parentheses in DML is not reported.
 pub fn hard_parse_user_calls(sql: &str) -> Result<Vec<ObjectRef>, PlanMismatch> {
     Tokenizer::new(&OracleDialect {}, sql)
         .tokenize()
@@ -10375,6 +10388,36 @@ mod tests {
                 .iter()
                 .any(|call| call.name.eq_ignore_ascii_case("round")),
             "bare builtins must not be reported as user-defined calls: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn plain_dml_reports_no_user_calls() {
+        for sql in [
+            "UPDATE APP.T SET TOKEN = TOKEN WHERE RUN_ID = 'x'",
+            "UPDATE APP.T SET ID = ID, NAME = 'x' WHERE ID = 1",
+            "UPDATE APP.T X SET X.STATUS = 'x' WHERE X.ID IN (1, 2)",
+            "DELETE FROM APP.T WHERE RUN_ID = 'x'",
+            "DELETE FROM APP.T WHERE NAME IS NULL",
+            "INSERT INTO APP.T VALUES (1, 'x')",
+            "INSERT INTO APP.T SELECT ID, NAME FROM APP.S",
+            "MERGE INTO APP.T X USING APP.S Y ON (X.ID = Y.ID) WHEN MATCHED THEN UPDATE SET X.NAME = Y.NAME",
+        ] {
+            assert_eq!(hard_parse_user_calls(sql), Ok(Vec::new()), "{sql}");
+        }
+        for sql in [
+            "UPDATE APP.T SET NAME = APP.F(ID) WHERE ID = 1",
+            "DELETE FROM APP.T WHERE F(ID) = 1",
+            "INSERT INTO APP.T SELECT F(ID) FROM APP.S",
+        ] {
+            assert_eq!(hard_parse_user_calls(sql).unwrap().len(), 1, "{sql}");
+        }
+        // Text that starts as a query is still checked.
+        assert_ne!(
+            hard_parse_user_calls(
+                "WITH Q AS (SELECT 1 N FROM DUAL) UPDATE APP.T SET NAME = 'x' WHERE ID = 1"
+            ),
+            Ok(Vec::new())
         );
     }
 
