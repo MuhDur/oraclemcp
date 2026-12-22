@@ -2839,6 +2839,7 @@ dependencies = [
  "tracing",
  "trybuild",
  "wait-timeout",
+ "windows-permissions",
 ]
 
 [[package]]
