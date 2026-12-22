@@ -2669,17 +2669,24 @@ pub(crate) fn project_tsltz_rows(
             } else {
                 format!("+{}", raw.replacen('T', " ", 1))
             };
-            let utc = chrono::NaiveDateTime::parse_from_str(&signed, "%Y-%m-%d %H:%M:%S%.fZ")
-                .map_err(|_| {
-                    DbError::Query("invalid TIMESTAMP WITH LOCAL TIME ZONE wire value".to_owned())
-                })?;
+            let Ok(utc) = chrono::NaiveDateTime::parse_from_str(&signed, "%Y-%m-%d %H:%M:%S%.fZ")
+            else {
+                // Oracle's Julian calendar has a 29 February in 1500, chrono's does not.
+                if signed.contains("-02-29 ") {
+                    continue;
+                }
+                return Err(DbError::Query(
+                    "invalid TIMESTAMP WITH LOCAL TIME ZONE wire value".to_owned(),
+                ));
+            };
             let wall = utc.checked_add_signed(delta).ok_or_else(|| {
                 DbError::Query(
                     "TIMESTAMP WITH LOCAL TIME ZONE outside supported date range".to_owned(),
                 )
             })?;
-            // Oracle has no year 10000 and no year 0; UTC is still the right instant.
-            if wall.year() > 9999 || (wall.year() < 1 && utc.year() >= 1) {
+            // UTC is still the right instant where the local day cannot be given: Oracle
+            // has no year 10000 and no year 0, and until 1582 its calendar is Julian.
+            if wall.year() > 9999 || (utc.year() < 1583 && wall.date() != utc.date()) {
                 continue;
             }
             let mut value = format!(
@@ -2728,6 +2735,15 @@ mod tsltz_projection_tests {
             ("10000-01-01T04:59:59Z", "+00:00", "10000-01-01T04:59:59Z"),
             ("9999-12-31 23:59:59Z", "+02:00", "9999-12-31 23:59:59Z"),
             ("0001-01-01 00:00:00Z", "-05:00", "0001-01-01 00:00:00Z"),
+            ("-001-12-31 23:00:00Z", "+02:00", "-001-12-31 23:00:00Z"),
+            // 1500 is a leap year in Oracle, so the next local day is 29 February.
+            ("1500-02-28 23:00:00Z", "+02:00", "1500-02-28 23:00:00Z"),
+            ("1500-02-29 12:00:00Z", "+02:00", "1500-02-29 12:00:00Z"),
+            (
+                "1500-02-28 12:00:00Z",
+                "+02:00",
+                "1500-02-28 14:00:00 +02:00",
+            ),
         ] {
             let mut rows = vec![OracleRow {
                 columns: vec![

@@ -118,6 +118,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   so a dry run or a harmless-looking write could run code that writes and commits.
   Every such name is now looked up in the database. If a function, type, operator or
   synonym answers to it, the statement is refused and the message names it.
+- **Triggers and packages are checked for functions named like a built-in.** A
+  trigger, package, type or stored function that reads a schema's own function named
+  `MAXVALUE`, `MINVALUE`, `SOME`, `NEW` or `USING` ran it unchecked. A write or
+  package tool that reaches such code is now refused.
 - **Reads look up the built-in names that lose against your own function.** Oracle
   runs a schema's own `VECTOR_DISTANCE` (before 23ai), `REGEXP_LIKE`, `REMAINDER`,
   `SOME`, `MAXVALUE` or `MINVALUE`, and the function named inside `REF(x)` and
@@ -164,8 +168,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `CAST` that works.
 - `oracle_explain_plan` returns no rows and does not apply `sql_policy`. The
   triggers a write fires are not checked against it either.
-- A trigger or package that selects a schema's own function named `MAXVALUE`,
-  `MINVALUE`, `SOME`, `NEW` or `USING` still runs it unchecked.
 
 ## [0.11.1] — 2026-12-22
 

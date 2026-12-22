@@ -115,6 +115,12 @@ impl Fixture {
 }
 
 const CANARY: &str = "tenant-private-canary-2718";
+/// Recorded answers with every table fact that a grant needs.
+#[cfg(feature = "plsql-intelligence")]
+pub(super) fn grant_state() -> Arc<ExecState> {
+    Fixture::new().state
+}
+
 pub(super) fn preview_for_registry() -> Value {
     Fixture::new()
         .call(request())

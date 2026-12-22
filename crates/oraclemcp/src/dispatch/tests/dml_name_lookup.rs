@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[cfg(feature = "plsql-intelligence")]
+mod stored_names;
+
 const UNPROVEN_NAMES: CatalogQueryId = CatalogQueryId::UnprovenNameRoutines;
 
 fn answer_unproven_names(state: &ExecState, answer: Result<Vec<OracleRow>, DbError>) {

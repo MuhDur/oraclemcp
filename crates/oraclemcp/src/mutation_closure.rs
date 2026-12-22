@@ -885,15 +885,15 @@ fn analyze_for_call(
         .map_err(|_| Unknown::EffectProofUnavailable)?
 }
 
-fn analyze_for_call_on_stack(
+fn run_engine(
     sources: &Sources,
-    arguments: Option<&[oraclemcp_core::PackageArgDef]>,
-) -> Result<AnalyzedRoutine, PackageProofFailure> {
+    with_literals: bool,
+) -> Result<(plsql_engine::AnalysisRun, Vec<SourceLiteral>), Unknown> {
     let project = tempfile::tempdir().map_err(|_| Unknown::EffectProofUnavailable)?;
     let mut literals = Vec::new();
     for (index, source) in sources.members.iter().enumerate() {
         let (text, mut unit_literals) =
-            qualified_source_with_literals(source, arguments.map(|_| index))?;
+            qualified_source_with_literals(source, with_literals.then_some(index))?;
         literals.append(&mut unit_literals);
         std::fs::write(project.path().join(format!("unit_{index}.sql")), text)
             .map_err(|_| Unknown::EffectProofUnavailable)?;
@@ -917,8 +917,34 @@ fn analyze_for_call_on_stack(
         || !run.completeness.catalog_available
     {
         tracing::debug!(posture = ?run.completeness.posture, catalog = run.completeness.catalog_available, "routine engine analysis is incomplete");
-        return Err(Unknown::EffectProofUnavailable.into());
+        return Err(Unknown::EffectProofUnavailable);
     }
+    Ok((run, literals))
+}
+
+fn invocation_closure(
+    run: &plsql_engine::AnalysisRun,
+    unit: &plsql_engine::effects::EffectUnit,
+    every_argument: bool,
+) -> plsql_engine::InvocationClosureV1 {
+    run.invocation_index
+        .closure(&plsql_engine::InvocationShapeV1 {
+            routine_id: unit.id.clone(),
+            named_arguments: unit
+                .params
+                .iter()
+                .filter(|param| every_argument || !param.has_default)
+                .map(|param| param.name.clone())
+                .collect(),
+            ..Default::default()
+        })
+}
+
+fn analyze_for_call_on_stack(
+    sources: &Sources,
+    arguments: Option<&[oraclemcp_core::PackageArgDef]>,
+) -> Result<AnalyzedRoutine, PackageProofFailure> {
+    let (run, literals) = run_engine(sources, arguments.is_some())?;
     let id = qualified_id(&sources.root);
     // InvocationIndex package units use PACKAGE.MEMBER, unlike standalone
     // routines' schema-qualified ids. Bind that namespace only when the whole
@@ -987,18 +1013,7 @@ fn analyze_for_call_on_stack(
             PackageProofFailure::AmbiguousOverload
         });
     };
-    let closure = run
-        .invocation_index
-        .closure(&plsql_engine::InvocationShapeV1 {
-            routine_id: unit.id.clone(),
-            named_arguments: unit
-                .params
-                .iter()
-                .filter(|param| arguments.is_some() || !param.has_default)
-                .map(|param| param.name.clone())
-                .collect(),
-            ..Default::default()
-        });
+    let closure = invocation_closure(&run, unit, arguments.is_some());
     if !closure.clean || !closure.unknown_reasons.is_empty() || !closure.units.contains(&unit.id) {
         if arguments.is_some() {
             // Incomplete evidence can only refine a refusal. It never grants activation.
@@ -1012,6 +1027,7 @@ fn analyze_for_call_on_stack(
         tracing::debug!(clean = closure.clean, reasons = ?closure.unknown_reasons, "routine invocation closure is incomplete");
         return Err(Unknown::EffectProofUnavailable.into());
     }
+    check_neutral_names(sources, &unit.id, arguments.is_some(), &closure)?;
     if sources.root.use_context == MutationRoutineUse::VpdPolicy
         && constant_policy_returns(&qualified_source(&sources.root)?, &unit.statements)? == 0
     {
@@ -1022,6 +1038,182 @@ fn analyze_for_call_on_stack(
         closure,
         literals,
     })
+}
+
+const NEUTRAL_NAME: &str = "OMCPFN";
+
+/// Each function's name with the neutral one that replaces it.
+type NeutralNames = BTreeMap<String, String>;
+
+/// The same sources with every function renamed, and each name with its
+/// replacement. `None` when nothing but the invoked routine is a function.
+fn neutral_names(sources: &Sources) -> Result<Option<(Sources, NeutralNames)>, Unknown> {
+    let mut units = Vec::new();
+    let mut functions = BTreeSet::new();
+    for source in &sources.members {
+        let text = format!("CREATE OR REPLACE {}", source.source);
+        let tokens = parse_with_backend(
+            &text,
+            FileId::new(1),
+            &Antlr4RustBackend::new(),
+            &ParseOptions::default(),
+        )
+        .cst
+        .token_tape
+        .tokens;
+        for (at, token) in tokens.iter().enumerate() {
+            if token.text.to_ascii_uppercase().contains(NEUTRAL_NAME) {
+                return Err(Unknown::EffectProofUnavailable);
+            }
+            if token.text.eq_ignore_ascii_case("FUNCTION") {
+                let qualified = tokens.get(at + 2).is_some_and(|t| t.kind == TokenKind::Dot);
+                let name = tokens
+                    .get(at + if qualified { 3 } else { 1 })
+                    .ok_or(Unknown::SourceUnavailable)?;
+                functions.insert(header_identifier(&name.text));
+            }
+        }
+        units.push((text, tokens));
+    }
+    let only_the_root = sources.root.object_type == "FUNCTION" && sources.members.len() == 1;
+    if functions.is_empty() || only_the_root && functions.len() == 1 {
+        return Ok(None);
+    }
+    let names: NeutralNames = functions
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| (name, format!("{NEUTRAL_NAME}{index:05}Z")))
+        .collect();
+    let owners: BTreeSet<_> = sources.members.iter().map(|m| m.owner.clone()).collect();
+    // A dotted name is a function's only behind an owner, package or routine.
+    // Behind anything else it is a column, a field or a collection method.
+    let scopes: BTreeSet<_> = owners
+        .iter()
+        .chain(sources.members.iter().map(|member| &member.name))
+        .chain(names.keys())
+        .cloned()
+        .collect();
+    let rename = |name: &mut String| {
+        if let Some(new) = names.get(name.as_str()) {
+            name.clone_from(new);
+        }
+    };
+    let rename_in = |owner: &str, name: &mut String| {
+        if owners.contains(owner) {
+            rename(name);
+        }
+    };
+
+    let mut members = sources.members.clone();
+    for (member, (mut text, tokens)) in members.iter_mut().zip(units) {
+        let text_at = |at: Option<usize>| at.and_then(|at| tokens.get(at)).map(|t| t.text.as_str());
+        for (at, token) in tokens.iter().enumerate().rev() {
+            let Some(new) = names.get(&header_identifier(&token.text)) else {
+                continue;
+            };
+            let before = |count: usize| text_at(at.checked_sub(count));
+            let after = |count: usize| text_at(at.checked_add(count));
+            let other_use = match before(1) {
+                Some(":" | "%") => true,
+                Some(".") => {
+                    before(3) == Some(":")
+                        || !before(2).is_some_and(|name| scopes.contains(&header_identifier(name)))
+                }
+                // Only an aggregate takes a bare star.
+                _ => (after(1), after(2), after(3)) == (Some("("), Some("*"), Some(")")),
+            };
+            if token.kind == TokenKind::StringLiteral || other_use {
+                continue;
+            }
+            let range = token.span.start.offset as usize..token.span.end.offset as usize;
+            if text.get(range.clone()) != Some(token.text.as_str()) {
+                return Err(Unknown::SourceUnavailable);
+            }
+            text.replace_range(range, new);
+        }
+        member.source = text
+            .strip_prefix("CREATE OR REPLACE ")
+            .ok_or(Unknown::SourceUnavailable)?
+            .to_owned();
+        rename(&mut member.name);
+    }
+    let mut root = sources.root.clone();
+    rename(&mut root.name);
+    root.member.iter_mut().for_each(rename);
+    let mut dependencies = sources.dependencies.clone();
+    for dependency in &mut dependencies {
+        rename_in(&dependency.from_owner, &mut dependency.from_name);
+        rename_in(&dependency.owner, &mut dependency.name);
+        for (owner, name, _) in &mut dependency.synonym_chain {
+            rename_in(owner, name);
+        }
+    }
+    let mut sql_columns = sources.sql_columns.clone();
+    for (owner, relations) in &mut sql_columns.relations {
+        *relations = std::mem::take(relations)
+            .into_iter()
+            .map(|(mut name, mut columns)| {
+                rename_in(owner, &mut name);
+                for set in [&mut columns.visible, &mut columns.invisible] {
+                    // `t.name` keeps the old name, a bare `name` has the new one.
+                    let new: Vec<_> = set.iter().filter_map(|c| names.get(c).cloned()).collect();
+                    set.extend(new);
+                }
+                (name, columns)
+            })
+            .collect();
+    }
+    let renamed = Sources {
+        root,
+        members,
+        dependencies,
+        sql_columns,
+        bodyless_specs: sources.bodyless_specs.clone(),
+        synthetic: sources.synthetic,
+    };
+    Ok(Some((renamed, names)))
+}
+
+/// The engine takes some words for syntax where Oracle calls a function of that
+/// name, and then reports a clean closure without the function. A neutral name
+/// must not change what the invocation reaches.
+fn check_neutral_names(
+    sources: &Sources,
+    invoked: &str,
+    every_argument: bool,
+    closure: &plsql_engine::InvocationClosureV1,
+) -> Result<(), Unknown> {
+    let Some((sources, names)) = neutral_names(sources)? else {
+        return Ok(());
+    };
+    let original = |id: &str| {
+        names
+            .iter()
+            .fold(id.to_owned(), |id, (name, new)| id.replace(new, name))
+    };
+    let (run, _) = run_engine(&sources, false)?;
+    let unit = run
+        .invocation_index
+        .units
+        .values()
+        .find(|unit| original(&unit.id) == invoked)
+        .ok_or(Unknown::EffectProofUnavailable)?;
+    let neutral = invocation_closure(&run, unit, every_argument);
+    let new: Vec<_> = neutral
+        .units
+        .iter()
+        .map(|id| original(id))
+        .filter(|id| !closure.units.contains(id))
+        .collect();
+    if !neutral.clean
+        || !neutral.unknown_reasons.is_empty()
+        || !new.is_empty()
+        || !neutral.effects.effects.is_subset(&closure.effects.effects)
+    {
+        tracing::debug!(?new, reasons = ?neutral.unknown_reasons, "routine invocation closure depends on a function's name");
+        return Err(Unknown::EffectProofUnavailable);
+    }
+    Ok(())
 }
 
 fn package_parameter_type_matches(
@@ -1116,7 +1308,7 @@ impl EngineMutationEffects {
         if !has(RoutineEffect::Ddl)
             && literal_sql
                 .iter()
-                .any(|sql| oraclemcp_guard::semantic_read_plan_checked(sql).is_err())
+                .any(|sql| check_package_query(sql).is_err())
         {
             return Err(Unknown::UnsupportedMechanism.into());
         }
@@ -1190,6 +1382,16 @@ impl EngineMutationEffects {
             literal_sql,
             static_sql,
         })
+    }
+}
+
+/// Accept SQL text from a package only as a query in which no routine hides
+/// behind a name that the parser takes for a built-in one.
+pub(crate) fn check_package_query(sql: &str) -> Result<(), String> {
+    let plan = oraclemcp_guard::semantic_read_plan_checked(sql).map_err(|e| format!("{e:?}"))?;
+    match plan.shadowed_calls.first() {
+        Some(call) => Err(format!("{} can be a function", call.parts.join("."))),
+        None => Ok(()),
     }
 }
 

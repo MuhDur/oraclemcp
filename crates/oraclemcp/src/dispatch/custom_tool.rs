@@ -680,7 +680,7 @@ async fn prove_package_activation(
             .any(|effect| effect == oraclemcp_guard::RoutineEffect::Ddl)
         {
             for sql in &proof.literal_sql {
-                oraclemcp_guard::semantic_read_plan_checked(sql).map_err(package_unknown)?;
+                crate::mutation_closure::check_package_query(sql).map_err(package_unknown)?;
                 // Parse-only carrier for the existing SQL/callback collector;
                 // no synthetic view or candidate SQL is executed.
                 let carrier = format!(
@@ -700,7 +700,7 @@ async fn prove_package_activation(
             }
         }
         for sql in &proof.static_sql {
-            oraclemcp_guard::semantic_read_plan_checked(sql).map_err(package_unknown)?;
+            crate::mutation_closure::check_package_query(sql).map_err(package_unknown)?;
             let carrier = format!(
                 "CREATE VIEW \"{}\".\"OMCP_STATIC_PROOF\" AS {sql}",
                 routine.owner

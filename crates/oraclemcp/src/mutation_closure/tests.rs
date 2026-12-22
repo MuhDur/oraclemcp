@@ -1,5 +1,7 @@
 use super::*;
 
+mod neutral_names;
+
 #[test]
 fn custom_tool_write_through_private_synonym_checks_the_physical_table() {
     let source = |kind: &str, text: &str| MutationRoutineSource {
