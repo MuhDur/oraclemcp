@@ -209,6 +209,10 @@ on result masking, or on a `sql_policy`.
   `vector_distance` is still taken for the built-in.
 - `oracle_explain_plan` shows the plan of a statement a `sql_policy` rule denies.
   It returns no rows.
+- In a `READ_WRITE` profile, a function called inside an `INSERT`, `UPDATE`,
+  `DELETE` or `MERGE` can read a table that a `sql_policy` rule denies.
+- A quoted column with a lowercase non-ASCII letter, such as `"Xä"`, is mistaken for
+  the unquoted name `xä`. Oracle reads that as `XÄ` and runs a function of that name.
 
 ## [0.11.0] — 2026-09-17
 
