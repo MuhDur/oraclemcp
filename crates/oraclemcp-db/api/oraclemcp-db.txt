@@ -835,6 +835,8 @@ pub fn oraclemcp_db::catalog_facts::ClosureFactStore::save(&self, &str, &oraclem
 pub fn oraclemcp_db::catalog_facts::execution_identity(&[oraclemcp_db::OracleRow]) -> core::option::Option<[u8; 32]>
 pub async fn oraclemcp_db::catalog_facts::extract_closure_facts(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &oraclemcp_db::catalog_facts::RoutineClosure, core::option::Option<u64>) -> core::result::Result<oraclemcp_db::catalog_facts::ClosureFacts, oraclemcp_db::catalog_facts::Revalidation>
 pub fn oraclemcp_db::catalog_facts::fact_record_valid(&oraclemcp_db::catalog_facts::ClosureFacts) -> bool
+pub async fn oraclemcp_db::catalog_facts::planned_synonym_chain(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &str) -> core::result::Result<alloc::vec::Vec<(alloc::string::String, alloc::string::String, i64)>, oraclemcp_db::catalog_facts::Revalidation>
+pub async fn oraclemcp_db::catalog_facts::private_object_synonym_chain(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &str, u64) -> core::result::Result<alloc::vec::Vec<(alloc::string::String, alloc::string::String, i64)>, oraclemcp_db::catalog_facts::Revalidation>
 pub async fn oraclemcp_db::catalog_facts::private_table_synonym_chain(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &str, u64) -> core::result::Result<alloc::vec::Vec<(alloc::string::String, alloc::string::String, i64)>, oraclemcp_db::catalog_facts::Revalidation>
 pub async fn oraclemcp_db::catalog_facts::read_closure_database_identity(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection) -> core::result::Result<oraclemcp_db::catalog_facts::ClosureDatabaseIdentity, oraclemcp_db::catalog_facts::Revalidation>
 pub async fn oraclemcp_db::catalog_facts::read_execution_identity_rows(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection) -> core::result::Result<(alloc::vec::Vec<oraclemcp_db::OracleRow>, usize), oraclemcp_db::DbError>
@@ -1591,6 +1593,7 @@ pub oraclemcp_db::CatalogQueryId::ColumnConflict
 pub oraclemcp_db::CatalogQueryId::ColumnPathType
 pub oraclemcp_db::CatalogQueryId::CompileErrors
 pub oraclemcp_db::CatalogQueryId::CreateTargetDbaObject
+pub oraclemcp_db::CatalogQueryId::CreateTargetReferences
 pub oraclemcp_db::CatalogQueryId::CreateTargetUserObject
 pub oraclemcp_db::CatalogQueryId::CurrentScn
 pub oraclemcp_db::CatalogQueryId::DbaObjectsProbe
@@ -1612,6 +1615,17 @@ pub oraclemcp_db::CatalogQueryId::DmlRowsCurrentScn
 pub oraclemcp_db::CatalogQueryId::EditionBranchState
 pub oraclemcp_db::CatalogQueryId::EditionChildren
 pub oraclemcp_db::CatalogQueryId::EditionConnectionState
+pub oraclemcp_db::CatalogQueryId::EditionOperationSession
+pub oraclemcp_db::CatalogQueryId::EditionSessionPresence
+pub oraclemcp_db::CatalogQueryId::EditionStageActualObject
+pub oraclemcp_db::CatalogQueryId::EditionStageAuthid
+pub oraclemcp_db::CatalogQueryId::EditionStageCompilerSettings
+pub oraclemcp_db::CatalogQueryId::EditionStageEffectiveObject
+pub oraclemcp_db::CatalogQueryId::EditionStageTrigger
+pub oraclemcp_db::CatalogQueryId::EditionStageTypeDependents
+pub oraclemcp_db::CatalogQueryId::EditionStageView
+pub oraclemcp_db::CatalogQueryId::EditionStageViewColumns
+pub oraclemcp_db::CatalogQueryId::EditionStageViewConstraints
 pub oraclemcp_db::CatalogQueryId::EditionableTypesCapability
 pub oraclemcp_db::CatalogQueryId::EditionedTypesDba
 pub oraclemcp_db::CatalogQueryId::EditionedTypesSelf
@@ -1795,7 +1809,7 @@ pub oraclemcp_db::CatalogQueryId::VirtualColumnsForRelations32
 pub oraclemcp_db::CatalogQueryId::VpdRlsPoliciesByObject
 pub oraclemcp_db::CatalogQueryId::VpdRlsPoliciesBySchema
 impl oraclemcp_db::CatalogQueryId
-pub const oraclemcp_db::CatalogQueryId::ALL: [Self; 217]
+pub const oraclemcp_db::CatalogQueryId::ALL: [Self; 229]
 pub const fn oraclemcp_db::CatalogQueryId::spec(self) -> oraclemcp_db::CatalogReadSpec
 impl core::clone::Clone for oraclemcp_db::CatalogQueryId
 pub fn oraclemcp_db::CatalogQueryId::clone(&self) -> oraclemcp_db::CatalogQueryId
@@ -8435,6 +8449,68 @@ pub type oraclemcp_db::EditionConnectionState::Output = T
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_db::EditionConnectionState where T: ?core::marker::Sized
 impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_db::EditionConnectionState where V: ppv_lite86::types::MultiLane<T>
 pub fn oraclemcp_db::EditionConnectionState::vzip(self) -> V
+pub struct oraclemcp_db::EditionSession
+pub oraclemcp_db::EditionSession::audit_id: alloc::string::String
+pub oraclemcp_db::EditionSession::instance: alloc::string::String
+impl oraclemcp_db::EditionSession
+pub fn oraclemcp_db::EditionSession::is_unique(&self) -> bool
+impl core::clone::Clone for oraclemcp_db::EditionSession
+pub fn oraclemcp_db::EditionSession::clone(&self) -> oraclemcp_db::EditionSession
+impl core::cmp::Eq for oraclemcp_db::EditionSession
+impl core::cmp::PartialEq for oraclemcp_db::EditionSession
+pub fn oraclemcp_db::EditionSession::eq(&self, &oraclemcp_db::EditionSession) -> bool
+impl core::fmt::Debug for oraclemcp_db::EditionSession
+pub fn oraclemcp_db::EditionSession::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for oraclemcp_db::EditionSession
+impl serde_core::ser::Serialize for oraclemcp_db::EditionSession
+pub fn oraclemcp_db::EditionSession::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for oraclemcp_db::EditionSession
+pub fn oraclemcp_db::EditionSession::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for oraclemcp_db::EditionSession
+impl core::marker::Send for oraclemcp_db::EditionSession
+impl core::marker::Sync for oraclemcp_db::EditionSession
+impl core::marker::Unpin for oraclemcp_db::EditionSession
+impl core::marker::UnsafeUnpin for oraclemcp_db::EditionSession
+impl core::panic::unwind_safe::RefUnwindSafe for oraclemcp_db::EditionSession
+impl core::panic::unwind_safe::UnwindSafe for oraclemcp_db::EditionSession
+impl<'a, T, E> asn1_rs::traits::AsTaggedExplicit<'a, E> for oraclemcp_db::EditionSession where T: 'a
+impl<'a, T, E> asn1_rs::traits::AsTaggedImplicit<'a, E> for oraclemcp_db::EditionSession where T: 'a
+impl<Q, K> equivalent::Equivalent<K> for oraclemcp_db::EditionSession where Q: core::cmp::Eq + ?core::marker::Sized, K: core::borrow::Borrow<Q> + ?core::marker::Sized
+pub fn oraclemcp_db::EditionSession::equivalent(&self, &K) -> bool
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for oraclemcp_db::EditionSession where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for oraclemcp_db::EditionSession where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<T, U> core::convert::Into<U> for oraclemcp_db::EditionSession where U: core::convert::From<T>
+pub fn oraclemcp_db::EditionSession::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for oraclemcp_db::EditionSession where U: core::convert::Into<T>
+pub type oraclemcp_db::EditionSession::Error = core::convert::Infallible
+pub fn oraclemcp_db::EditionSession::try_from(U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for oraclemcp_db::EditionSession where U: core::convert::TryFrom<T>
+pub type oraclemcp_db::EditionSession::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn oraclemcp_db::EditionSession::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> alloc::borrow::ToOwned for oraclemcp_db::EditionSession where T: core::clone::Clone
+pub type oraclemcp_db::EditionSession::Owned = T
+pub fn oraclemcp_db::EditionSession::clone_into(&self, &mut T)
+pub fn oraclemcp_db::EditionSession::to_owned(&self) -> T
+impl<T> asupersync::tracing_compat::Instrument for oraclemcp_db::EditionSession
+impl<T> core::any::Any for oraclemcp_db::EditionSession where T: 'static + ?core::marker::Sized
+pub fn oraclemcp_db::EditionSession::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for oraclemcp_db::EditionSession where T: ?core::marker::Sized
+pub fn oraclemcp_db::EditionSession::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for oraclemcp_db::EditionSession where T: ?core::marker::Sized
+pub fn oraclemcp_db::EditionSession::borrow_mut(&mut self) -> &mut T
+impl<T> core::clone::CloneToUninit for oraclemcp_db::EditionSession where T: core::clone::Clone
+pub unsafe fn oraclemcp_db::EditionSession::clone_to_uninit(&self, *mut u8)
+impl<T> core::convert::From<T> for oraclemcp_db::EditionSession
+pub fn oraclemcp_db::EditionSession::from(T) -> T
+impl<T> opentelemetry::context::future_ext::FutureExt for oraclemcp_db::EditionSession
+impl<T> serde_core::de::DeserializeOwned for oraclemcp_db::EditionSession where T: for<'de> serde_core::de::Deserialize<'de>
+impl<T> tracing::instrument::Instrument for oraclemcp_db::EditionSession
+impl<T> tracing::instrument::WithSubscriber for oraclemcp_db::EditionSession
+impl<T> typenum::type_operators::Same for oraclemcp_db::EditionSession
+pub type oraclemcp_db::EditionSession::Output = T
+impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_db::EditionSession where T: ?core::marker::Sized
+impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_db::EditionSession where V: ppv_lite86::types::MultiLane<T>
+pub fn oraclemcp_db::EditionSession::vzip(self) -> V
 pub struct oraclemcp_db::EditionsCatalogCapabilities
 pub oraclemcp_db::EditionsCatalogCapabilities::audit_records: alloc::vec::Vec<oraclemcp_db::EditionsProbeAuditRecord>
 pub oraclemcp_db::EditionsCatalogCapabilities::columns: alloc::vec::Vec<oraclemcp_db::EditionsCatalogColumn>
@@ -15341,6 +15417,7 @@ pub async fn oraclemcp_db::detect_view_tier(&asupersync::cx::cx::Cx, &dyn oracle
 pub fn oraclemcp_db::diff_query_responses(&oraclemcp_db::QueryResponse, &oraclemcp_db::QueryResponse, &[alloc::string::String]) -> core::result::Result<oraclemcp_db::QueryDiff, oraclemcp_db::QueryDiffError>
 pub fn oraclemcp_db::disabled_constraints_sql(oraclemcp_db::ViewTier) -> (&'static str, alloc::string::String)
 pub fn oraclemcp_db::discover_wallet(&std::path::Path) -> core::result::Result<oraclemcp_db::WalletContents, oraclemcp_db::OciError>
+pub async fn oraclemcp_db::edition_session_has_ended(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &oraclemcp_db::EditionSession) -> core::result::Result<bool, oraclemcp_db::DbError>
 pub fn oraclemcp_db::ensure_fresh_token(core::option::Option<&oraclemcp_db::IamToken>, &dyn oraclemcp_db::IamTokenSource, i64, i64) -> core::result::Result<oraclemcp_db::IamToken, oraclemcp_db::OciError>
 pub fn oraclemcp_db::execute_immediate_audit(&[oraclemcp_db::PlscopeStatement]) -> alloc::vec::Vec<i64>
 pub async fn oraclemcp_db::explain_plan(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &oraclemcp_db::VerifiedPlanTable, &oraclemcp_db::PlanStatementId, bool) -> core::result::Result<alloc::vec::Vec<oraclemcp_db::OracleRow>, oraclemcp_db::DbError>
@@ -15409,6 +15486,7 @@ pub async fn oraclemcp_db::read_catalog_resolve_context(&asupersync::cx::cx::Cx,
 pub async fn oraclemcp_db::read_closure_database_identity(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection) -> core::result::Result<oraclemcp_db::catalog_facts::ClosureDatabaseIdentity, oraclemcp_db::catalog_facts::Revalidation>
 pub async fn oraclemcp_db::read_edition_branch(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &str) -> core::result::Result<alloc::vec::Vec<oraclemcp_db::EditionBranchEntry>, oraclemcp_db::DbError>
 pub async fn oraclemcp_db::read_edition_connection_state(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection) -> core::result::Result<oraclemcp_db::EditionConnectionState, oraclemcp_db::DbError>
+pub async fn oraclemcp_db::read_edition_operation_session(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection) -> core::result::Result<core::option::Option<oraclemcp_db::EditionSession>, oraclemcp_db::DbError>
 pub fn oraclemcp_db::read_lob_sql(&str, &str, &str, &str) -> core::result::Result<alloc::string::String, oraclemcp_db::DbError>
 pub async fn oraclemcp_db::read_pdb_identity_scope(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection) -> oraclemcp_db::catalog_facts::PdbIdentityScope
 pub async fn oraclemcp_db::read_query(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &[oraclemcp_db::OracleBind], oraclemcp_db::QueryCaps, usize, &oraclemcp_db::SerializeOptions) -> core::result::Result<oraclemcp_db::QueryResponse, oraclemcp_db::DbError>

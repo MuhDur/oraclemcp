@@ -2341,3 +2341,25 @@ fn revalidate_profile_and_lane_generations_independently() {
         }
     });
 }
+
+#[test]
+fn a_missing_impact_field_names_who_can_supply_it() {
+    for (reason, helper) in [
+        (UnavailableReason::NoPrivilege, "database administrator"),
+        (
+            UnavailableReason::UnresolvedDependency,
+            "require_impact = false",
+        ),
+    ] {
+        let impact = ImpactV1 {
+            locks: FieldStatus::Unavailable { reason },
+            ..Default::default()
+        };
+        let error = check_advisory_impact(true, &impact).unwrap_err();
+        assert!(error.message.contains("impact field locks"), "{error:?}");
+        assert!(
+            error.next_steps.iter().any(|step| step.contains(helper)),
+            "{error:?}"
+        );
+    }
+}

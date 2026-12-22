@@ -559,6 +559,9 @@ struct ConnectionQuarantine {
     outcome: AuditOutcome,
     message: String,
     recycle_allowed: bool,
+    /// The session itself is sound; only the effect of one failed statement
+    /// is unknown. Proof about that statement can then lift the quarantine.
+    only_statement_effect: bool,
 }
 
 struct ExecuteApprovedGrant {
@@ -598,6 +601,7 @@ use custom_tool::*;
 /// and never shared across threads without serialization.
 pub struct OracleDispatcher {
     edition_owner: Option<oraclemcp_core::ServiceOwner>,
+    edition_staging: Option<change_request::StagingAccess>,
     state: AsyncMutex<DispatcherState>,
     request_timeout: SyncMutex<Option<Duration>>,
     max_query_cost: SyncMutex<Option<u64>>,
@@ -923,6 +927,7 @@ impl OracleDispatcher {
             write_intents: None,
             refusal_corpus: None,
             edition_owner: None,
+            edition_staging: None,
             edition_creation_reservations: Arc::new(SyncMutex::new(HashSet::new())),
         }
     }
@@ -1029,6 +1034,7 @@ impl OracleDispatcher {
                 default_refusal_corpus_path(),
             ))),
             edition_owner: None,
+            edition_staging: None,
             edition_creation_reservations: Arc::new(SyncMutex::new(HashSet::new())),
         }
     }
@@ -1064,6 +1070,16 @@ impl OracleDispatcher {
     #[must_use]
     pub fn with_edition_owner(mut self, owner: Option<oraclemcp_core::ServiceOwner>) -> Self {
         self.edition_owner = owner;
+        self
+    }
+
+    #[must_use]
+    pub fn with_edition_staging(
+        mut self,
+        admission: Arc<oraclemcp_core::AdmissionController>,
+        options: Arc<change_request::StageOptions>,
+    ) -> Self {
+        self.edition_staging = Some(change_request::StagingAccess::new(admission, options));
         self
     }
 
@@ -9329,6 +9345,22 @@ fn mark_connection_quarantined(
     mark_connection_quarantined_with_recycle(quarantine, outcome, message, false)
 }
 
+/// The statement failed and its effect is unknown, but Oracle answered and the
+/// rollback worked.
+fn mark_statement_effect_unknown(
+    quarantine: &SyncMutex<Option<ConnectionQuarantine>>,
+    message: String,
+) -> Result<(), ErrorEnvelope> {
+    let first = quarantine.lock().is_ok_and(|current| current.is_none());
+    mark_connection_quarantined(quarantine, AuditOutcome::UnknownDiscarded, message)?;
+    if let Ok(mut current) = quarantine.lock()
+        && let Some(current) = current.as_mut()
+    {
+        current.only_statement_effect = first;
+    }
+    Ok(())
+}
+
 fn mark_connection_quarantined_recoverable(
     quarantine: &SyncMutex<Option<ConnectionQuarantine>>,
     outcome: AuditOutcome,
@@ -9364,6 +9396,7 @@ fn mark_connection_quarantined_with_recycle(
         };
         if preserve_existing {
             existing.recycle_allowed &= recycle_allowed;
+            existing.only_statement_effect = false;
             existing
                 .message
                 .push_str(&format!("; additional quarantine evidence: {message}"));
@@ -9374,6 +9407,7 @@ fn mark_connection_quarantined_with_recycle(
         outcome,
         message,
         recycle_allowed,
+        only_statement_effect: false,
     });
     emit_lease_event(
         "lease.quarantined",
@@ -10761,11 +10795,15 @@ async fn execute_sql_inner(
                 } else {
                     format!("execute failed and rollback cleanup failed: {e}")
                 };
-                mark_connection_quarantined(
-                    ctx.quarantine,
-                    AuditOutcome::UnknownDiscarded,
-                    message,
-                )?;
+                if rollback.is_ok() && !e.is_uncertain_session_state() {
+                    mark_statement_effect_unknown(ctx.quarantine, message)?;
+                } else {
+                    mark_connection_quarantined(
+                        ctx.quarantine,
+                        AuditOutcome::UnknownDiscarded,
+                        message,
+                    )?;
+                }
                 AuditOutcome::UnknownDiscarded
             };
             if e.is_uncertain_session_state() && rollback.is_ok() && !effect_may_survive_rollback {
@@ -13911,6 +13949,9 @@ impl OracleDispatcher {
         let mut state = self.state.lock(cx).await.map_err(|_| {
             ErrorEnvelope::new(ErrorClass::Internal, "connection mutex lock failed")
         })?;
+        if let Some(staging) = &self.edition_staging {
+            staging.close(cx).await;
+        }
         let active_profile = state.active_profile.clone();
         let subject = self.default_audit_subject.clone();
         state.level.drop_elevation();
@@ -14118,6 +14159,7 @@ impl OracleDispatcher {
             Some(matches!(
                 parse_args::<change_request::Request>(name, args.clone())?,
                 change_request::Request::Open { confirm: None, .. }
+                    | change_request::Request::Stage { confirm: None, .. }
             ))
         } else {
             match crate::registry::approval_action(tool) {
@@ -15995,7 +16037,7 @@ impl OracleDispatcher {
                     edition_creation_reservations: &self.edition_creation_reservations,
                 };
                 if tool == "oracle_change_request" {
-                    return Box::pin(change_request::handle(tool_ctx, state.profile_generation.as_ref(), self.edition_owner.as_ref(), args)).await;
+                    return Box::pin(change_request::handle(tool_ctx, state.profile_generation.as_ref(), self.edition_owner.as_ref(), self.edition_staging.as_ref(), args)).await;
                 }
                 return create_or_replace(tool_ctx, name, parse_args(name, args)?).await;
             }

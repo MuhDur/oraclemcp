@@ -2154,6 +2154,7 @@ impl ShippingForwarder for TeeForwarder {
 #[derive(Clone)]
 struct DispatcherWiring {
     edition_owner: Option<ServiceOwner>,
+    lane_admission: Arc<AdmissionController>,
     active_profile: Option<String>,
     level: SessionLevelState,
     request_timeout: Option<std::time::Duration>,
@@ -2229,6 +2230,26 @@ fn build_oracle_dispatcher(
     .with_mcp_exposure(wiring.exposure.clone())
     .with_profile_drain_state(wiring.profile_drain.clone())
     .with_edition_owner(wiring.edition_owner.clone())
+    .with_edition_staging(
+        wiring.lane_admission.clone(),
+        Arc::new({
+            let resolver = wiring.secret_resolver.clone();
+            move |generation| {
+                let config = generation.config().ok_or_else(|| {
+                    DbError::UnsupportedAuth(
+                        "change request lacks an accepted profile generation".into(),
+                    )
+                })?;
+                resolve_profile_options_from_config_with(
+                    config,
+                    Some(generation.profile()),
+                    resolver.as_ref(),
+                )?
+                .map(|profile| profile.opts)
+                .ok_or_else(|| DbError::UnsupportedAuth("staging profile no longer exists".into()))
+            }
+        }),
+    )
     .with_edition_creation_reservations(Arc::clone(&wiring.edition_creation_reservations))
     .with_scoped_grant_registry(&wiring.scoped_grants)
     .with_exports(Arc::clone(&wiring.exports));
@@ -3073,7 +3094,6 @@ fn transport_dispatcher(
     transport: ServerTransportMode,
     wiring: &DispatcherWiring,
     metrics: Option<Arc<Metrics>>,
-    stateful_caps: (usize, usize),
 ) -> (Arc<dyn ToolDispatch>, Option<Arc<dyn HttpSessionLifecycle>>) {
     if !transport.is_http() {
         return (stdio_lane_dispatcher(conn, stateless_conn, wiring), None);
@@ -3084,10 +3104,7 @@ fn transport_dispatcher(
                 stateful_lane_factory_builder(wiring.clone(), metrics),
                 wiring.auditor.clone(),
             )
-            .with_admission_controller(Arc::new(AdmissionController::new(
-                stateful_caps.1,
-                stateful_caps.0,
-            ))),
+            .with_admission_controller(wiring.lane_admission.clone()),
         );
         let lifecycle: Arc<dyn HttpSessionLifecycle> = stateful.clone();
         return (stateful, Some(lifecycle));
@@ -3292,6 +3309,15 @@ fn dispatcher_wiring(
         None => oraclemcp::dispatch::McpExposurePolicy::AllowList(HashSet::new()),
     };
     DispatcherWiring {
+        lane_admission: Arc::new(options.profile_drain.accepted_config().map_or_else(
+            AdmissionController::n4_stateful_defaults,
+            |cfg| {
+                AdmissionController::new(
+                    cfg.http.stateful_host_cap,
+                    cfg.http.stateful_per_profile_cap,
+                )
+            },
+        )),
         edition_owner: options.edition_owner,
         active_profile,
         level,
@@ -4067,6 +4093,7 @@ fn run_serve(
             let shared_reservations = shared_http.shared.reservations.clone();
             let shared_scoped_grants = shared_http.shared.scoped_grants.clone();
             let opener_scoped_grants = Arc::clone(&shared_scoped_grants);
+            let shared_admission = shared_http.shared.lane_admission.clone();
             let edition_owner = shared_http.shared.owner.clone();
             let opener_auditor = shared_http.shared.auditor.clone();
             let mut single_use = Some((connection_plan, custom_catalog, active_profile.clone()));
@@ -4119,16 +4146,13 @@ fn run_serve(
                 );
                 wiring.edition_creation_reservations = shared_reservations.clone();
                 wiring.scoped_grants = opener_scoped_grants.clone();
+                wiring.lane_admission = shared_admission.clone();
                 let (dispatcher, lifecycle) = transport_dispatcher(
                     connections.session,
                     connections.stateless,
                     http_transport_mode,
                     &wiring,
                     Some(Arc::clone(&opener_metrics)),
-                    (
-                        opener_config.http.stateful_per_profile_cap,
-                        opener_config.http.stateful_host_cap,
-                    ),
                 );
                 if let Some(lifecycle) = lifecycle {
                     opener_lifecycle.attach(lifecycle);

@@ -155,15 +155,22 @@ pub(super) fn check_advisory_impact(
                     .as_str()
                     .expect("reason string")
                     .to_owned();
+                let way_out = if reason == "no_privilege" {
+                    "ask the database administrator to grant this account SELECT on the catalog views behind that field \
+                     (for locks SYS.DBA_DDL_LOCKS and SYS.V_$ACCESS) or SELECT ANY DICTIONARY, then preview again"
+                } else {
+                    "the operator of this server can set require_impact = false on the profile; \
+                     the preview then reports the missing field and still gives a confirmation"
+                };
                 return Err(ErrorEnvelope::new(
                     ErrorClass::ImpactAdvisoryUnavailable,
-                    "required advisory impact is unavailable; confirmation refused",
+                    format!(
+                        "this profile sets require_impact = true and the impact field {field} is unavailable ({reason}); confirmation refused"
+                    ),
                 )
                 .with_impact_advisory(field, &reason)
                 .with_statement_outcome(StatementOutcome::NotStarted)
-                .with_next_step(
-                    "resolve the named impact producer's cause, then request a fresh preview",
-                ));
+                .with_next_step(way_out));
             }
             FieldStatus::Computed { .. }
             | FieldStatus::Estimated { .. }
@@ -1089,7 +1096,65 @@ impl DecisiveFactProbe {
             trigger_hash: unknown(),
         };
         let mut objects = Vec::new();
-        if needs_dependencies {
+        if absent && context.require_impact {
+            // The object has no dependents of its own. Others can still name
+            // it: after an earlier object of that name was dropped, or through
+            // a public synonym that the new object hides in its schema. Only
+            // these direct users are read, so the answer is an estimate.
+            let binds = [
+                object_binds[0].clone(),
+                object_binds[1].clone(),
+                object_binds[1].clone(),
+                object_binds[0].clone(),
+                OracleBind::I64(DepCaps::default().max_count as i64 + 1),
+            ];
+            let references = self
+                .read(
+                    context,
+                    CatalogQueryId::CreateTargetReferences,
+                    &binds,
+                    &mut queries,
+                )
+                .await?;
+            let (commitment, observation) = match references {
+                Some(rows) if rows.len() <= DepCaps::default().max_count => {
+                    let nodes: Vec<_> = rows
+                        .iter()
+                        .map(|row| {
+                            json!({"owner": row.text("OWNER"), "name": row.text("NAME"),
+                                   "object_type": row.text("TYPE")})
+                        })
+                        .collect();
+                    let value = json!({
+                        "target_absent": true,
+                        "direct_users_only": true,
+                        "predicted_invalid_count": nodes.len(),
+                        "predicted_invalid_set": nodes,
+                    });
+                    (
+                        computed(digest_json(&value)),
+                        FieldStatus::Estimated { value },
+                    )
+                }
+                Some(_) => (
+                    unavailable(UnavailableReason::Truncated),
+                    unavailable(UnavailableReason::Truncated),
+                ),
+                None => (
+                    unavailable(UnavailableReason::NoPrivilege),
+                    unavailable(UnavailableReason::NoPrivilege),
+                ),
+            };
+            for field in [
+                DecisiveField::Dependents,
+                DecisiveField::PredictedInvalidSet,
+            ] {
+                decisive.action_fields.insert(field, commitment.clone());
+            }
+            if let Some(display) = display {
+                display.dependents = observation;
+            }
+        } else if needs_dependencies {
             use oraclemcp_guard::{FieldBudget, FieldCaps, FieldMeasure};
             let bounded = FieldBudget::run(
                 std::time::Instant::now() + context.dependency_budget,

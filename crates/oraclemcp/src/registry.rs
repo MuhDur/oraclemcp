@@ -1215,23 +1215,28 @@ pub fn tool_registry() -> ToolRegistry {
         ToolDescriptor::new(
             "oracle_change_request",
             ToolTier::FoundationLiveDb,
-            "Preview or confirm the creation of a child edition on an opted-in profile, or read the status of an existing change request.",
+            "Open a child edition, stage editioned code on a dedicated child connection, or inspect a change request. Open and stage require preview and confirmation.",
         )
         .with_approval_action(ApprovalAction::ExecuteStatement)
         .with_input_schema(json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["open", "status"] },
+                "action": { "type": "string", "enum": ["open", "stage", "status"] },
                 "base_edition": { "type": "string", "description": "The current database default edition." },
                 "child_edition": { "type": "string", "description": "The name of the child edition to create." },
-                "confirm": { "type": "string", "description": "Single-use token from the preview of this open request." },
+                "confirm": { "type": "string", "description": "Single-use token from the preview of this action." },
+                "source_code": { "type": "string", "description": "One complete CREATE OR REPLACE definition to stage." },
                 "change_request_id": { "type": "string", "description": "The ID returned by confirmed open." }
             },
             "additionalProperties": false,
             "required": ["action"],
             "if": { "properties": { "action": { "const": "open" } } },
-            "then": { "required": ["base_edition", "child_edition"], "properties": {"change_request_id": false} },
-            "else": { "required": ["change_request_id"], "properties": {"base_edition": false, "child_edition": false, "confirm": false} }
+            "then": { "required": ["base_edition", "child_edition"], "properties": {"change_request_id": false, "source_code":false} },
+            "else": {
+                "if":{"properties":{"action":{"const":"stage"}}},
+                "then":{"required":["change_request_id","source_code"],"properties":{"base_edition":false,"child_edition":false}},
+                "else":{"required":["change_request_id"],"properties":{"base_edition":false,"child_edition":false,"confirm":false,"source_code":false}}
+            }
         }))
         .destructive(),
     );

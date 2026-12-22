@@ -1392,6 +1392,10 @@ pub(super) async fn enrich_dependents_preview(
         };
         match root {
             Some(root) => compute_dependents_impact(cx, conn, quarantine, &[root]).await,
+            // Nothing can depend on an edition that does not exist yet.
+            None if creates_an_edition(sql) => FieldStatus::NotApplicable {
+                reason: NotApplicableReason::NoObject,
+            },
             None => FieldStatus::Unavailable {
                 reason: UnavailableReason::UnresolvedDependency,
             },
@@ -1407,6 +1411,20 @@ pub(super) async fn enrich_dependents_preview(
             fields.insert("impact".into(), value);
         }
     }
+}
+
+/// One object whose current locks an approval should show.
+pub(super) struct LockTarget {
+    owner: String,
+    name: String,
+}
+
+/// A new edition starts without objects, users or sessions of its own.
+fn creates_an_edition(sql: &str) -> bool {
+    let mut cursor = SqlPrefix::new(sql);
+    ["CREATE", "EDITION"]
+        .into_iter()
+        .all(|word| cursor.consume_word(word).unwrap_or(false))
 }
 
 /// Resolve the one local DML target for which this impact slice can make a
@@ -1545,8 +1563,26 @@ pub(super) async fn resolve_ddl_lock_targets(
     conn: &dyn OracleConnection,
     cache: &OracleCatalogResolverCache,
     sql: &str,
-) -> Result<Vec<ResolvedObject>, UnavailableReason> {
-    let name = parse_single_ddl_target(sql)?;
+) -> Result<Vec<LockTarget>, UnavailableReason> {
+    let name = match parse_single_ddl_target(sql) {
+        Ok(name) => name,
+        // CREATE and the forms that the first parser does not know, such as
+        // DROP PACKAGE. The object need not exist, and DDL never follows a
+        // synonym, so its own name is the whole answer.
+        Err(reason) => {
+            let root = ddl_dependency_target(sql).ok_or(reason)?.root;
+            let owner = if root.owner.is_empty() {
+                let info = conn.describe(cx).await.map_err(|_| reason)?;
+                info.current_schema.or(info.session_user).ok_or(reason)?
+            } else {
+                root.owner
+            };
+            return Ok(vec![LockTarget {
+                owner,
+                name: root.name,
+            }]);
+        }
+    };
     let context = cache
         .preload(
             cx,
@@ -1557,7 +1593,10 @@ pub(super) async fn resolve_ddl_lock_targets(
         .await
         .map_err(|_| UnavailableReason::Truncated)?;
     match cache.resolve(&name, &context) {
-        Resolution::Resolved(object) if object.db_link.is_none() => Ok(vec![*object]),
+        Resolution::Resolved(object) if object.db_link.is_none() => Ok(vec![LockTarget {
+            owner: object.owner,
+            name: object.name,
+        }]),
         Resolution::Remote { .. }
         | Resolution::Ambiguous { .. }
         | Resolution::Unresolved
@@ -2024,13 +2063,13 @@ pub(super) async fn compute_locks_impact(
     conn: &dyn OracleConnection,
     required_level: Option<OperatingLevel>,
     is_dml: bool,
-    relations: &[ResolvedObject],
+    targets: &[LockTarget],
 ) -> FieldStatus<Value> {
     let unavailable = |reason| FieldStatus::Unavailable { reason };
     let Some(required_level) = required_level else {
         return unavailable(UnavailableReason::HardParseCallbacks);
     };
-    if relations.is_empty() {
+    if targets.is_empty() {
         if !is_dml && required_level < OperatingLevel::Ddl {
             return FieldStatus::NotApplicable {
                 reason: NotApplicableReason::NoEffect,
@@ -2043,9 +2082,9 @@ pub(super) async fn compute_locks_impact(
         return FieldStatus::Estimated {
             value: json!({
                 "kind": "dml_target_tables",
-                "locks": relations.iter().map(|relation| json!({
-                    "owner": relation.owner,
-                    "object": relation.name,
+                "locks": targets.iter().map(|target| json!({
+                    "owner": target.owner,
+                    "object": target.name,
                     "mode": "row_exclusive",
                 })).collect::<Vec<_>>(),
             }),
@@ -2058,11 +2097,11 @@ pub(super) async fn compute_locks_impact(
     }
 
     let mut locks = Vec::new();
-    for relation in relations {
+    for target in targets {
         let binds = || {
             [
-                OracleBind::String(relation.owner.clone()),
-                OracleBind::String(relation.name.clone()),
+                OracleBind::String(target.owner.clone()),
+                OracleBind::String(target.name.clone()),
                 OracleBind::I64(65),
             ]
         };
@@ -2112,7 +2151,10 @@ pub(super) async fn compute_locks_impact(
         }));
     }
     FieldStatus::Computed {
-        value: json!({ "kind": "current_ddl_locks_and_access", "locks": locks }),
+        value: json!({
+            "kind": "current_ddl_locks_and_access",
+            "locks": locks,
+        }),
     }
 }
 
@@ -2183,8 +2225,14 @@ pub(super) async fn enrich_preview_impact(
     if is_dml {
         match resolve_dml_relations(cx, conn, catalog_cache, sql).await {
             Ok(relations) => {
-                impact.locks =
-                    compute_locks_impact(cx, conn, required_level, true, &relations).await;
+                let targets: Vec<_> = relations
+                    .iter()
+                    .map(|relation| LockTarget {
+                        owner: relation.owner.clone(),
+                        name: relation.name.clone(),
+                    })
+                    .collect();
+                impact.locks = compute_locks_impact(cx, conn, required_level, true, &targets).await;
                 impact.cost = compute_cost_impact(
                     cx,
                     conn,
@@ -2208,11 +2256,15 @@ pub(super) async fn enrich_preview_impact(
         impact.cost = FieldStatus::NotApplicable {
             reason: NotApplicableReason::NoEffect,
         };
-        if required_level.is_some_and(|level| level >= OperatingLevel::Ddl) {
+        if creates_an_edition(sql) {
+            impact.locks = FieldStatus::NotApplicable {
+                reason: NotApplicableReason::NoObject,
+            };
+        } else if required_level.is_some_and(|level| level >= OperatingLevel::Ddl) {
             match resolve_ddl_lock_targets(cx, conn, catalog_cache, sql).await {
-                Ok(relations) => {
+                Ok(targets) => {
                     impact.locks =
-                        compute_locks_impact(cx, conn, required_level, false, &relations).await;
+                        compute_locks_impact(cx, conn, required_level, false, &targets).await;
                 }
                 Err(reason) => impact.locks = FieldStatus::Unavailable { reason },
             }

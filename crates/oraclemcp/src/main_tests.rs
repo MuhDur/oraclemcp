@@ -382,6 +382,7 @@ fn fresh_stateful_lane_uses_reloaded_profile_ceiling_and_timeout() {
         .expect("profile selection")
         .expect("profile exists");
     let mut wiring = DispatcherWiring {
+        lane_admission: Arc::new(AdmissionController::n4_stateful_defaults()),
         edition_owner: None,
         active_profile: Some("prod".to_owned()),
         level: SessionLevelState::new(OperatingLevel::Admin, false),

@@ -301,7 +301,7 @@ impl ErrorClass {
                 "resolve the named impact field's cause and obtain complete bounded facts before requesting a fresh confirmation"
             }
             Self::ImpactAdvisoryUnavailable => {
-                "resolve the named advisory producer's cause, then request a fresh preview"
+                "grant the catalog privilege behind the named impact field, or have the operator set require_impact = false, then preview again"
             }
             Self::RateLimited => {
                 "wait retry_after_ms, then request a fresh preview on the same lane"
@@ -401,6 +401,18 @@ pub enum ReasonCategory {
     EditionCrConflict,
     /// The observed database default differs from the requested parent.
     DefaultNotBase,
+    /// An object or target namespace is explicitly noneditionable.
+    NoneditionableRefused,
+    /// A crossedition trigger can affect parent-edition transactions.
+    CrosseditionRefused,
+    /// The trigger would fire across a schema or database.
+    DbSchemaTriggerRefused,
+    /// The proposed statement changes shared data.
+    DataChangeRefused,
+    /// The object kind is outside the staged code allowlist.
+    UnsupportedEditionObjectKind,
+    /// An observed object is no longer independently editioned.
+    BecameNoneditioned,
     /// An enabled schema/database DDL trigger has effects beyond the W12 limit.
     DdlTriggerEffectful,
     /// Complete source-bound DDL-trigger safety could not be established.
@@ -470,12 +482,18 @@ pub enum ReasonCategory {
 
 impl ReasonCategory {
     /// Every currently defined structured refusal category, in deterministic wire order.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 35] = [
         Self::BlockListed,
         Self::CostBudgetExceeded,
         Self::DdlTriggerEffectful,
         Self::DdlTriggerUnknown,
         Self::DefaultNotBase,
+        Self::NoneditionableRefused,
+        Self::CrosseditionRefused,
+        Self::DbSchemaTriggerRefused,
+        Self::DataChangeRefused,
+        Self::UnsupportedEditionObjectKind,
+        Self::BecameNoneditioned,
         Self::DynamicSql,
         Self::EditionCrConflict,
         Self::EditionCrLevel,
@@ -513,6 +531,16 @@ impl ReasonCategory {
                 "an edition child or an active PDB change request already exists"
             }
             Self::DefaultNotBase => "the database default edition differs from the requested base",
+            Self::NoneditionableRefused => "the stage targets a noneditionable object",
+            Self::CrosseditionRefused => "the stage would create a crossedition trigger",
+            Self::DbSchemaTriggerRefused => "the stage would install a database or schema trigger",
+            Self::DataChangeRefused => "the stage would change shared data",
+            Self::UnsupportedEditionObjectKind => {
+                "the object kind cannot be staged in a change request"
+            }
+            Self::BecameNoneditioned => {
+                "the target cannot be independently actualized in the child edition"
+            }
             Self::DdlTriggerEffectful => "a DDL trigger has effects disallowed for change requests",
             Self::DdlTriggerUnknown => "the complete DDL-trigger effect closure is unproven",
             Self::MultiStatementBatch => "more than one top-level statement was supplied",
@@ -558,6 +586,16 @@ impl ReasonCategory {
             }
             Self::DefaultNotBase => {
                 "the database default changed or the request named a different edition"
+            }
+            Self::NoneditionableRefused => "the declaration is explicitly noneditionable or public",
+            Self::CrosseditionRefused => "the trigger can fire across an edition boundary",
+            Self::DbSchemaTriggerRefused => "the trigger event applies beyond one editioned object",
+            Self::DataChangeRefused => "edition staging isolates code definitions only",
+            Self::UnsupportedEditionObjectKind => {
+                "the submitted target is outside the supported editionable object kinds"
+            }
+            Self::BecameNoneditioned => {
+                "the catalog identified a shared target or table dependency"
             }
             Self::DdlTriggerEffectful => {
                 "an enabled DDL trigger writes, locks rows, or performs autonomous or transaction-control work"
@@ -609,6 +647,16 @@ impl ReasonCategory {
             Self::EditionCrConflict => "inspect the existing request and its parent edition",
             Self::DefaultNotBase => {
                 "inspect the database default and preview the intended branch again"
+            }
+            Self::NoneditionableRefused | Self::UnsupportedEditionObjectKind => {
+                "select a supported editioned code object"
+            }
+            Self::CrosseditionRefused | Self::DbSchemaTriggerRefused => {
+                "stage a trigger scoped to an editioned object or ask the operator to plan the broader migration"
+            }
+            Self::DataChangeRefused => "use the separately governed DML workflow",
+            Self::BecameNoneditioned => {
+                "inspect editionability and noneditioned dependents before staging again"
             }
             Self::DdlTriggerEffectful => {
                 "ask the operator to review the enabled DDL triggers, then obtain a fresh preview"

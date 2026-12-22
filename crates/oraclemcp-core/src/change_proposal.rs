@@ -536,6 +536,11 @@ impl ChangeProposalStore {
     ) -> Result<EditionProposalView, ChangeProposalError> {
         let _mutation = self.owner.mutation_guard();
         let mut proposal = self.load_edition_proposal(&request.proposal_id)?;
+        if proposal.opened_on.is_some() && request.status == ChangeRequestState::Staged {
+            return Err(ChangeProposalError::Invalid(
+                "staging a journaled request requires child database evidence",
+            ));
+        }
         validate_idempotency_key(&request.idempotency_key)?;
         let hash = request_hash(&request)?;
         if let Some(receipt) = proposal.transition_receipts.get(&request.idempotency_key) {
@@ -559,6 +564,113 @@ impl ChangeProposalStore {
         let result = proposal.view();
         proposal.transition_receipts.insert(
             request.idempotency_key,
+            TransitionReceipt {
+                request_hash: hash,
+                result: result.clone(),
+            },
+        );
+        self.write_edition_proposal(&proposal)?;
+        Ok(result)
+    }
+
+    /// Record the independently observed definition after child-lane DDL. Keep
+    /// the first inherited definition across restages, including a reversion.
+    pub fn finish_edition_stage(
+        &self,
+        intent: &crate::edition_journal::EditionOperationIntent,
+        object: EditionStageObject,
+        prior: Option<&EditionObjectState>,
+    ) -> Result<EditionProposalView, ChangeProposalError> {
+        let _mutation = self.owner.mutation_guard();
+        let mut proposal = self.load_edition_proposal(&intent.proposal_id)?;
+        let post = &intent.expected_postcondition;
+        if intent.kind != crate::edition_journal::EditionOperationKind::Stage
+            || proposal.opened_on.is_none()
+            || proposal.database_identity.as_ref() != Some(&post.database)
+            || proposal.parent_edition != post.parent_edition
+            || proposal.child_edition != post.child_edition
+            || post.default_edition != post.parent_edition
+            || !post.parent_usable
+            || !post.child_usable
+            || post.child_parent.as_ref() != Some(&post.parent_edition)
+            || object.applied_operation != intent.operation_id
+            || post.object_hashes.len() != 1
+            || post.object_hashes.get(&object.journal_key()?) != Some(&object.requested_digest)
+        {
+            return Err(ChangeProposalError::Invalid(
+                "stage intent does not describe this request and object",
+            ));
+        }
+        object.validate(&proposal.child_edition)?;
+        validate_idempotency_key(&intent.operation_id)?;
+        let payload = serde_json::to_vec(&(intent, &object, prior))
+            .map_err(|e| ChangeProposalError::Json(e.to_string()))?;
+        let hash = oraclemcp_audit::sha256_hex(&payload);
+        if let Some(receipt) = proposal.transition_receipts.get(&intent.operation_id) {
+            return if receipt.request_hash == hash {
+                Ok(receipt.result.clone())
+            } else {
+                Err(ChangeProposalError::IdempotencyKeyReuse)
+            };
+        }
+        if proposal.proposal_revision != intent.proposal_revision {
+            return Err(ChangeProposalError::RevisionConflict {
+                expected: intent.proposal_revision,
+                actual: proposal.proposal_revision,
+            });
+        }
+        if proposal.transition_receipts.len() >= MAX_TRANSITION_RECEIPTS {
+            return Err(ChangeProposalError::Invalid(
+                "transition receipt capacity reached",
+            ));
+        }
+        if let Some(entry) = proposal
+            .staged_objects
+            .iter_mut()
+            .find(|e| e.identity() == object.identity())
+        {
+            if entry.base != object.base {
+                return Err(ChangeProposalError::Invalid(
+                    "a restage must keep the definition the request started from",
+                ));
+            }
+            *entry = object;
+        } else {
+            // An object that is already actual in the child may differ from the
+            // one it inherited; an inherited one is the parent's own object.
+            if prior.is_some_and(|p| {
+                p.actual_edition != proposal.child_edition
+                    && object
+                        .base
+                        .as_ref()
+                        .is_none_or(|b| b.object_id != p.object_id)
+            }) {
+                return Err(ChangeProposalError::Invalid(
+                    "first stage must identify the inherited object or its absence",
+                ));
+            }
+            proposal.staged_objects.push(object);
+        }
+        proposal
+            .staged_objects
+            .sort_by(|a, b| a.identity().cmp(&b.identity()));
+        proposal.transition_to(&EditionProposalTransitionRequest {
+            proposal_id: intent.proposal_id.clone(),
+            expected_revision: intent.proposal_revision,
+            idempotency_key: intent.operation_id.clone(),
+            status: ChangeRequestState::Staged,
+            objects: Some(
+                proposal
+                    .staged_objects
+                    .iter()
+                    .map(EditionStageObject::label)
+                    .collect(),
+            ),
+            verification_revision: None,
+        })?;
+        let result = proposal.view();
+        proposal.transition_receipts.insert(
+            intent.operation_id.clone(),
             TransitionReceipt {
                 request_hash: hash,
                 result: result.clone(),
@@ -880,6 +992,135 @@ fn request_hash(request: &EditionProposalTransitionRequest) -> Result<String, Ch
     Ok(oraclemcp_audit::sha256_hex(&bytes))
 }
 
+/// Closed set of Oracle object types admitted to a child edition.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+pub enum EditionObjectKindV1 {
+    Function,
+    Package,
+    PackageBody,
+    Procedure,
+    PrivateSynonym,
+    Trigger,
+    Type,
+    TypeBody,
+    View,
+}
+
+impl EditionObjectKindV1 {
+    pub fn dictionary_type(self) -> &'static str {
+        match self {
+            Self::Function => "FUNCTION",
+            Self::Package => "PACKAGE",
+            Self::PackageBody => "PACKAGE BODY",
+            Self::Procedure => "PROCEDURE",
+            Self::PrivateSynonym => "SYNONYM",
+            Self::Trigger => "TRIGGER",
+            Self::Type => "TYPE",
+            Self::TypeBody => "TYPE BODY",
+            Self::View => "VIEW",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EditionObjectState {
+    pub object_id: i64,
+    pub actual_edition: String,
+    pub status: String,
+    pub definition_digest: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EditionStageObject {
+    pub applied_operation: String,
+    pub owner: String,
+    pub name: String,
+    pub kind: EditionObjectKindV1,
+    pub base: Option<EditionObjectState>,
+    pub current: EditionObjectState,
+    pub requested_digest: String,
+}
+
+/// Exact dictionary identity of one object staged in a child edition.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EditionObjectName {
+    pub owner: String,
+    pub name: String,
+    pub kind: EditionObjectKindV1,
+}
+
+impl std::fmt::Display for EditionObjectName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = self.kind.dictionary_type();
+        write!(f, "{kind} \"{}\".\"{}\"", self.owner, self.name)
+    }
+}
+
+impl EditionStageObject {
+    fn identity(&self) -> (&str, &str, EditionObjectKindV1) {
+        (&self.owner, &self.name, self.kind)
+    }
+
+    fn label(&self) -> String {
+        format!(
+            "{} \"{}\".\"{}\"",
+            self.kind.dictionary_type(),
+            self.owner,
+            self.name
+        )
+    }
+
+    pub fn journal_key(&self) -> Result<String, ChangeProposalError> {
+        let bytes = serde_json::to_vec(&self.identity())
+            .map_err(|e| ChangeProposalError::Json(e.to_string()))?;
+        Ok(oraclemcp_audit::sha256_hex(&bytes))
+    }
+
+    pub fn changed(&self) -> bool {
+        self.base
+            .as_ref()
+            .is_none_or(|s| s.definition_digest != self.current.definition_digest)
+    }
+
+    fn validate(&self, child: &str) -> Result<(), ChangeProposalError> {
+        StoreId::from_safe_segment(self.applied_operation.clone())?;
+        validate_dictionary_edition_identifier(&self.owner)?;
+        validate_dictionary_edition_identifier(&self.name)?;
+        for state in self.base.iter().chain(std::iter::once(&self.current)) {
+            validate_dictionary_edition_identifier(&state.actual_edition)?;
+            if state.object_id <= 0
+                || !matches!(state.status.as_str(), "VALID" | "INVALID")
+                || !crate::edition_journal::valid_digest(&state.definition_digest)
+            {
+                return Err(ChangeProposalError::Invalid(
+                    "invalid staged object identity or definition digest",
+                ));
+            }
+        }
+        if !crate::edition_journal::valid_digest(&self.requested_digest) {
+            return Err(ChangeProposalError::Invalid(
+                "invalid requested definition digest",
+            ));
+        }
+        if self
+            .base
+            .as_ref()
+            .is_some_and(|s| s.actual_edition == child)
+            || (self.changed() && self.current.actual_edition != child)
+            || (self.current.actual_edition != child && self.base.as_ref() != Some(&self.current))
+        {
+            return Err(ChangeProposalError::Invalid(
+                "changed definition lacks child actualization",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Full on-disk edition-proposal record.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -898,6 +1139,8 @@ pub struct EditionProposal {
     /// do not establish that the agent's journaled CREATE ever ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opened_on: Option<EditionConnectionState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_objects: Vec<EditionStageObject>,
     pub status: ChangeRequestState,
     pub proposal_revision: u64,
     pub stage_revision: u64,
@@ -913,6 +1156,38 @@ pub struct EditionProposal {
 }
 
 impl EditionProposal {
+    /// Validate bounded store capacity and the exact target before executing
+    /// edition DDL. Finalization repeats the CAS under the service owner.
+    pub fn check_stage_target(
+        &self,
+        owner: &str,
+        name: &str,
+        kind: EditionObjectKindV1,
+    ) -> Result<(), ChangeProposalError> {
+        validate_dictionary_edition_identifier(owner)?;
+        validate_dictionary_edition_identifier(name)?;
+        normalize_edition_object(format!("{} \"{owner}\".\"{name}\"", kind.dictionary_type()))?;
+        if self.opened_on.is_none() || !self.status.permits(ChangeRequestState::Staged) {
+            return Err(ChangeProposalError::Invalid(
+                "request is no longer available for staging",
+            ));
+        }
+        if self.transition_receipts.len() >= MAX_TRANSITION_RECEIPTS
+            || self.stage_revision == u64::MAX
+            || self.proposal_revision == u64::MAX
+            || (self.staged_objects.len() >= MAX_EDITION_PROPOSAL_OBJECTS
+                && !self
+                    .staged_objects
+                    .iter()
+                    .any(|e| e.identity() == (owner, name, kind)))
+        {
+            return Err(ChangeProposalError::Invalid(
+                "edition stage capacity reached",
+            ));
+        }
+        Ok(())
+    }
+
     fn from_request(request: EditionProposalCreateRequest) -> Result<Self, ChangeProposalError> {
         let profile = normalize_non_empty(request.profile, "profile")?;
         let child_edition = normalize_edition_identifier(request.child_edition)?;
@@ -962,6 +1237,7 @@ impl EditionProposal {
             coordination_scope: request.coordination_scope,
             database_identity: None,
             opened_on: None,
+            staged_objects: Vec::new(),
             status: ChangeRequestState::Open,
             proposal_revision: 0,
             stage_revision: 0,
@@ -1130,6 +1406,29 @@ impl EditionProposal {
             return Err(ChangeProposalError::Invalid(
                 "invalid edition proposal objects",
             ));
+        }
+        if !self.staged_objects.is_empty() {
+            let mut labels: Vec<_> = self
+                .staged_objects
+                .iter()
+                .map(EditionStageObject::label)
+                .collect();
+            labels.sort();
+            if self.opened_on.is_none()
+                || self.stage_revision == 0
+                || labels != self.objects
+                || !self
+                    .staged_objects
+                    .windows(2)
+                    .all(|pair| pair[0].identity() < pair[1].identity())
+            {
+                return Err(ChangeProposalError::Invalid(
+                    "invalid catalog-bound staged object manifest",
+                ));
+            }
+            for entry in &self.staged_objects {
+                entry.validate(&self.child_edition)?;
+            }
         }
         if self.opened_on.as_ref().is_some_and(|ctx| {
             self.database_identity.as_ref() != Some(&DatabaseIdentity::from(ctx))
@@ -1971,14 +2270,13 @@ mod tests {
         store.transition_edition_proposal(request).unwrap()
     }
 
-    #[test]
-    fn finished_open_preserves_the_journal_id_and_four_independent_editions() {
+    fn observed_open() -> (
+        EditionConnectionState,
+        crate::edition_journal::EditionOperationIntent,
+    ) {
         use crate::edition_journal::{
             EditionOperationIntent, EditionOperationKind, EditionStateSnapshot,
         };
-        let dir = tempfile::tempdir().unwrap();
-        let store = ChangeProposalStore::open(dir.path().join("state")).unwrap();
-        let profile = lifecycle_profile();
         let observed = EditionConnectionState {
             db_unique_name: "SYNTHETIC_DB".into(),
             pdb: oraclemcp_db::PdbIdentity {
@@ -2020,7 +2318,19 @@ mod tests {
             .unwrap(),
             expected_postcondition: expected,
             started_at: 1,
+            profile: "synthetic".into(),
+            session: None,
+            staged_object: None,
         };
+        (observed, intent)
+    }
+
+    #[test]
+    fn finished_open_preserves_the_journal_id_and_four_independent_editions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChangeProposalStore::open(dir.path().join("state")).unwrap();
+        let profile = lifecycle_profile();
+        let (observed, intent) = observed_open();
         let request = || lifecycle_request("\"Child A\"", "\"Base Edition\"");
         let view = store
             .finish_edition_open(request(), &profile, &intent, observed.clone())
@@ -2043,6 +2353,88 @@ mod tests {
             store.finish_edition_open(request(), &profile, &intent, drifted),
             Err(ChangeProposalError::IdempotencyKeyReuse)
         ));
+    }
+
+    #[test]
+    fn finish_edition_stage_replays_the_same_receipt_and_keeps_the_inherited_definition() {
+        use crate::edition_journal::EditionOperationKind;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChangeProposalStore::open(dir.path().join("state")).unwrap();
+        let (observed, mut intent) = observed_open();
+        let opened = store
+            .finish_edition_open(
+                lifecycle_request("\"Child A\"", "\"Base Edition\""),
+                &lifecycle_profile(),
+                &intent,
+                observed,
+            )
+            .unwrap();
+        let inherited = EditionObjectState {
+            object_id: 17,
+            actual_edition: opened.parent_edition.clone(),
+            status: "VALID".into(),
+            definition_digest: oraclemcp_audit::sha256_hex(b"inherited"),
+        };
+        let mut object = EditionStageObject {
+            applied_operation: "stage-first".into(),
+            owner: "APP".into(),
+            name: "P".into(),
+            kind: EditionObjectKindV1::Procedure,
+            base: Some(inherited.clone()),
+            current: inherited.clone(),
+            requested_digest: oraclemcp_audit::sha256_hex(b"submitted"),
+        };
+        let mut malformed = object.clone();
+        malformed.current.definition_digest = "a".repeat(64);
+        assert!(malformed.validate(&opened.child_edition).is_err());
+        let mut malformed = object.clone();
+        malformed.requested_digest = malformed.requested_digest.replace("sha256:", "sha512:");
+        assert!(malformed.validate(&opened.child_edition).is_err());
+        intent.kind = EditionOperationKind::Stage;
+        intent.operation_id = object.applied_operation.clone();
+        intent.proposal_revision = opened.proposal_revision;
+        intent.expected_postcondition.object_hashes.insert(
+            object.journal_key().unwrap(),
+            object.requested_digest.clone(),
+        );
+        let first = store
+            .finish_edition_stage(&intent, object.clone(), Some(&inherited))
+            .unwrap();
+        assert_eq!(first.stage_revision, 1);
+        assert!(!object.changed());
+        drop(store);
+        let store = ChangeProposalStore::open(dir.path().join("state")).unwrap();
+        assert_eq!(
+            store
+                .finish_edition_stage(&intent, object.clone(), Some(&inherited))
+                .unwrap(),
+            first
+        );
+        object.current = EditionObjectState {
+            object_id: 23,
+            actual_edition: opened.child_edition.clone(),
+            definition_digest: oraclemcp_audit::sha256_hex(b"changed"),
+            ..inherited.clone()
+        };
+        assert!(matches!(
+            store.finish_edition_stage(&intent, object.clone(), Some(&inherited)),
+            Err(ChangeProposalError::IdempotencyKeyReuse)
+        ));
+        intent.operation_id = "stage-second".into();
+        object.applied_operation = intent.operation_id.clone();
+        assert!(matches!(
+            store.finish_edition_stage(&intent, object.clone(), Some(&inherited)),
+            Err(ChangeProposalError::RevisionConflict { .. })
+        ));
+        intent.proposal_revision = first.proposal_revision;
+        let second = store
+            .finish_edition_stage(&intent, object.clone(), Some(&inherited))
+            .unwrap();
+        assert_eq!(second.stage_revision, 2);
+        let persisted = store.edition_proposal(&opened.proposal_id).unwrap();
+        assert_eq!(persisted.staged_objects, vec![object]);
+        assert_eq!(persisted.staged_objects[0].base.as_ref(), Some(&inherited));
+        assert!(persisted.staged_objects[0].changed());
     }
 
     #[test]

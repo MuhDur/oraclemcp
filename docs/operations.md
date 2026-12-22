@@ -73,7 +73,7 @@ the classifier or policy.
 | error class | `FLASHBACK_NOT_FLASHBACKABLE` | object or route cannot serve flashback query | remote or unsupported flashback object | query a local flashback-capable object without a database link | `—` |
 | error class | `FLASHBACK_RETENTION_EXCEEDED` | requested flashback point is outside retention | requested history is older than retained undo | choose a newer SCN or timestamp, or narrow the requested history | `—` |
 | error class | `FORBIDDEN_STATEMENT` | fail-closed guard refused the statement | unprovable side effect or disallowed SQL construct | submit a provably read-only static statement or use a reviewed guarded tool | `—` |
-| error class | `IMPACT_ADVISORY_UNAVAILABLE` | a required advisory impact producer is unavailable | an opted-in profile requires available advisory impact | resolve the named advisory producer's cause, then request a fresh preview | `—` |
+| error class | `IMPACT_ADVISORY_UNAVAILABLE` | a required advisory impact producer is unavailable | an opted-in profile requires available advisory impact | grant the catalog privilege behind the named impact field, or have the operator set require_impact = false, then preview again | `—` |
 | error class | `IMPACT_DECISIVE_TRUNCATED` | a required impact fact is incomplete | required impact collection exceeded a completeness bound | resolve the named impact field's cause and obtain complete bounded facts before requesting a fresh confirmation | `—` |
 | error class | `IMPACT_DECISIVE_UNAVAILABLE` | a required impact fact is unavailable | required bounded fact collection did not produce a complete proof | resolve the named impact field's cause and obtain complete bounded facts before requesting a fresh confirmation | `—` |
 | error class | `INSUFFICIENT_PRIVILEGE` | connected account lacks a required privilege | missing least-privilege Oracle grant | ask the database administrator for the least-privilege grant named by the refusal | `—` |
@@ -97,6 +97,12 @@ the classifier or policy.
 | reason category | `DDL_TRIGGER_EFFECTFUL` | a DDL trigger has effects disallowed for change requests | an enabled DDL trigger writes, locks rows, or performs autonomous or transaction-control work | ask the operator to review the enabled DDL triggers, then obtain a fresh preview | `—` |
 | reason category | `DDL_TRIGGER_UNKNOWN` | the complete DDL-trigger effect closure is unproven | DDL-trigger catalog visibility, valid source, predicates or whole-call effects are unavailable | restore the required DDL-trigger catalog and source proof, then obtain a fresh preview | `—` |
 | reason category | `DEFAULT_NOT_BASE` | the database default edition differs from the requested base | the database default changed or the request named a different edition | inspect the database default and preview the intended branch again | `—` |
+| reason category | `NONEDITIONABLE_REFUSED` | the stage targets a noneditionable object | the declaration is explicitly noneditionable or public | select a supported editioned code object | `—` |
+| reason category | `CROSSEDITION_REFUSED` | the stage would create a crossedition trigger | the trigger can fire across an edition boundary | stage a trigger scoped to an editioned object or ask the operator to plan the broader migration | `—` |
+| reason category | `DB_SCHEMA_TRIGGER_REFUSED` | the stage would install a database or schema trigger | the trigger event applies beyond one editioned object | stage a trigger scoped to an editioned object or ask the operator to plan the broader migration | `—` |
+| reason category | `DATA_CHANGE_REFUSED` | the stage would change shared data | edition staging isolates code definitions only | use the separately governed DML workflow | `—` |
+| reason category | `UNSUPPORTED_EDITION_OBJECT_KIND` | the object kind cannot be staged in a change request | the submitted target is outside the supported editionable object kinds | select a supported editioned code object | `—` |
+| reason category | `BECAME_NONEDITIONED` | the target cannot be independently actualized in the child edition | the catalog identified a shared target or table dependency | inspect editionability and noneditioned dependents before staging again | `—` |
 | reason category | `DYNAMIC_SQL` | dynamic SQL or side-effecting API was detected | EXECUTE IMMEDIATE, DBMS_SQL, UTL, scheduler, or string-built SQL | submit static SQL; put required logic in an operator-reviewed package tool | `—` |
 | reason category | `EDITION_CR_CONFLICT` | an edition child or an active PDB change request already exists | the requested parent already has a child or the PDB already has an open request | inspect the existing request and its parent edition | `—` |
 | reason category | `EDITION_CR_LEVEL` | the authorized operating level is below DDL | the profile ceiling, current elevation or OAuth scope excludes DDL | use a profile and session authorized for DDL | `—` |
@@ -450,6 +456,10 @@ dictionary grants, a DBA with authority over the SYS view must also grant
 `SELECT ON SYS.ALL_AUDIT_POLICIES` to the served account. Verify with that
 account using `SELECT policy_name FROM all_audit_policies WHERE ROWNUM <= 1`;
 zero rows proves no handler runs.
+
+If reads of `V$` views, such as the current locks in a DDL preview, are slow in
+a pluggable database, a DBA can run
+`DBMS_STATS.GATHER_FIXED_OBJECTS_STATS` in it once.
 
 At `READ_WRITE`, a DML preview brackets its guarded row count with two SCN
 reads. Each read first tries `SYS.DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER`.

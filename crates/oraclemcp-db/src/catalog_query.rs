@@ -522,6 +522,8 @@ pub enum CatalogQueryId {
     CreateTargetUserObject,
     /// Bounded CREATE target lookup when only the database-wide catalog can prove absence.
     CreateTargetDbaObject,
+    /// Objects that name a CREATE target although it does not exist yet.
+    CreateTargetReferences,
     /// AUTHID of one exact standalone routine or package member.
     ClosureRoutineAuthid,
     /// Compiler settings, including conditional compilation flags.
@@ -697,6 +699,28 @@ pub enum CatalogQueryId {
     EditionConnectionState,
     /// Complete matching parent, child and sibling rows, including inaccessible editions.
     EditionBranchState,
+    /// Effective object visible in this session's edition, including inherited objects.
+    EditionStageEffectiveObject,
+    /// Actual instance of a single object in a named edition.
+    EditionStageActualObject,
+    /// Version-specific compiler settings for one editioned object.
+    EditionStageCompilerSettings,
+    /// Exact AUTHID of a stored routine, package or object type.
+    EditionStageAuthid,
+    /// Full text and defining properties for one staged view.
+    EditionStageView,
+    /// Ordered view columns and their physical types.
+    EditionStageViewColumns,
+    /// CHECK OPTION and READ ONLY constraints on one view.
+    EditionStageViewConstraints,
+    /// Type dependents, including a table reached through another SQL type.
+    EditionStageTypeDependents,
+    /// What one staged trigger fires on, and whether it crosses editions.
+    EditionStageTrigger,
+    /// Audit identifier of the session about to run an edition operation.
+    EditionOperationSession,
+    /// Sessions still carrying one audit identifier, next to the observer itself.
+    EditionSessionPresence,
     /// Oracle server version used to label version-scoped catalog evidence.
     EditionsProbeServerVersion,
     /// Columns exposed for the supported EBR evidence views in this session.
@@ -855,7 +879,7 @@ pub enum ReadQueryProvenance {
 
 impl CatalogQueryId {
     /// Every query ID, used by exhaustive contract tests.
-    pub const ALL: [Self; 217] = [
+    pub const ALL: [Self; 229] = [
         Self::SessionContext,
         Self::SessionRoles,
         Self::PolicyObservationSessionContext,
@@ -969,6 +993,17 @@ impl CatalogQueryId {
         Self::StagingCurrentEdition,
         Self::EditionConnectionState,
         Self::EditionBranchState,
+        Self::EditionStageEffectiveObject,
+        Self::EditionStageActualObject,
+        Self::EditionStageCompilerSettings,
+        Self::EditionStageAuthid,
+        Self::EditionStageView,
+        Self::EditionStageViewColumns,
+        Self::EditionStageViewConstraints,
+        Self::EditionStageTypeDependents,
+        Self::EditionStageTrigger,
+        Self::EditionOperationSession,
+        Self::EditionSessionPresence,
         Self::EditionsProbeServerVersion,
         Self::EditionsCatalogColumns,
         Self::EditionsEnabledOwnerSelf,
@@ -1050,6 +1085,7 @@ impl CatalogQueryId {
         Self::ClosureMemberObject,
         Self::CreateTargetUserObject,
         Self::CreateTargetDbaObject,
+        Self::CreateTargetReferences,
         Self::ClosureRoutineAuthid,
         Self::ClosureCompilerSettings,
         Self::ClosureDependencies,
@@ -1736,7 +1772,10 @@ impl CatalogQueryId {
                 Diagnostic,
             ),
             Self::ImpactVAccessForObject => (
-                "SELECT sid, owner, object, type FROM SYS.v_$access WHERE owner = :1 AND object = :2 AND ROWNUM <= :3",
+                // A pluggable database has no statistics on the fixed tables
+                // behind this view. Without sampling, Oracle joins them by a
+                // Cartesian product and needs 20 to 50 seconds.
+                "SELECT /*+ DYNAMIC_SAMPLING(4) */ sid, owner, object, type FROM SYS.v_$access WHERE owner = :1 AND object = :2 AND ROWNUM <= :3",
                 TTI,
                 "observe sessions currently accessing one exact target object",
                 DictionaryMetadata,
@@ -2272,6 +2311,108 @@ impl CatalogQueryId {
                    AND ROWNUM <= 2",
                 EMPTY,
                 "identify the exact PDB and distinguish database, service, session and current editions",
+                InternalProof,
+                ReadPurity,
+            ),
+            Self::EditionStageEffectiveObject => (
+                "SELECT owner, object_name, object_type, object_id, edition_name, editionable, status \
+                   FROM SYS.dba_objects WHERE owner = :1 AND object_name = :2 AND object_type = :3 \
+                    AND subobject_name IS NULL AND ROWNUM <= 2",
+                TTT,
+                "read the authoritative effective edition object or establish its absence",
+                InternalProof,
+                ReadPurity,
+            ),
+            Self::EditionStageActualObject => (
+                "SELECT owner, object_name, object_type, object_id, edition_name, editionable, status \
+                   FROM SYS.dba_objects_ae WHERE owner = :1 AND object_name = :2 AND object_type = :3 \
+                    AND edition_name = :4 AND subobject_name IS NULL AND ROWNUM <= 2",
+                BindSchema(&[Text, Text, Text, Text]),
+                "read the exact actual object in the child edition",
+                InternalProof,
+                ReadPurity,
+            ),
+            Self::EditionStageCompilerSettings => (
+                "SELECT s.* FROM SYS.all_plsql_object_settings s \
+                  WHERE s.owner = :1 AND s.name = :2 AND s.type = :3 AND ROWNUM <= 2",
+                TTT,
+                "read all compiler setting columns exposed by this database version",
+                InternalProof,
+                ReadPurity,
+            ),
+            Self::EditionStageAuthid => (
+                "SELECT DISTINCT authid FROM SYS.all_procedures \
+                  WHERE owner = :1 AND object_name = :2 AND object_type = :3",
+                TTT,
+                "read AUTHID including the declaration governing a package or type body",
+                InternalProof,
+                ReadPurity,
+            ),
+            Self::EditionStageView => (
+                "SELECT text, text_length, editioning_view, read_only, bequeath, default_collation \
+                   FROM SYS.dba_views WHERE owner = :1 AND view_name = :2 AND ROWNUM <= 2",
+                TT,
+                "read complete view source and editioning properties",
+                InternalProof,
+                ReadPurity,
+            ),
+            Self::EditionStageViewColumns => (
+                "SELECT * FROM (SELECT internal_column_id, column_id, column_name, data_type, data_type_owner, \
+                    data_length, data_precision, data_scale, char_length, char_used, character_set_name, \
+                    nullable, collation, hidden_column, virtual_column FROM SYS.dba_tab_cols \
+                   WHERE owner = :1 AND table_name = :2 ORDER BY internal_column_id) WHERE ROWNUM <= :3",
+                TTI,
+                "read bounded ordered view column types and properties",
+                InternalProof,
+                ReadPurity,
+            ),
+            Self::EditionStageViewConstraints => (
+                "SELECT constraint_type, status, validated, deferrable, deferred, rely \
+                   FROM SYS.dba_constraints WHERE owner = :1 AND table_name = :2 AND constraint_type IN ('V','O') \
+                  ORDER BY constraint_type, status, validated, deferrable, deferred, rely",
+                TT,
+                "read the view CHECK OPTION and READ ONLY semantics",
+                InternalProof,
+                ReadPurity,
+            ),
+            Self::EditionStageTypeDependents => (
+                "SELECT * FROM (SELECT d.owner, d.name, d.type, LEVEL AS dependency_depth, \
+                          CONNECT_BY_ISCYCLE AS is_cycle FROM \
+                          (SELECT owner, name, type, referenced_owner, referenced_name, referenced_type \
+                             FROM SYS.dba_dependencies WHERE type IN ('TYPE','TABLE') AND referenced_link_name IS NULL) d \
+                    START WITH d.referenced_owner = :1 AND d.referenced_name = :2 AND d.referenced_type = 'TYPE' \
+                    CONNECT BY NOCYCLE PRIOR d.owner = d.referenced_owner AND PRIOR d.name = d.referenced_name \
+                          AND PRIOR d.type = d.referenced_type AND LEVEL <= 17) WHERE ROWNUM <= :3",
+                TTI,
+                "prove no table depends directly or through another object type within the bounded census",
+                InternalProof,
+                ReadPurity,
+            ),
+            Self::EditionStageTrigger => (
+                "SELECT RTRIM(base_object_type) AS base_object_type, RTRIM(crossedition) AS crossedition \
+                   FROM SYS.dba_triggers WHERE owner = :1 AND trigger_name = :2 AND ROWNUM <= 2",
+                TT,
+                "prove that a staged trigger stays on one object in one edition",
+                InternalProof,
+                ReadPurity,
+            ),
+            Self::EditionOperationSession => (
+                "SELECT SYS_CONTEXT('USERENV','SESSIONID') AS audsid, \
+                    SYS_CONTEXT('USERENV','INSTANCE') AS instance FROM SYS.dual",
+                EMPTY,
+                "name the session that will run a journaled edition operation",
+                SessionContext,
+                ReadPurity,
+            ),
+            Self::EditionSessionPresence => (
+                "SELECT TO_CHAR(s.inst_id) AS instance, \
+                    MAX(CASE WHEN s.audsid = TO_NUMBER(:1) THEN 'Y' ELSE 'N' END) AS recorded, \
+                    MAX(CASE WHEN s.audsid = TO_NUMBER(SYS_CONTEXT('USERENV','SESSIONID')) \
+                             THEN 'Y' ELSE 'N' END) AS observer, \
+                    MAX(SYS_CONTEXT('USERENV','SESSIONID')) AS own_audsid \
+                   FROM SYS.gv_$session s GROUP BY s.inst_id",
+                T,
+                "prove that the session of an earlier edition operation has ended",
                 InternalProof,
                 ReadPurity,
             ),
@@ -3014,6 +3155,19 @@ order by owner, name, referenced_owner, referenced_name"#
                    FROM SYS.user_objects WHERE object_name = :1 AND object_type = :2 AND ROWNUM <= 2",
                 TT,
                 "prove exact CREATE target presence or absence in the session user's schema",
+                DictionaryMetadata,
+                Diagnostic,
+            ),
+            Self::CreateTargetReferences => (
+                // A use through a public synonym is recorded under PUBLIC. In
+                // the schema of the new object, the new name comes first.
+                "SELECT owner, name, type FROM (SELECT DISTINCT owner, name, type FROM SYS.dba_dependencies \
+                   WHERE (referenced_owner = :1 AND referenced_name = :2 AND referenced_link_name IS NULL) \
+                      OR (referenced_owner = 'PUBLIC' AND referenced_type = 'SYNONYM' \
+                          AND referenced_name = :3 AND owner = :4) \
+                   ORDER BY owner, name, type) WHERE ROWNUM <= :5",
+                BindSchema(&[Text, Text, Text, Text, Integer]),
+                "list the direct users of a name that a new object would invalidate",
                 DictionaryMetadata,
                 Diagnostic,
             ),
@@ -4075,7 +4229,7 @@ mod impact_lock_query_tests {
             ),
             (
                 CatalogQueryId::ImpactVAccessForObject,
-                "SELECT sid, owner, object, type FROM SYS.v_$access WHERE owner = :1 AND object = :2 AND ROWNUM <= :3",
+                "SELECT /*+ DYNAMIC_SAMPLING(4) */ sid, owner, object, type FROM SYS.v_$access WHERE owner = :1 AND object = :2 AND ROWNUM <= :3",
                 "observe sessions currently accessing one exact target object",
             ),
         ] {

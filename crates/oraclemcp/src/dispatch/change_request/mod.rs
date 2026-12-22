@@ -1,5 +1,10 @@
 //! Agent edition requests on the opted-in, generation-bound profile.
 pub mod ddl_closure;
+mod reconcile;
+mod source;
+mod stage;
+pub use stage::StageOptions;
+pub(super) use stage::StagingAccess;
 
 use super::*;
 use oraclemcp_config::ConnectionProfile;
@@ -11,7 +16,10 @@ use oraclemcp_core::{
         EditionStateObservation, EditionStateProbe, EditionStateSnapshot, PriorExecutionEvidence,
     },
 };
-use oraclemcp_db::{EditionConnectionState, read_edition_branch, read_edition_connection_state};
+use oraclemcp_db::{
+    EditionConnectionState, EditionSession, read_edition_branch, read_edition_connection_state,
+    read_edition_operation_session,
+};
 use oraclemcp_guard::GrantMaterial;
 
 const TOOL: &str = "oracle_change_request";
@@ -36,6 +44,12 @@ pub(super) enum Request {
     Open {
         base_edition: String,
         child_edition: String,
+        confirm: Option<String>,
+    },
+    Stage {
+        #[serde(deserialize_with = "request_id")]
+        change_request_id: oraclemcp_core::StoreId,
+        source_code: String,
         confirm: Option<String>,
     },
     Status {
@@ -65,12 +79,12 @@ fn changed_destination() -> ErrorEnvelope {
     .into_envelope()
 }
 
-async fn preflight_destination(
+fn authenticated_material(
     ctx: &DbToolCtx<'_>,
     action: &str,
     confirm: Option<&str>,
-) -> Result<[u8; 32], ErrorEnvelope> {
-    let approved = confirm
+) -> Result<Option<GrantMaterial>, ErrorEnvelope> {
+    confirm
         .map(|token| {
             let level = OperatingLevel::Ddl;
             let reference =
@@ -92,7 +106,13 @@ async fn preflight_destination(
                 .map_err(|e| confirmation_grant_error(e, TOOL, "preview the change request again"))
         })
         .transpose()
-        .map_err(|error| error.with_statement_outcome(StatementOutcome::NotStarted))?;
+        .map_err(|error| error.with_statement_outcome(StatementOutcome::NotStarted))
+}
+
+async fn preflight_destination(
+    ctx: &DbToolCtx<'_>,
+    approved: Option<&GrantMaterial>,
+) -> Result<[u8; 32], ErrorEnvelope> {
     let identity = impact_grants::read_execution_identity(ctx.cx, ctx.conn).await?;
     if approved.is_some_and(|grant| !grant.matches_execution_identity(identity)) {
         return Err(changed_destination());
@@ -128,6 +148,67 @@ fn catalog_error(error: DbError) -> ErrorEnvelope {
         return error.into_envelope();
     }
     unavailable(error)
+}
+
+fn journal_error(error: EditionJournalError) -> ErrorEnvelope {
+    if matches!(error, EditionJournalError::ReconciliationRequired) {
+        return reconcile::blocked("its result is unknown");
+    }
+    unavailable(error)
+}
+
+/// The confirmation an agent receives covers the ordinary DDL and the edition
+/// request around it, so the profile's impact policy applies to both.
+fn approve<'a>(
+    require_impact: bool,
+    material: &'a GrantMaterial,
+    impact: &'a oraclemcp_guard::ImpactV1,
+) -> Result<DecisiveApproval<'a>, ErrorEnvelope> {
+    DecisiveApproval::check_fields(material, &impact.binding, OPEN_FIELDS)?
+        .with_advisory(require_impact, impact)
+}
+
+/// Tell the caller the same outcome that the journal records.
+fn failed_as(
+    error: ErrorEnvelope,
+    outcome: StatementOutcome,
+) -> (Result<Value, ErrorEnvelope>, StatementOutcome) {
+    (Err(error.with_statement_outcome(outcome)), outcome)
+}
+
+/// Every path that sent a statement names its outcome, so an error without
+/// one comes from before that.
+fn name_outcome(error: ErrorEnvelope) -> ErrorEnvelope {
+    let outcome = error
+        .statement_outcome
+        .unwrap_or(StatementOutcome::NotStarted);
+    error.with_statement_outcome(outcome)
+}
+
+fn disclose_coverage(mut preview: Value, approval: &DecisiveApproval<'_>) -> Value {
+    if let Some(coverage) = &approval.strict_impact {
+        preview["strict_impact"] = json!(coverage);
+    }
+    preview
+}
+
+fn record_open(
+    store: &ChangeProposalStore,
+    profile: &ConnectionProfile,
+    intent: &EditionOperationIntent,
+    lane: &EditionConnectionState,
+) -> Result<oraclemcp_core::change_proposal::EditionProposalView, ErrorEnvelope> {
+    let after = &intent.expected_postcondition;
+    let request = EditionProposalCreateRequest {
+        profile: profile.name.clone(),
+        base_edition: format!("\"{}\"", after.parent_edition),
+        child_edition: format!("\"{}\"", after.child_edition),
+        objects: Vec::new(),
+        coordination_scope: after.database.coordination_scope(),
+    };
+    store
+        .finish_edition_open(request, profile, intent, lane.clone())
+        .map_err(store_error)
 }
 
 fn store_error(error: ChangeProposalError) -> ErrorEnvelope {
@@ -181,6 +262,7 @@ pub(super) async fn handle(
     ctx: DbToolCtx<'_>,
     lease: Option<&ProfileGenerationLease>,
     owner: Option<&oraclemcp_core::ServiceOwner>,
+    staging: Option<&StagingAccess>,
     args: Value,
 ) -> Result<Value, ErrorEnvelope> {
     let request = parse_args::<Request>(TOOL, args)?;
@@ -189,7 +271,7 @@ pub(super) async fn handle(
         .config()
         .and_then(|cfg| cfg.profile(lease.profile()))
         .ok_or_else(|| refused(ReasonCategory::EditionCrNotEnabled))?;
-    if matches!(request, Request::Open { .. }) {
+    if matches!(request, Request::Open { .. } | Request::Stage { .. }) {
         check_open_profile(profile, ctx.session)?;
     }
     if !lease.edition_change_requests_enabled() {
@@ -206,8 +288,29 @@ pub(super) async fn handle(
                 return Err(store_error(ChangeProposalError::UnknownEditionProposal));
             }
             Ok(
-                json!({"change_request_id": proposal.proposal_id, "request": proposal.view(), "opened_on": proposal.opened_on}),
+                json!({"change_request_id": proposal.proposal_id, "request": proposal.view(), "opened_on": proposal.opened_on,
+                       "staged_objects":proposal.staged_objects,
+                       "changed_objects":proposal.staged_objects.iter().filter(|o|o.changed()).collect::<Vec<_>>()}),
             )
+        }
+        Request::Stage {
+            change_request_id,
+            source_code,
+            confirm,
+        } => {
+            let staging = staging.ok_or_else(|| refused(ReasonCategory::StagingLaneUnavailable))?;
+            Box::pin(staging.stage(
+                ctx,
+                lease,
+                profile,
+                owner,
+                &store,
+                change_request_id.as_str(),
+                &source_code,
+                confirm.as_deref(),
+            ))
+            .await
+            .map_err(name_outcome)
         }
         Request::Open {
             base_edition,
@@ -227,6 +330,7 @@ pub(super) async fn handle(
                 confirm.as_deref(),
             ))
             .await
+            .map_err(name_outcome)
         }
     }
 }
@@ -305,6 +409,7 @@ fn commitment<T: serde::Serialize>(value: &T) -> Result<FieldStatus<[u8; 32]>, E
 struct LifecycleProbe {
     lane: EditionConnectionState,
     snapshot: EditionStateSnapshot,
+    prior_execution: PriorExecutionEvidence,
 }
 
 impl LifecycleProbe {
@@ -321,7 +426,11 @@ impl LifecycleProbe {
         if sibling.is_some() {
             return Err(refused(ReasonCategory::EditionCrConflict));
         }
-        Ok(Self { lane, snapshot })
+        Ok(Self {
+            lane,
+            snapshot,
+            prior_execution: PriorExecutionEvidence::MayStillBeExecuting,
+        })
     }
 }
 
@@ -331,10 +440,13 @@ impl EditionStateProbe for LifecycleProbe {
         intent: &EditionOperationIntent,
     ) -> Result<EditionStateObservation, EditionJournalError> {
         let expected = &intent.expected_postcondition;
-        if !matches!(
+        // Once the edition is gone, so is every object staged in it.
+        let whole_edition = matches!(
             intent.kind,
             EditionOperationKind::Open | EditionOperationKind::Retire
-        ) || !expected.object_hashes.is_empty()
+        ) && expected.object_hashes.is_empty()
+            || intent.kind == EditionOperationKind::Stage && !self.snapshot.child_exists;
+        if !whole_edition
             || expected.database != self.snapshot.database
             || expected.parent_edition != self.snapshot.parent_edition
             || expected.child_edition != self.snapshot.child_edition
@@ -345,7 +457,7 @@ impl EditionStateProbe for LifecycleProbe {
         }
         Ok(EditionStateObservation {
             snapshot: self.snapshot.clone(),
-            prior_execution: PriorExecutionEvidence::MayStillBeExecuting,
+            prior_execution: self.prior_execution,
         })
     }
 }
@@ -400,10 +512,23 @@ async fn open(
 ) -> Result<Value, ErrorEnvelope> {
     let (parent, child, sql) = lifecycle_names(base, child)?;
     let action = format!("oracle_change_request/open/{sql}");
-    let destination = preflight_destination(&ctx, &action, confirm).await?;
+    let approved = authenticated_material(&ctx, &action, confirm)?;
+    let destination = preflight_destination(&ctx, approved.as_ref()).await?;
     let lane = read_edition_connection_state(ctx.cx, ctx.conn)
         .await
         .map_err(catalog_error)?;
+    let settled =
+        reconcile::settle_opens(ctx.cx, ctx.conn, ctx.audit, &lane, profile, store, journal)
+            .await?;
+    if let Some(request) = settled
+        .into_iter()
+        .find(|r| r.child_edition == child && r.parent_edition == parent)
+    {
+        return Ok(json!({
+            "action": "open", "applied": true, "status": "open", "reconciled": true,
+            "change_request_id": request.proposal_id, "request": request, "opened_on": lane,
+        }));
+    }
     if lane.database_default != parent {
         return Err(refused(ReasonCategory::DefaultNotBase));
     }
@@ -493,8 +618,9 @@ async fn open(
     trigger.bind_into(binding);
     let binding = &impact.binding;
     let material = GrantMaterial::new(&action, binding).map_err(unavailable)?;
-    let approval = DecisiveApproval::check_fields(&material, binding, OPEN_FIELDS)?.with_advisory(
+    let approval = approve(
         ctx.profile_classifier.preview_policy().require_impact,
+        &material,
         &impact,
     )?;
     let Some(confirm) = confirm else {
@@ -505,12 +631,9 @@ async fn open(
             &approval,
             OperatingLevel::Ddl,
         );
-        let mut response = json!({"action":"open","status":"preview","base_edition":parent,"child_edition":child,
+        let response = json!({"action":"open","status":"preview","base_edition":parent,"child_edition":child,
             "database":before.database,"editions":lane,"service_initial_edition":lane.service_initial_edition(),"impact":impact,"confirm":token});
-        if let Some(coverage) = &approval.strict_impact {
-            response["strict_impact"] = json!(coverage);
-        }
-        return Ok(response);
+        return Ok(disclose_coverage(response, &approval));
     };
     consume_confirmation_grant(ConfirmationGrantRequest {
         approval: &approval,
@@ -542,8 +665,13 @@ async fn open(
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(unavailable)?
             .as_secs(),
+        profile: profile.name.clone(),
+        session: read_edition_operation_session(ctx.cx, ctx.conn)
+            .await
+            .map_err(catalog_error)?,
+        staged_object: None,
     };
-    let prepared = journal.prepare(intent.clone()).map_err(unavailable)?;
+    let prepared = journal.prepare(intent.clone()).map_err(journal_error)?;
     execute.confirm = Some(sql_token.to_owned());
     let (result, _) = journal
         .execute(prepared, || async {
@@ -572,13 +700,23 @@ async fn open(
             .await;
 
             if let Err(error) = ready {
-                return (Err(error), StatementOutcome::NotStarted);
+                return failed_as(error, StatementOutcome::NotStarted);
             }
             if let Err(error) = Box::pin(execute_sql(inner, TOOL, execute)).await {
-                let outcome = error
-                    .statement_outcome
-                    .unwrap_or(StatementOutcome::DdlOutcomeUnknown);
-                return (Err(error), outcome);
+                let unchanged = async {
+                    let probe = LifecycleProbe::read(ctx.cx, ctx.conn, &parent, &child).await?;
+                    Ok(probe.lane == lane && probe.snapshot == before)
+                };
+                let (error, outcome) = reconcile::settle_error(
+                    ctx.cx,
+                    ctx.conn,
+                    ctx.quarantine,
+                    error,
+                    intent.session.as_ref(),
+                    unchanged,
+                )
+                .await;
+                return failed_as(error, outcome);
             }
 
             let finalized = async {
@@ -590,16 +728,7 @@ async fn open(
                         "the acknowledged CREATE has a different catalog postcondition",
                     ));
                 }
-                let request = EditionProposalCreateRequest {
-                    profile: profile.name.clone(),
-                    base_edition: format!("\"{parent}\""),
-                    child_edition: format!("\"{child}\""),
-                    objects: Vec::new(),
-                    coordination_scope: after.database.coordination_scope(),
-                };
-                let created = store
-                    .finish_edition_open(request, profile, &intent, lane.clone())
-                    .map_err(store_error)?;
+                let created = record_open(store, profile, &intent, &lane)?;
                 Ok(json!({
                     "action": "open", "applied": true, "status": "open",
                     "change_request_id": created.proposal_id, "request": created, "opened_on": lane,
@@ -608,10 +737,7 @@ async fn open(
             .await;
             match finalized {
                 Ok(value) => (Ok(value), StatementOutcome::Committed),
-                Err(error) => (
-                    Err(error.with_statement_outcome(StatementOutcome::DdlOutcomeUnknown)),
-                    StatementOutcome::DdlOutcomeUnknown,
-                ),
+                Err(error) => failed_as(error, StatementOutcome::DdlOutcomeUnknown),
             }
         })
         .await

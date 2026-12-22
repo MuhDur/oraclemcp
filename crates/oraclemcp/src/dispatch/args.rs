@@ -1496,7 +1496,7 @@ mod strict_contract_tests {
             "oracle_create_or_replace" => fields!(CreateOrReplaceArgs),
             "oracle_change_request" => {
                 let mut fields = vec!["action".to_owned()];
-                for action in ["open", "status"] {
+                for action in ["open", "stage", "status"] {
                     fields.extend(
                         serde_fields_with::<crate::dispatch::change_request::Request>(
                             json!({"action":action,"__bogus__":1}),
@@ -1570,17 +1570,20 @@ mod strict_contract_tests {
     // the real root property types and derive each action's fields and required
     // arguments from its published condition.
     fn contract_cases(schema: &Value) -> Vec<Value> {
-        let Some(condition) = schema.get("if") else {
+        if schema.get("if").is_none() {
             return vec![schema.clone()];
-        };
-        let expected = &condition["properties"]["action"]["const"];
-        assert!(expected.is_string());
+        }
         schema["properties"]["action"]["enum"]
             .as_array()
             .expect("action discriminants")
             .iter()
             .map(|action| {
-                let branch = &schema[if action == expected { "then" } else { "else" }];
+                let mut branch = schema;
+                while let Some(condition) = branch.get("if") {
+                    let expected = &condition["properties"]["action"]["const"];
+                    assert!(expected.is_string());
+                    branch = &branch[if action == expected { "then" } else { "else" }];
+                }
                 let mut case = schema.clone();
                 case["properties"]["action"]["enum"] = json!([action]);
                 let fields = case["properties"].as_object_mut().unwrap();

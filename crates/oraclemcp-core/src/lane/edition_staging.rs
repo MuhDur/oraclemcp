@@ -1,7 +1,15 @@
 //! Single-call child-edition connections. No ordinary connection is accepted,
 //! lent, switched, pooled, or used as a fallback by this owner.
 
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use asupersync::Cx;
 use oraclemcp_config::ConnectionProfile;
@@ -37,11 +45,19 @@ pub enum LanePurpose {
 /// Only the staging owner constructs this capability, after authentication.
 pub struct EditionStagingContext {
     purpose: LanePurpose,
+    retained: AtomicBool,
 }
 
 impl EditionStagingContext {
     pub fn purpose(&self) -> &LanePurpose {
         &self.purpose
+    }
+
+    /// Keep this session and its capacity in quarantine after the callback,
+    /// whatever it returns. An error envelope no longer says that a catalog
+    /// read lost the connection, so the callback has to report that here.
+    pub fn retain_in_quarantine(&self) {
+        self.retained.store(true, Ordering::Release);
     }
 
     pub fn child_edition(&self) -> &str {
@@ -189,11 +205,7 @@ impl EditionStagingLanes {
         operation: F,
     ) -> Result<T, ErrorEnvelope>
     where
-        F: for<'a> FnOnce(
-            &'a Cx,
-            &'a EditionStagingContext,
-            &'a dyn OracleConnection,
-        ) -> Pin<Box<dyn Future<Output = Result<T, DbError>> + 'a>>,
+        F: AsyncFnOnce(&Cx, &EditionStagingContext, &dyn OracleConnection) -> Result<T, DbError>,
     {
         self.run_with_connector(
             cx,
@@ -218,11 +230,7 @@ impl EditionStagingLanes {
         ) -> Pin<
             Box<dyn Future<Output = Result<Box<dyn OracleConnection>, DbError>> + 'a>,
         >,
-        F: for<'a> FnOnce(
-            &'a Cx,
-            &'a EditionStagingContext,
-            &'a dyn OracleConnection,
-        ) -> Pin<Box<dyn Future<Output = Result<T, DbError>> + 'a>>,
+        F: AsyncFnOnce(&Cx, &EditionStagingContext, &dyn OracleConnection) -> Result<T, DbError>,
     {
         let derived = derived_staging_profile(request.profile, request.child_edition)?;
         let child = derived
@@ -275,11 +283,18 @@ impl EditionStagingLanes {
                 child_edition: child,
                 purpose: request.purpose,
             },
+            retained: AtomicBool::new(false),
         };
         let result = operation(cx, &context, connection).await;
-        if result
-            .as_ref()
-            .is_err_and(DbError::is_uncertain_session_state)
+        if context.retained.load(Ordering::Acquire)
+            || result.as_ref().is_err_and(|error| {
+                error.is_uncertain_session_state()
+                    || matches!(error, DbError::Refused(envelope)
+                        if matches!(envelope.statement_outcome,
+                            Some(oraclemcp_error::StatementOutcome::DdlOutcomeUnknown |
+                                 oraclemcp_error::StatementOutcome::CommitUnknown |
+                                 oraclemcp_error::StatementOutcome::ProtocolUnsynchronized)))
+            })
         {
             return result.map_err(DbError::into_envelope);
         }
@@ -318,10 +333,7 @@ mod tests {
     use super::*;
     use crate::lane::block_on_lane_bridge;
     use oraclemcp_db::{OracleBackend, OracleBind, OracleCell, OracleConnectionInfo, OracleRow};
-    use std::{
-        sync::atomic::{AtomicBool, Ordering},
-        task::{Context, Poll, Waker},
-    };
+    use std::task::{Context, Poll, Waker};
 
     struct MockConnection {
         edition: String,
@@ -468,10 +480,7 @@ mod tests {
                     &cx,
                     request(&p, &options),
                     |_, _| panic!("must refuse before opening"),
-                    |_, _, _| {
-                        Box::pin(async { forbidden_operation() })
-                            as Pin<Box<dyn Future<Output = Result<(), DbError>>>>
-                    },
+                    async |_, _, _| forbidden_operation(),
                 )
                 .await;
             assert_reason(&result.unwrap_err());
@@ -492,16 +501,89 @@ mod tests {
                     &cx,
                     request(&p, &options),
                     connector(closed.clone(), "WRONG_EDITION"),
-                    |_, _, _| {
-                        Box::pin(async { forbidden_operation() })
-                            as Pin<Box<dyn Future<Output = Result<(), DbError>>>>
-                    },
+                    async |_, _, _| forbidden_operation(),
                 )
                 .await;
             assert_reason(&result.unwrap_err());
             assert!(closed.load(Ordering::SeqCst));
             assert_eq!(lanes.quarantined_connections(), 0);
             assert_eq!(budget.available_global(), 1);
+        });
+    }
+    /// A read inside the callback fails before any DDL. Its envelope names no
+    /// statement outcome, but the session is as unusable as after a lost DDL.
+    #[test]
+    fn staging_uncertain_read_keeps_the_session_and_its_capacity() {
+        let timeout = DbError::CallTimeout {
+            operation: "query".into(),
+            retry_action: oraclemcp_error::OracleRetryAction::ReconnectThenRetry,
+        };
+        for error in [
+            DbError::ConnectionLost("read lost".into()),
+            DbError::Cancelled("read cancelled".into()),
+            timeout,
+            DbError::ServerQuery("ORA-00942: table or view does not exist".into()),
+        ] {
+            block_on_lane_bridge(async {
+                let cx = Cx::for_testing();
+                let p = profile();
+                let options = OracleConnectOptions::default();
+                let closed = Arc::new(AtomicBool::new(false));
+                let budget = Arc::new(AdmissionController::new(1, 1));
+                let lanes = EditionStagingLanes::new(budget.clone());
+                let uncertain = error.is_uncertain_session_state();
+                let label = format!("{error:?}");
+                let result = lanes
+                    .run_with_connector(
+                        &cx,
+                        request(&p, &options),
+                        connector(closed.clone(), "TEST_CHILD"),
+                        async |_, context, _| {
+                            if uncertain {
+                                context.retain_in_quarantine();
+                            }
+                            Err::<(), _>(DbError::Refused(Box::new(error.into_envelope())))
+                        },
+                    )
+                    .await;
+                assert!(result.is_err(), "{label}");
+                assert_eq!(closed.load(Ordering::SeqCst), !uncertain, "{label}");
+                assert_eq!(
+                    lanes.quarantined_connections(),
+                    usize::from(uncertain),
+                    "{label}"
+                );
+                assert_eq!(
+                    budget.available_global(),
+                    usize::from(!uncertain),
+                    "{label}"
+                );
+            });
+        }
+    }
+    /// Lost diagnostics after a committed statement do not undo its result.
+    #[test]
+    fn staging_completed_result_survives_a_session_kept_in_quarantine() {
+        block_on_lane_bridge(async {
+            let cx = Cx::for_testing();
+            let p = profile();
+            let options = OracleConnectOptions::default();
+            let closed = Arc::new(AtomicBool::new(false));
+            let lanes = EditionStagingLanes::new(Arc::new(AdmissionController::new(1, 1)));
+            let result = lanes
+                .run_with_connector(
+                    &cx,
+                    request(&p, &options),
+                    connector(closed.clone(), "TEST_CHILD"),
+                    async |_, context, _| {
+                        context.retain_in_quarantine();
+                        Ok(7)
+                    },
+                )
+                .await;
+            assert_eq!(result.unwrap(), 7);
+            assert!(!closed.load(Ordering::SeqCst));
+            assert_eq!(lanes.quarantined_connections(), 1);
         });
     }
     #[test]
@@ -527,7 +609,7 @@ mod tests {
                             }) as Box<dyn OracleConnection>)
                         })
                     },
-                    |_, _, _| Box::pin(async { Ok(7) }),
+                    async |_, _, _| Ok(7),
                 )
                 .await
                 .unwrap();
@@ -556,19 +638,17 @@ mod tests {
                         &cx,
                         request(&p, &options),
                         connector(closed.clone(), "TEST_CHILD"),
-                        |cx, context, conn| {
-                            Box::pin(async move {
-                                assert_eq!(context.child_edition(), "TEST_CHILD");
-                                let rows = run_catalog_query(
-                                    cx,
-                                    conn,
-                                    CatalogQueryId::StagingCurrentEdition,
-                                    &[],
-                                )
-                                .await?;
-                                assert_eq!(rows[0].text("EDITION_NAME"), Some("TEST_CHILD"));
-                                Ok(())
-                            })
+                        async |cx, context, conn| {
+                            assert_eq!(context.child_edition(), "TEST_CHILD");
+                            let rows = run_catalog_query(
+                                cx,
+                                conn,
+                                CatalogQueryId::StagingCurrentEdition,
+                                &[],
+                            )
+                            .await?;
+                            assert_eq!(rows[0].text("EDITION_NAME"), Some("TEST_CHILD"));
+                            Ok(())
                         },
                     )
                     .await
@@ -591,7 +671,7 @@ mod tests {
                 &cx,
                 request(&p, &options),
                 |_, _| Box::pin(std::future::pending()),
-                |_, _, _| Box::pin(async { forbidden_operation() }),
+                async |_, _, _| forbidden_operation(),
             ));
             let waker = Waker::noop();
             let mut task = Context::from_waker(waker);
@@ -616,12 +696,8 @@ mod tests {
                     &cx,
                     request(&p, &options),
                     connector(closed.clone(), "TEST_CHILD"),
-                    |_, _, _| {
-                        Box::pin(async {
-                            Err::<(), _>(DbError::ConnectionLost(
-                                "protocol stream abandoned".into(),
-                            ))
-                        })
+                    async |_, _, _| {
+                        Err::<(), _>(DbError::ConnectionLost("protocol stream abandoned".into()))
                     },
                 )
                 .await;
@@ -648,6 +724,44 @@ mod tests {
         });
     }
     #[test]
+    fn stage_envelope_with_unobserved_ddl_keeps_capacity_charged() {
+        block_on_lane_bridge(async {
+            let cx = Cx::for_testing();
+            let p = profile();
+            let options = OracleConnectOptions::default();
+            let budget = Arc::new(AdmissionController::new(1, 1));
+            let lanes = EditionStagingLanes::new(budget.clone());
+            let closed = Arc::new(AtomicBool::new(false));
+            let source = String::from("staging acknowledgement lost");
+            let err = lanes
+                .run_with_connector(
+                    &cx,
+                    request(&p, &options),
+                    connector(closed.clone(), "TEST_CHILD"),
+                    async |_, context, _| {
+                        assert_eq!(context.child_edition(), "TEST_CHILD");
+                        Err::<(), _>(DbError::Refused(Box::new(
+                            ErrorEnvelope::new(ErrorClass::Internal, source.as_str())
+                                .with_statement_outcome(
+                                    oraclemcp_error::StatementOutcome::DdlOutcomeUnknown,
+                                ),
+                        )))
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.message, source);
+            assert_eq!(
+                err.statement_outcome,
+                Some(oraclemcp_error::StatementOutcome::DdlOutcomeUnknown)
+            );
+            assert_eq!(budget.available_global(), 0);
+            assert_eq!(lanes.quarantined_connections(), 1);
+            assert!(!closed.load(Ordering::SeqCst));
+        });
+    }
+
+    #[test]
     fn staging_lane_quarantined_on_cancel_and_keeps_budget_after_manager_drop() {
         block_on_lane_bridge(async {
             let cx = Cx::for_testing();
@@ -662,11 +776,9 @@ mod tests {
                 &cx,
                 request(&p, &options),
                 connector(closed.clone(), "TEST_CHILD"),
-                move |_, _, _| {
-                    Box::pin(async move {
-                        signal.store(true, Ordering::SeqCst);
-                        std::future::pending::<Result<(), DbError>>().await
-                    })
+                async move |_, _, _| {
+                    signal.store(true, Ordering::SeqCst);
+                    std::future::pending::<Result<(), DbError>>().await
                 },
             ));
             let waker = Waker::noop();
@@ -817,13 +929,11 @@ mod live_tests {
                             let result = asupersync::time::timeout(
                                 cx.now(),
                                 Duration::from_millis(250),
-                                lanes.run(&cx, request, move |cx, _, conn| {
-                                    Box::pin(async move {
+                                lanes.run(&cx, request, async move |cx, _, conn| {
                                         signal.store(true, Ordering::SeqCst);
                                         conn.execute(cx, "BEGIN DBMS_SESSION.SLEEP(4); END;", &[])
                                             .await?;
                                         Ok(())
-                                    })
                                 }),
                             )
                             .await;
@@ -861,13 +971,10 @@ mod live_tests {
                                 subject: "live-stage",
                             };
                             let refused = lanes
-                                .run(&cx, again, |_, _, _| {
-                                    Box::pin(async {
+                                .run(&cx, again, async |_, _, _| {
                                         Err::<(), DbError>(DbError::Internal(
                                             "unexpected replacement staging call".into(),
                                         ))
-                                    })
-                                        as Pin<Box<dyn Future<Output = Result<(), DbError>>>>
                                 })
                                 .await;
                             check(
@@ -882,8 +989,7 @@ mod live_tests {
                         } else {
                             let expected = child.clone();
                             let observed = lanes
-                                .run(&cx, request, move |cx, context, conn| {
-                                    Box::pin(async move {
+                                .run(&cx, request, async move |cx, context, conn| {
                                         if context.child_edition() != expected {
                                             return Err(DbError::Internal(
                                                 "wrong context child".into(),
@@ -901,7 +1007,6 @@ mod live_tests {
                                             .and_then(|r| r.text("EDITION_NAME"))
                                             .unwrap_or_default()
                                             .to_owned())
-                                    })
                                 })
                                 .await
                                 .map_err(|e| format!("staging: {e:?}"))?;

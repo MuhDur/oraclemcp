@@ -1,6 +1,10 @@
 use super::*;
 
-fn profile(enabled: bool, protected: bool, max_level: OperatingLevel) -> ConnectionProfile {
+pub(super) fn profile(
+    enabled: bool,
+    protected: bool,
+    max_level: OperatingLevel,
+) -> ConnectionProfile {
     serde_json::from_value(
         json!({"name":"development","connect_string":"synthetic:1521/pdb",
         "edition_change_requests":enabled,"protected":protected,"max_level":max_level}),
@@ -147,5 +151,122 @@ fn change_request_open_requires_each_argument_to_be_one_edition_name() {
     assert_eq!(
         (parent.as_str(), child.as_str()),
         ("Base; Name", "CHILD_V2")
+    );
+}
+
+#[test]
+fn change_request_confirmation_follows_the_impact_policy_of_its_profile() {
+    let mut impact = oraclemcp_guard::ImpactV1 {
+        binding: crate::dispatch::tests::unit_approval_binding(
+            "action",
+            ImpactGenerations {
+                profile: 1,
+                lane: 1,
+            },
+        ),
+        ..Default::default()
+    };
+    impact.binding.decisive.db_identity = FieldStatus::Computed {
+        value: oraclemcp_guard::impact_binding::DbIdentity {
+            dbid: 1,
+            con_uid: 2,
+        },
+    };
+    impact.binding.decisive.statement_digest = FieldStatus::Computed {
+        value: ActionEnvelopeV1::statement_digest("action"),
+    };
+    for field in OPEN_FIELDS {
+        impact
+            .binding
+            .decisive
+            .action_fields
+            .entry(*field)
+            .or_insert(FieldStatus::Computed { value: [7; 32] });
+    }
+    impact.sast = FieldStatus::Computed {
+        value: json!({"findings":[]}),
+    };
+    let material = GrantMaterial::new("action", &impact.binding).unwrap();
+    let relaxed = approve(false, &material, &impact).unwrap();
+    assert_eq!(
+        disclose_coverage(json!({"confirm":"t"}), &relaxed),
+        json!({"confirm":"t"})
+    );
+    let strict = approve(true, &material, &impact).unwrap();
+    let preview = disclose_coverage(json!({"confirm":"t"}), &strict);
+    assert_eq!(preview["strict_impact"]["checked"], json!(["sast"]));
+    assert!(
+        preview["strict_impact"]["not_covered"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("locks"))
+    );
+
+    impact.locks = FieldStatus::Unavailable {
+        reason: oraclemcp_guard::UnavailableReason::NoPrivilege,
+    };
+    assert!(approve(false, &material, &impact).is_ok());
+    let error = approve(true, &material, &impact).err().unwrap();
+    assert_eq!(error.error_class, ErrorClass::ImpactAdvisoryUnavailable);
+    assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+}
+
+fn result_error(outcome: StatementOutcome) -> ErrorEnvelope {
+    invalid_args("fixture").with_statement_outcome(outcome)
+}
+
+#[test]
+fn a_failed_dispatch_reports_the_outcome_that_the_journal_records() {
+    for outcome in [
+        StatementOutcome::NotStarted,
+        StatementOutcome::DdlOutcomeUnknown,
+    ] {
+        // Catalog refusals carry NotStarted, which is wrong after the DDL.
+        let (result, recorded) = failed_as(unavailable("catalog"), outcome);
+        assert_eq!(result.unwrap_err().statement_outcome, Some(outcome));
+        assert_eq!(recorded, outcome);
+        let kept = name_outcome(result_error(outcome));
+        assert_eq!(kept.statement_outcome, Some(outcome));
+    }
+    let early = name_outcome(invalid_args("header"));
+    assert_eq!(early.statement_outcome, Some(StatementOutcome::NotStarted));
+}
+
+#[test]
+fn preview_rate_limit_change_request_stage_before_catalog_reads() {
+    use std::sync::atomic::Ordering;
+    let (dispatcher, calls) = crate::dispatch::tests::preview_policy::configured(
+        false,
+        1,
+        SessionLevelState::new(OperatingLevel::Admin, false),
+        false,
+    );
+    let stage = |extra: Value| {
+        let mut args = json!({
+            "action": "stage", "change_request_id": "edition-fixture",
+            "source_code": "CREATE OR REPLACE PROCEDURE P AS BEGIN NULL; END;"
+        });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        dispatcher
+            .dispatch_with_context(
+                "oracle_change_request",
+                args,
+                DispatchContext::default().with_lane_identity("stage", 1),
+            )
+            .unwrap_err()
+    };
+    // The first preview takes the only slot, and a refused one still counts.
+    assert_ne!(stage(json!({})).error_class, ErrorClass::RateLimited);
+    let before = calls.load(Ordering::SeqCst);
+    let error = stage(json!({}));
+    assert_eq!(error.error_class, ErrorClass::RateLimited);
+    assert_eq!(error.statement_outcome, Some(StatementOutcome::NotStarted));
+    assert_eq!(calls.load(Ordering::SeqCst), before);
+    assert_ne!(
+        stage(json!({"confirm": "token"})).error_class,
+        ErrorClass::RateLimited,
+        "a confirmation is no preview"
     );
 }

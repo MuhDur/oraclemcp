@@ -21273,7 +21273,7 @@ fn anonymous_statement_drift_requires_repreview_before_execution() {
     assert_eq!(executed_statements(&state), before);
 }
 
-mod preview_policy {
+pub(super) mod preview_policy {
     use super::*;
 
     struct PreviewConnection {
@@ -21333,7 +21333,7 @@ mod preview_policy {
         }
     }
 
-    fn configured(
+    pub(in crate::dispatch) fn configured(
         strict: bool,
         rate: u32,
         level: SessionLevelState,

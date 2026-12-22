@@ -3520,18 +3520,38 @@ expression: rendered
       "name": "oracle_change_request",
       "title": "Oracle Change Request",
       "tier": "foundation_live_db",
-      "summary": "Preview or confirm the creation of a child edition on an opted-in profile, or read the status of an existing change request.",
+      "summary": "Open a child edition, stage editioned code on a dedicated child connection, or inspect a change request. Open and stage require preview and confirmation.",
       "input_schema": {
         "additionalProperties": false,
         "else": {
-          "properties": {
-            "base_edition": false,
-            "child_edition": false,
-            "confirm": false
+          "else": {
+            "properties": {
+              "base_edition": false,
+              "child_edition": false,
+              "confirm": false,
+              "source_code": false
+            },
+            "required": [
+              "change_request_id"
+            ]
           },
-          "required": [
-            "change_request_id"
-          ]
+          "if": {
+            "properties": {
+              "action": {
+                "const": "stage"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "base_edition": false,
+              "child_edition": false
+            },
+            "required": [
+              "change_request_id",
+              "source_code"
+            ]
+          }
         },
         "if": {
           "properties": {
@@ -3544,6 +3564,7 @@ expression: rendered
           "action": {
             "enum": [
               "open",
+              "stage",
               "status"
             ],
             "type": "string"
@@ -3561,7 +3582,11 @@ expression: rendered
             "type": "string"
           },
           "confirm": {
-            "description": "Single-use token from the preview of this open request.",
+            "description": "Single-use token from the preview of this action.",
+            "type": "string"
+          },
+          "source_code": {
+            "description": "One complete CREATE OR REPLACE definition to stage.",
             "type": "string"
           }
         },
@@ -3570,7 +3595,8 @@ expression: rendered
         ],
         "then": {
           "properties": {
-            "change_request_id": false
+            "change_request_id": false,
+            "source_code": false
           },
           "required": [
             "base_edition",

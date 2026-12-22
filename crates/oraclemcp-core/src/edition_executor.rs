@@ -452,7 +452,8 @@ mod tests {
 
     fn proposal() -> EditionProposal {
         let root = tempfile::tempdir().unwrap();
-        let store = crate::change_proposal::ChangeProposalStore::open(root.path()).unwrap();
+        let store =
+            crate::change_proposal::ChangeProposalStore::open(root.path().join("state")).unwrap();
         let view = crate::change_proposal::test_reviewed_edition_request(
             &store,
             "synthetic-admin",
@@ -684,7 +685,8 @@ mod tests {
     #[test]
     fn executor_refuses_confirmation_after_restaging_even_when_reviewed_again() {
         let root = tempfile::tempdir().unwrap();
-        let store = crate::change_proposal::ChangeProposalStore::open(root.path()).unwrap();
+        let store =
+            crate::change_proposal::ChangeProposalStore::open(root.path().join("state")).unwrap();
         let mut view = crate::change_proposal::test_reviewed_edition_request(
             &store,
             "synthetic-admin",
@@ -773,7 +775,8 @@ mod tests {
     #[test]
     fn executor_preserves_quoted_dictionary_edition_identifiers() {
         let root = tempfile::tempdir().unwrap();
-        let store = crate::change_proposal::ChangeProposalStore::open(root.path()).unwrap();
+        let store =
+            crate::change_proposal::ChangeProposalStore::open(root.path().join("state")).unwrap();
         let view = crate::change_proposal::test_reviewed_edition_request(
             &store,
             "synthetic-admin",

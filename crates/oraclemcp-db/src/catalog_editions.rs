@@ -144,6 +144,91 @@ pub async fn read_edition_branch(
     decode_edition_branch(&rows, parent, child)
 }
 
+/// AUDSID names one session of a database, except that SYSDBA and background
+/// sessions share 0 and 4294967295.
+fn unique_session(value: &str) -> bool {
+    value
+        .parse::<u64>()
+        .is_ok_and(|id| id > 0 && id < u64::from(u32::MAX) && id.to_string() == value)
+}
+
+/// The session that runs an edition operation, and the instance it runs on.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditionSession {
+    /// AUDSID, unique in the whole database.
+    pub audit_id: String,
+    /// Instance number. A cluster database has several.
+    pub instance: String,
+}
+
+impl EditionSession {
+    /// Whether both parts can identify one session of a database.
+    #[must_use]
+    pub fn is_unique(&self) -> bool {
+        unique_session(&self.audit_id)
+            && self
+                .instance
+                .parse::<u32>()
+                .is_ok_and(|n| n > 0 && n.to_string() == self.instance)
+    }
+}
+
+/// Name the caller's session, so that a later request can prove it has ended.
+/// `None` means that this session has no identifier of its own.
+pub async fn read_edition_operation_session(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+) -> Result<Option<EditionSession>, DbError> {
+    let rows = run_catalog_query(cx, conn, CatalogQueryId::EditionOperationSession, &[]).await?;
+    let [row] = rows.as_slice() else {
+        return Err(incomplete_edition_field("AUDSID"));
+    };
+    let Some(audit_id) = optional_catalog_name(row, "AUDSID")? else {
+        return Ok(None);
+    };
+    let session = EditionSession {
+        audit_id,
+        instance: catalog_name(row, "INSTANCE")?,
+    };
+    Ok(Some(session).filter(EditionSession::is_unique))
+}
+
+/// Whether Oracle proves that a call of `session` can no longer be running:
+/// the session is gone, or it is the caller's own, which runs one call at a
+/// time. The caller must see itself in the same result, because a view that
+/// hides sessions proves nothing about a missing one. The instance the session
+/// ran on must have answered too: a cluster view silently omits one that did
+/// not. An instance always shows its background sessions, even inside a PDB.
+pub async fn edition_session_has_ended(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    session: &EditionSession,
+) -> Result<bool, DbError> {
+    if !session.is_unique() {
+        return Ok(false);
+    }
+    let rows = run_catalog_query(
+        cx,
+        conn,
+        CatalogQueryId::EditionSessionPresence,
+        &[session.audit_id.as_str().into()],
+    )
+    .await
+    .map_err(|error| edition_catalog_error(error, "prior_session"))?;
+    let (mut observer_visible, mut answered, mut present) = (false, false, false);
+    for row in &rows {
+        let own = catalog_name(row, "OWN_AUDSID")?;
+        if !unique_session(&own) {
+            return Ok(false);
+        }
+        answered |= catalog_name(row, "INSTANCE")? == session.instance;
+        observer_visible |= catalog_name(row, "OBSERVER")? == "Y";
+        present |= catalog_name(row, "RECORDED")? != "N" && own != session.audit_id;
+    }
+    Ok(observer_visible && answered && !present)
+}
+
 fn edition_catalog_error(error: DbError, field: &'static str) -> DbError {
     let code = match &error {
         DbError::Query(message) | DbError::ServerQuery(message) => {
@@ -649,6 +734,154 @@ fn quote_identifier(identifier: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers with fixed rows; an empty catalog name stands for SQL NULL.
+    struct SessionRows(Vec<Vec<(&'static str, &'static str)>>);
+    impl SessionRows {
+        /// Instance, whether it shows the recorded session and the observer,
+        /// and the observer's own identifier.
+        fn instances(rows: &[[&'static str; 4]]) -> Self {
+            let columns = ["INSTANCE", "RECORDED", "OBSERVER", "OWN_AUDSID"];
+            Self(
+                rows.iter()
+                    .map(|row| columns.into_iter().zip(*row).collect())
+                    .collect(),
+            )
+        }
+    }
+    #[async_trait::async_trait(?Send)]
+    impl OracleConnection for SessionRows {
+        fn backend(&self) -> crate::OracleBackend {
+            crate::OracleBackend::RustOracle
+        }
+        async fn query_rows(
+            &self,
+            _: &Cx,
+            _: &str,
+            _: &[OracleBind],
+        ) -> Result<Vec<OracleRow>, DbError> {
+            let text = |value: &str| {
+                crate::OracleCell::new("VARCHAR2", (!value.is_empty()).then(|| value.to_owned()))
+            };
+            Ok(self
+                .0
+                .iter()
+                .map(|row| OracleRow {
+                    columns: row
+                        .iter()
+                        .map(|(name, value)| ((*name).to_owned(), text(value)))
+                        .collect(),
+                })
+                .collect())
+        }
+        async fn ping(&self, _: &Cx) -> Result<(), DbError> {
+            unreachable!()
+        }
+        async fn describe(&self, _: &Cx) -> Result<crate::OracleConnectionInfo, DbError> {
+            unreachable!()
+        }
+        async fn execute(&self, _: &Cx, _: &str, _: &[OracleBind]) -> Result<u64, DbError> {
+            unreachable!()
+        }
+        async fn commit(&self, _: &Cx) -> Result<(), DbError> {
+            unreachable!()
+        }
+        async fn rollback(&self, _: &Cx) -> Result<(), DbError> {
+            unreachable!()
+        }
+        async fn close(&self, _: &Cx) -> Result<(), DbError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_session_counts_as_ended_only_for_an_observer_that_sees_itself() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            let session = |audit_id: &str, instance: &str| EditionSession {
+                audit_id: audit_id.into(),
+                instance: instance.into(),
+            };
+            let recorded = session("4711", "2");
+            for (rows, ended) in [
+                (vec![["2", "N", "Y", "900"]], true),
+                (vec![["1", "N", "Y", "900"], ["2", "N", "N", "900"]], true),
+                // The session is there, or it is the observer itself.
+                (vec![["2", "Y", "Y", "900"]], false),
+                (vec![["1", "N", "Y", "900"], ["2", "Y", "N", "900"]], false),
+                (vec![["1", "Y", "Y", "900"], ["2", "N", "N", "900"]], false),
+                (vec![["2", "Y", "Y", "4711"]], true),
+                // The instance of the session did not answer.
+                (vec![["1", "N", "Y", "900"]], false),
+                (vec![["1", "N", "Y", "900"], ["3", "N", "N", "900"]], false),
+                // The view hides sessions, or the observer cannot be told apart.
+                (vec![["2", "N", "N", "900"]], false),
+                (vec![], false),
+                (vec![["2", "N", "Y", "4294967295"]], false),
+                (vec![["2", "N", "Y", "0"]], false),
+            ] {
+                let label = format!("{rows:?}");
+                let conn = SessionRows::instances(&rows);
+                assert_eq!(
+                    edition_session_has_ended(&cx, &conn, &recorded)
+                        .await
+                        .unwrap(),
+                    ended,
+                    "{label}"
+                );
+                for shared in [
+                    session("0", "2"),
+                    session("4294967295", "2"),
+                    session("", "2"),
+                    session("x", "2"),
+                    session("04711", "2"),
+                    session("4711", ""),
+                    session("4711", "0"),
+                ] {
+                    assert!(
+                        !edition_session_has_ended(&cx, &conn, &shared)
+                            .await
+                            .unwrap()
+                    );
+                }
+            }
+            for unreadable in [
+                ["2", "N", "Y", ""],
+                ["", "N", "Y", "900"],
+                ["2", "", "Y", "900"],
+            ] {
+                assert!(
+                    edition_session_has_ended(
+                        &cx,
+                        &SessionRows::instances(&[unreadable]),
+                        &recorded
+                    )
+                    .await
+                    .is_err()
+                );
+            }
+            assert!(
+                edition_session_has_ended(&cx, &DeniedCatalog(942), &recorded)
+                    .await
+                    .is_err()
+            );
+            for (own, usable) in [
+                ("4711", true),
+                ("0", false),
+                ("4294967295", false),
+                ("", false),
+            ] {
+                let conn = SessionRows(vec![vec![("AUDSID", own), ("INSTANCE", "2")]]);
+                assert_eq!(
+                    read_edition_operation_session(&cx, &conn).await.unwrap(),
+                    usable.then(|| recorded.clone())
+                );
+            }
+        });
+    }
 
     struct DeniedCatalog(i32);
     #[async_trait::async_trait(?Send)]

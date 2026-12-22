@@ -568,3 +568,73 @@ pub(super) fn assert_engine_free_compile_requests(
         );
     }
 }
+
+/// A profile that requires impact facts can still create something new: the
+/// absence is proven, and the objects that already use the name are listed.
+#[cfg(feature = "plsql-intelligence")]
+#[test]
+fn required_impact_of_a_new_object_is_what_already_names_it() {
+    let config = oraclemcp_config::OracleMcpConfig::from_toml_str(
+        "[[profiles]]\nname='dev'\nconnect_string='synthetic/service'\nmax_level='ADMIN'\nrequire_impact=true\n",
+    )
+    .unwrap();
+    let user = || {
+        semantic_row(&[
+            ("OWNER", Some("OTHER")),
+            ("NAME", Some("USES_NEW_V")),
+            ("TYPE", Some("PROCEDURE")),
+        ])
+    };
+    let args = json!({"sql": ABSENT_VIEW, "commit": true});
+    let fixture = |references: Result<Vec<OracleRow>, DbError>| {
+        let (state, dispatcher) = absent_create_dispatcher();
+        let dispatcher =
+            dispatcher.with_profile_drain_state(ProfileDrainState::from_config(config.clone()));
+        let replace = |rows| {
+            let sql = CatalogQueryId::CreateTargetReferences.spec().sql;
+            state.impact_catalog_reads.lock().unwrap().insert(sql, rows);
+        };
+        replace(references);
+        (Arc::clone(&state), dispatcher)
+    };
+
+    let (state, dispatcher) = fixture(Ok(vec![user()]));
+    let preview = dispatcher
+        .dispatch("oracle_preview_sql", args.clone())
+        .unwrap();
+    let dependents = &preview["impact"]["dependents"];
+    // Their own dependents are not listed, so this is not a complete answer.
+    assert_eq!(dependents["status"], "estimated", "{preview}");
+    assert_eq!(dependents["value"]["direct_users_only"], true);
+    assert_eq!(dependents["value"]["target_absent"], true);
+    assert_eq!(
+        dependents["value"]["predicted_invalid_set"][0]["name"],
+        "USES_NEW_V"
+    );
+    // Another object starts to use the name before the approval is spent.
+    state.impact_catalog_reads.lock().unwrap().insert(
+        CatalogQueryId::CreateTargetReferences.spec().sql,
+        Ok(vec![user(), user()]),
+    );
+    let error = dispatcher
+        .dispatch(
+            "oracle_execute",
+            json!({"sql": ABSENT_VIEW, "commit": true,
+                   "confirm": preview["execute_confirmation"]["confirm"]}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.error_class,
+        ErrorClass::RepreviewRequired,
+        "{error:?}"
+    );
+    assert!(executed_statements(&state).is_empty());
+
+    let (_, dispatcher) = fixture(Err(DbError::ServerQuery(
+        "ORA-00942: table or view does not exist".into(),
+    )));
+    let error = dispatcher.dispatch("oracle_preview_sql", args).unwrap_err();
+    let detail = error.impact_decisive.unwrap();
+    assert_eq!(detail.field, "dependents");
+    assert_eq!(detail.reason, "no_privilege");
+}

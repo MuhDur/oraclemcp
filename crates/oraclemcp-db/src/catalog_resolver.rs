@@ -6585,7 +6585,7 @@ mod tests {
     #[test]
     fn catalog_query_sql_is_const_for_every_variant() {
         let specs = CatalogQueryId::ALL.map(CatalogQueryId::spec);
-        assert_eq!(specs.len(), 217);
+        assert_eq!(specs.len(), 229);
         let physical = CatalogQueryId::ExecutionIdentity.spec();
         let names_only = CatalogQueryId::ExecutionIdentityNames.spec();
         for identity in [physical, names_only] {
@@ -6619,6 +6619,49 @@ mod tests {
                 edition.sql.contains(source),
                 "missing edition context source {source}"
             );
+        }
+        for (id, source, bind_count) in [
+            (
+                CatalogQueryId::EditionStageEffectiveObject,
+                "FROM SYS.dba_objects WHERE",
+                3,
+            ),
+            (
+                CatalogQueryId::EditionStageActualObject,
+                "FROM SYS.dba_objects_ae WHERE",
+                4,
+            ),
+            (
+                CatalogQueryId::EditionStageCompilerSettings,
+                "FROM SYS.all_plsql_object_settings",
+                3,
+            ),
+            (
+                CatalogQueryId::EditionStageAuthid,
+                "FROM SYS.all_procedures",
+                3,
+            ),
+            (CatalogQueryId::EditionStageView, "FROM SYS.dba_views", 2),
+            (
+                CatalogQueryId::EditionStageViewColumns,
+                "FROM SYS.dba_tab_cols",
+                3,
+            ),
+            (
+                CatalogQueryId::EditionStageViewConstraints,
+                "FROM SYS.dba_constraints",
+                2,
+            ),
+            (
+                CatalogQueryId::EditionStageTypeDependents,
+                "FROM SYS.dba_dependencies",
+                3,
+            ),
+        ] {
+            let stage = id.spec();
+            assert!(CatalogQueryId::ALL.contains(&id));
+            assert!(stage.sql.contains(source), "{id:?}");
+            assert_eq!(stage.binds.0.len(), bind_count, "{id:?}");
         }
         let branch = CatalogQueryId::EditionBranchState.spec();
         assert!(branch.sql.contains("FROM SYS.dba_editions"));

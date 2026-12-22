@@ -9,7 +9,7 @@ use std::{
     sync::LazyLock,
 };
 
-use oraclemcp_db::StatementOutcome;
+use oraclemcp_db::{EditionSession, StatementOutcome};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -46,11 +46,13 @@ pub enum OperationState {
     Reconciling,
     Applied,
     Refused,
+    /// Over, with an effect that is neither its starting point nor its result.
+    Ended,
 }
 
 impl OperationState {
     fn terminal(self) -> bool {
-        matches!(self, Self::Applied | Self::Refused)
+        matches!(self, Self::Applied | Self::Refused | Self::Ended)
     }
     fn permits(self, next: Self) -> bool {
         matches!(
@@ -63,7 +65,11 @@ impl OperationState {
                 | (Self::OutcomeUnknown, Self::Reconciling)
                 | (
                     Self::Reconciling,
-                    Self::Applied | Self::Refused | Self::OutcomeUnknown | Self::Prepared
+                    Self::Applied
+                        | Self::Refused
+                        | Self::Ended
+                        | Self::OutcomeUnknown
+                        | Self::Prepared
                 )
         )
     }
@@ -141,13 +147,38 @@ pub struct EditionOperationIntent {
     pub precondition_digest: String,
     pub expected_postcondition: EditionStateSnapshot,
     pub started_at: u64,
+    /// Profile that confirmed the operation. Only it may take over the result.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile: String,
+    /// The Oracle session that runs the statement. Its absence from the
+    /// database later proves that the statement has ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<EditionSession>,
+    /// What a stage replaces, so that any later stage can look at it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_object: Option<crate::change_proposal::EditionObjectName>,
 }
 
 impl EditionOperationIntent {
     fn validate(&self) -> Result<(), EditionJournalError> {
         StoreId::from_safe_segment(self.operation_id.clone())?;
         StoreId::from_safe_segment(self.proposal_id.clone())?;
-        if !valid_digest(&self.precondition_digest) || self.started_at == 0 {
+        if !valid_digest(&self.precondition_digest)
+            || self.started_at == 0
+            || self.profile.len() > 256
+            || self.profile.chars().any(char::is_control)
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|session| !session.is_unique())
+            || self.staged_object.as_ref().is_some_and(|object| {
+                self.kind != EditionOperationKind::Stage
+                    || [&object.owner, &object.name].into_iter().any(|name| {
+                        crate::change_proposal::validate_dictionary_edition_identifier(name)
+                            .is_err()
+                    })
+            })
+        {
             return Err(EditionJournalError::Invalid(
                 "invalid operation precondition or timestamp".into(),
             ));
@@ -172,6 +203,10 @@ pub struct EditionOperationRecord {
 pub enum ReconcileVerdict {
     Applied,
     RetryAllowed,
+    /// The operation is over and cannot change anything any more. What it left
+    /// in the child edition is the starting point of the next operation, which
+    /// reads it and asks for a new confirmation.
+    Ended,
     OperatorReconciliationRequired {
         reason: ReconciliationReason,
         next_step: String,
@@ -399,7 +434,7 @@ impl EditionOperationJournal {
         self.crash_at(CrashPoint::AfterResponseReceived)?;
         let state = match outcome {
             StatementOutcome::Committed => OperationState::Applied,
-            StatementOutcome::NotStarted => OperationState::Refused,
+            StatementOutcome::NotStarted | StatementOutcome::RolledBack => OperationState::Refused,
             _ => OperationState::OutcomeUnknown,
         };
         #[cfg(all(test, feature = "test-failpoints"))]
@@ -435,6 +470,7 @@ impl EditionOperationJournal {
             match record.state {
                 OperationState::Applied => return Ok(ReconcileVerdict::Applied),
                 OperationState::Refused => return Ok(ReconcileVerdict::RetryAllowed),
+                OperationState::Ended => return Ok(ReconcileVerdict::Ended),
                 _ => (),
             }
         }
@@ -464,37 +500,19 @@ impl EditionOperationJournal {
         };
         let intent = record.intent;
         let dispatched = record.dispatch_may_have_started;
-        let verdict = match probe.observe(&intent) {
-            Ok(observation) => {
-                let observed = observation.snapshot;
-                let precondition_matches = observed.database
-                    == intent.expected_postcondition.database
-                    && observed
-                        .digest()
-                        .is_ok_and(|hash| hash == intent.precondition_digest);
-                if !dispatched && precondition_matches {
-                    ReconcileVerdict::RetryAllowed
-                } else if !observation.prior_execution.is_quiescent() {
-                    operator_reconciliation(ReconciliationReason::PriorExecutionMayStillBeRunning)
-                } else if observed == intent.expected_postcondition && observed.validate().is_ok() {
-                    ReconcileVerdict::Applied
-                } else if precondition_matches {
-                    ReconcileVerdict::RetryAllowed
-                } else {
-                    operator_reconciliation(ReconciliationReason::ObservedStateDiffers)
-                }
-            }
-            Err(_) => operator_reconciliation(ReconciliationReason::ObservationUnavailable),
+        let verdict = if !dispatched {
+            // The statement never left this server, so the catalog says
+            // nothing about it. A later attempt to send it is refused.
+            ReconcileVerdict::RetryAllowed
+        } else {
+            self.judge(&intent, probe)
         };
         let state = match &verdict {
             ReconcileVerdict::Applied => OperationState::Applied,
             ReconcileVerdict::RetryAllowed => OperationState::Refused,
+            ReconcileVerdict::Ended => OperationState::Ended,
             ReconcileVerdict::OperatorReconciliationRequired { .. } => {
-                if dispatched {
-                    OperationState::OutcomeUnknown
-                } else {
-                    OperationState::Prepared
-                }
+                OperationState::OutcomeUnknown
             }
         };
         {
@@ -503,6 +521,46 @@ impl EditionOperationJournal {
         }
         drop(active_guard);
         Ok(verdict)
+    }
+
+    /// What the catalog shows about an operation that may have been sent.
+    fn judge(
+        &self,
+        intent: &EditionOperationIntent,
+        probe: &dyn EditionStateProbe,
+    ) -> ReconcileVerdict {
+        match probe.observe(intent) {
+            Ok(observation) => {
+                let observed = observation.snapshot;
+                let expected = &intent.expected_postcondition;
+                let precondition_matches = observed.database == expected.database
+                    && observed
+                        .digest()
+                        .is_ok_and(|hash| hash == intent.precondition_digest);
+                // An open or a stage has its whole effect in the child edition.
+                // Without that edition nothing is left of it, whatever else
+                // changed since. A new open checks the current default itself.
+                let within_child = matches!(
+                    intent.kind,
+                    EditionOperationKind::Open | EditionOperationKind::Stage
+                ) && observed.database == expected.database
+                    && observed.child_edition == expected.child_edition
+                    && observed.validate().is_ok();
+                let nothing_left = within_child && !observed.child_exists;
+                if !observation.prior_execution.is_quiescent() {
+                    operator_reconciliation(ReconciliationReason::PriorExecutionMayStillBeRunning)
+                } else if observed == *expected && observed.validate().is_ok() {
+                    ReconcileVerdict::Applied
+                } else if precondition_matches || nothing_left {
+                    ReconcileVerdict::RetryAllowed
+                } else if within_child && observed.parent_edition == expected.parent_edition {
+                    ReconcileVerdict::Ended
+                } else {
+                    operator_reconciliation(ReconciliationReason::ObservedStateDiffers)
+                }
+            }
+            Err(_) => operator_reconciliation(ReconciliationReason::ObservationUnavailable),
+        }
     }
 
     fn begin(
@@ -635,7 +693,7 @@ impl EditionOperationJournal {
     }
 }
 
-fn valid_digest(value: &str) -> bool {
+pub(crate) fn valid_digest(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|hex| {
         hex.len() == 64
             && hex
@@ -732,6 +790,12 @@ mod tests {
             precondition_digest: before().digest().unwrap(),
             expected_postcondition: after(),
             started_at: 1,
+            profile: "synthetic".into(),
+            session: Some(EditionSession {
+                audit_id: "4711".into(),
+                instance: "1".into(),
+            }),
+            staged_object: None,
         }
     }
     fn probe(state: EditionStateSnapshot) -> Probe {
@@ -880,31 +944,74 @@ mod tests {
 
     #[test]
     fn journal_reconcile_requires_exact_identity_parent_default_usability_and_hashes() {
-        let mut observations = Vec::new();
-        let mut snapshot = after();
-        snapshot.database.container_uid = "9002".into();
-        observations.push(snapshot);
-        let mut snapshot = after();
-        snapshot.parent_edition = "OTHER_PARENT".into();
-        observations.push(snapshot);
-        let mut snapshot = after();
-        snapshot.default_edition = "OTHER_DEFAULT".into();
-        observations.push(snapshot);
-        let mut snapshot = after();
-        snapshot.child_usable = false;
-        observations.push(snapshot);
-        let mut snapshot = after();
-        snapshot
-            .object_hashes
-            .insert("APP.PKG".into(), format!("sha256:{}", "a".repeat(64)));
-        observations.push(snapshot);
-        for snapshot in observations {
+        type Change = fn(&mut EditionStateSnapshot);
+        let same_child: [Change; 3] = [
+            |s| s.default_edition = "OTHER_DEFAULT".into(),
+            |s| s.child_usable = false,
+            |s| {
+                s.object_hashes
+                    .insert("APP.PKG".into(), format!("sha256:{}", "a".repeat(64)));
+            },
+        ];
+        let elsewhere: [Change; 2] = [
+            |s| s.database.container_uid = "9002".into(),
+            |s| s.parent_edition = "OTHER_PARENT".into(),
+        ];
+        let unanswered = |kind: EditionOperationKind, change: Change, prior_execution| {
             let root = tempfile::tempdir().unwrap();
             let journal = EditionOperationJournal::open(root.path()).unwrap();
-            let _token = journal.prepare(intent()).unwrap();
-            let verdict = journal
-                .reconcile("synthetic-open", &probe(snapshot))
+            let token = journal
+                .prepare(EditionOperationIntent { kind, ..intent() })
                 .unwrap();
+            ready(journal.execute(token, || {
+                std::future::ready(((), StatementOutcome::DdlOutcomeUnknown))
+            }))
+            .unwrap();
+            let mut snapshot = after();
+            change(&mut snapshot);
+            let mut observation = probe(snapshot);
+            observation.prior_execution = prior_execution;
+            let verdict = journal.reconcile("synthetic-open", &observation).unwrap();
+            (root, journal, verdict)
+        };
+        use PriorExecutionEvidence::{MayStillBeExecuting, ProvenQuiescent};
+        // The operation is over and its edition is there: the next operation
+        // starts from what the catalog shows.
+        for change in same_child {
+            for kind in [EditionOperationKind::Open, EditionOperationKind::Stage] {
+                let (root, journal, verdict) = unanswered(kind, change, ProvenQuiescent);
+                assert_eq!(verdict, ReconcileVerdict::Ended);
+                assert!(journal.unresolved().unwrap().is_empty());
+                drop(journal);
+                let journal = EditionOperationJournal::open(root.path()).unwrap();
+                assert_eq!(
+                    journal
+                        .reconcile("synthetic-open", &probe(before()))
+                        .unwrap(),
+                    ReconcileVerdict::Ended
+                );
+                let mut next = intent();
+                next.operation_id = "next-operation".into();
+                assert!(journal.prepare(next).is_ok());
+            }
+            let (_root, journal, verdict) =
+                unanswered(EditionOperationKind::Stage, change, MayStillBeExecuting);
+            assert!(matches!(
+                verdict,
+                ReconcileVerdict::OperatorReconciliationRequired {
+                    reason: ReconciliationReason::PriorExecutionMayStillBeRunning,
+                    ..
+                }
+            ));
+            assert_eq!(journal.unresolved().unwrap().len(), 1);
+        }
+        let differs = elsewhere
+            .map(|change| (EditionOperationKind::Stage, change))
+            .into_iter()
+            // A change of the database default is not confined to the child.
+            .chain(same_child.map(|change| (EditionOperationKind::Promote, change)));
+        for (kind, change) in differs {
+            let (_root, journal, verdict) = unanswered(kind, change, ProvenQuiescent);
             assert!(matches!(
                 &verdict,
                 ReconcileVerdict::OperatorReconciliationRequired {
@@ -920,8 +1027,7 @@ mod tests {
             );
             assert_eq!(
                 journal.unresolved().unwrap()[0].state,
-                OperationState::Prepared,
-                "failed observation cannot invent a dispatch that never occurred"
+                OperationState::OutcomeUnknown
             );
         }
     }
@@ -973,7 +1079,44 @@ mod tests {
     }
 
     #[test]
-    fn prepared_only_precondition_allows_retry_without_quiescence() {
+    fn an_open_without_its_child_is_retryable_after_the_default_edition_moved() {
+        for dispatched in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let journal = EditionOperationJournal::open(root.path()).unwrap();
+            let token = journal.prepare(intent()).unwrap();
+            if dispatched {
+                ready(journal.execute(token, || {
+                    std::future::ready(((), StatementOutcome::DdlOutcomeUnknown))
+                }))
+                .unwrap();
+            }
+            let mut snapshot = before();
+            snapshot.default_edition = "OTHER_DEFAULT".into();
+            let mut observation = probe(snapshot);
+            observation.prior_execution = PriorExecutionEvidence::MayStillBeExecuting;
+            let early = journal.reconcile("synthetic-open", &observation).unwrap();
+            if dispatched {
+                assert!(matches!(
+                    early,
+                    ReconcileVerdict::OperatorReconciliationRequired {
+                        reason: ReconciliationReason::PriorExecutionMayStillBeRunning,
+                        ..
+                    }
+                ));
+                observation.prior_execution = PriorExecutionEvidence::ProvenQuiescent;
+                assert_eq!(
+                    journal.reconcile("synthetic-open", &observation).unwrap(),
+                    ReconcileVerdict::RetryAllowed
+                );
+            } else {
+                assert_eq!(early, ReconcileVerdict::RetryAllowed);
+            }
+            assert!(journal.unresolved().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn an_operation_that_was_never_sent_is_released_without_a_catalog() {
         struct Unreadable;
         impl EditionStateProbe for Unreadable {
             fn observe(
@@ -987,22 +1130,42 @@ mod tests {
         }
         let root = tempfile::tempdir().unwrap();
         let journal = EditionOperationJournal::open(root.path()).unwrap();
-        let _token = journal.prepare(intent()).unwrap();
-        assert!(matches!(
+        let token = journal.prepare(intent()).unwrap();
+        assert_eq!(
             journal.reconcile("synthetic-open", &Unreadable).unwrap(),
+            ReconcileVerdict::RetryAllowed
+        );
+        assert!(journal.unresolved().unwrap().is_empty());
+        // The request that prepared it may still be on its way.
+        let sent = AtomicUsize::new(0);
+        let late = ready(journal.execute(token, || {
+            sent.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(((), StatementOutcome::Committed))
+        }));
+        assert!(matches!(
+            late,
+            Err(EditionJournalError::ReconciliationRequired)
+        ));
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+
+        // One that may have been sent stays open until the catalog is readable.
+        let mut sent = intent();
+        sent.operation_id = "sent".into();
+        let token = journal.prepare(sent).unwrap();
+        ready(journal.execute(token, || {
+            std::future::ready(((), StatementOutcome::DdlOutcomeUnknown))
+        }))
+        .unwrap();
+        assert!(matches!(
+            journal.reconcile("sent", &Unreadable).unwrap(),
             ReconcileVerdict::OperatorReconciliationRequired {
                 reason: ReconciliationReason::ObservationUnavailable,
                 ..
             }
         ));
-        let prepared = &journal.unresolved().unwrap()[0];
-        assert_eq!(prepared.state, OperationState::Prepared);
-        assert!(!prepared.dispatch_may_have_started);
-        let mut observation = probe(before());
-        observation.prior_execution = PriorExecutionEvidence::MayStillBeExecuting;
         assert_eq!(
-            journal.reconcile("synthetic-open", &observation).unwrap(),
-            ReconcileVerdict::RetryAllowed
+            journal.unresolved().unwrap()[0].state,
+            OperationState::OutcomeUnknown
         );
     }
 
