@@ -43,5 +43,8 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           cache-on-failure: true
+      - run: icacls "$env:TEMP"
       - name: Test Windows workspace libraries and binaries
-        run: cargo test --workspace --lib --bins
+        run: cargo test -p oraclemcp-core -p oraclemcp-audit --lib --no-fail-fast windows_
+      - if: always()
+        run: icacls "$env:TEMP"

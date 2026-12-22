@@ -134,6 +134,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Windows: service state is now private to your user.** The state directory and
+  its files get an access list with only your account, as the audit files already
+  had. Existing directories are tightened at the next start, also when they
+  belong to Administrators or SYSTEM, as after running an earlier version in an
+  elevated prompt. This owner rule now applies to the audit files as well. If
+  another account owns the directory, or you may not change it, the start is
+  refused and the error shows how to repair it.
+- **Windows: one account per state directory.** A directory that is already
+  private to another account, for example that of a service, is refused and the
+  error names the account.
+- **Windows: the audit log and its WORM copy need a dedicated folder.** An
+  existing folder that others can open and that also holds other files, or the
+  root of a drive, is refused, because making it private would lock out everyone
+  else. Rotated logs named like `audit.jsonl.1` may stay there.
+- **Windows: a state path through a junction, symbolic link or mounted folder is
+  refused.** The error names the folder. Set `XDG_STATE_HOME` to the real path.
 - While a `sql_policy` has a rule that selects a schema or object, every
   statement with a subquery is refused, whichever tables it names.
 - Reads that call Oracle Text `CONTAINS(...)`, `COLLECT(...)`, `JSON(...)` or the

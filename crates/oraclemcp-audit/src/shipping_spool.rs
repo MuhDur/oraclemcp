@@ -755,8 +755,8 @@ fn secure_spool_directory(directory: &Path) -> Result<CapDir, ShippingError> {
     crate::sink::create_windows_private_audit_directory(directory).map_err(transport)?;
     // On Windows, a newly created directory can inherit TokenOwner =
     // Administrators even when TokenUser is the runner. The sink's fresh-create
-    // path proves creation and normalizes ownership before this strict
-    // existing-directory check. A raced/pre-existing path remains strict.
+    // path proves creation and normalizes ownership before this
+    // existing-directory check. A pre-existing path needs a trusted owner.
     #[cfg(windows)]
     let held = open_existing_dir_nofollow(directory)?;
     #[cfg(not(windows))]

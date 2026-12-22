@@ -602,7 +602,8 @@ fn derive_readonly_config(profile: &str, source: &Path) -> Result<DerivedConfig,
 
     let temp = tempfile::tempdir().map_err(|error| format!("cannot create temp dir: {error}"))?;
     let config_path = temp.path().join("selftest-profiles.toml");
-    let audit_path = temp.path().join("selftest-audit.jsonl");
+    // Windows refuses an audit log beside other files.
+    let audit_path = temp.path().join("audit").join("selftest-audit.jsonl");
     let state_dir = temp.path().join("state");
     let home_dir = temp.path().join("home");
     std::fs::create_dir_all(&state_dir)
