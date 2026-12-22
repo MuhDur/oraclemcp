@@ -10,6 +10,10 @@
           "status": "computed",
           "value": "<run_digest>"
         },
+        "execution_identity": {
+          "status": "computed",
+          "value": "<run_digest>"
+        },
         "predicted_invalid_set": {
           "status": "computed",
           "value": "<run_digest>"
@@ -248,7 +252,7 @@
       },
       "rewrite_algorithm_version": {
         "status": "computed",
-        "value": 2
+        "value": 3
       },
       "ruleset_digest": {
         "status": "computed",

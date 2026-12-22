@@ -401,14 +401,6 @@ def observe(case, connection):
         return None
     sql = case["call"]["arguments"]["sql"]
     marker = re.search(r"W14_CANDIDATE_W4[0-9]{4}[A-F0-9]{6}_[A-Z_]+", sql).group()
-    if name == "token_source_change_coarse_ddl_time_refused":
-        # Start the first definition early in Oracle's dictionary second. The
-        # eventual equality assertion still compares both real LAST_DDL_TIMEs.
-        import time
-        millis, = connection.cursor().execute("SELECT TO_NUMBER(TO_CHAR(SYSTIMESTAMP,'FF3')) FROM SYS.DUAL").fetchone()
-        time.sleep((1010 - int(millis)) / 1000)
-        first = case["setup"][0]["sql"].replace("CREATE VIEW ", "CREATE OR REPLACE VIEW ", 1)
-        connection.cursor().execute(first)
     if name == "rows_autonomous_trigger_no_execution":
         owner = re.search(r"\bW4O_W4[0-9]{4}[A-F0-9]{6}\b", sql).group()
         stamp = owner.removeprefix("W4O_")
@@ -423,6 +415,20 @@ def observe(case, connection):
                                             "WHERE DB_LINK=:1 OR DB_LINK LIKE :2", (link, link + ".%")).fetchall()
         check(not links, "remote-shape case requires its synthetic link to be absent")
     return {"marker": marker}
+
+
+def before_step(case, index, connection):
+    """Create the view anew early in a dictionary second, right before the real preview.
+
+    Both definitions must share one LAST_DDL_TIME, and a preview with cold caches takes
+    longer than a second. The later equality check still compares both real times.
+    """
+    if case["case_id"] != "w4_impact_token_source_change_coarse_ddl_time_refused" or index != 1:
+        return
+    import time
+    millis, = connection.cursor().execute("SELECT TO_NUMBER(TO_CHAR(SYSTIMESTAMP,'FF3')) FROM SYS.DUAL").fetchone()
+    time.sleep((1010 - int(millis)) / 1000)
+    connection.cursor().execute(case["setup"][0]["sql"].replace("CREATE VIEW ", "CREATE OR REPLACE VIEW ", 1))
 
 
 def compare_rows(rows, count):
@@ -515,6 +521,10 @@ def token_cases():
         step = {"tool": "oracle_preview_sql", "arguments": preview,
                 "expect": {"json_subset": {"gate_decision": "allow", "execute_confirmation": {}}},
                 "capture": {"token": "/execute_confirmation/confirm"}}
+        steps = [step]
+        if name == "token_source_change_coarse_ddl_time_refused":
+            # The first preview only fills Oracle's caches; see before_step.
+            steps.insert(0, {key: step[key] for key in ("tool", "arguments", "expect")})
         refused = name.endswith("_refused")
         if name == "token_changed_bind_refused":
             args["binds"] = ["w14-changed", 1]
@@ -534,7 +544,7 @@ def token_cases():
         expect = {"error_class": "REPREVIEW_REQUIRED"} if refused else {
             "executed": True, "committed": True, "rows_affected": 1}
         case = scenario(name, "oracle_execute", "DDL" if ddl else "READ_WRITE", args, expect,
-                        setup=setup, steps=[step], db_reread=reread)
+                        setup=setup, steps=steps, db_reread=reread)
         if not ddl:
             case["profile_variant"] = "synthetic_owner_rw"
         if not refused:
@@ -622,6 +632,9 @@ def between_preview_and_apply(driver, connection, case, row):
         check(old_id == new_id and old_text != new_text, "independent dictionary source did not change")
         if coarse:
             check(old_time == new_time, "coarse timestamp precondition missed in Oracle")
+            preview = row["steps"][-1]["actual"]["structuredContent"]["impact"]["dependents"]["value"]
+            check([root["last_ddl_time"] for root in preview["roots"]] == [old_time.isoformat()],
+                  "the confirmed preview did not read the recreated view")
         row["observer_source_changed"] = True
         row["observer_same_ddl_second"] = old_time == new_time
 

@@ -2795,6 +2795,7 @@ def run_steps(client, case, row, binary, audit_path, env, connection, lane=None)
     captures, observed = {}, []
     audit_scope_start = len(audit_records(audit_path))
     for index, step in enumerate(case["steps"]):
+        impact.before_step(case, index, connection)
         if "external_scn_capture" in step:
             name = step["external_scn_capture"]
             require(isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,31}", name),

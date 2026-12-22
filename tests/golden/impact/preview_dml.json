@@ -2,6 +2,10 @@
   "binding": {
     "decisive": {
       "action_fields": {
+        "execution_identity": {
+          "status": "computed",
+          "value": "<run_digest>"
+        },
         "mutation_effect_closure": {
           "status": "computed",
           "value": "<run_digest>"
@@ -240,7 +244,7 @@
       },
       "rewrite_algorithm_version": {
         "status": "computed",
-        "value": 2
+        "value": 3
       },
       "ruleset_digest": {
         "status": "computed",
@@ -306,8 +310,8 @@
     "status": "unavailable"
   },
   "effects": {
-    "reason": "not_collected",
-    "status": "unavailable"
+    "reason": "no_source",
+    "status": "not_applicable"
   },
   "locks": {
     "reason": "not_collected",
@@ -322,7 +326,7 @@
     "status": "unavailable"
   },
   "sast": {
-    "reason": "not_collected",
-    "status": "unavailable"
+    "reason": "no_source",
+    "status": "not_applicable"
   }
 }

@@ -216,7 +216,12 @@ The original seven bundles were recorded against release binary source
 `c5d62dddd7c9d517a1e04ba2a7447e98f68fc975` (SHA-256
 `82fc60d58ebde923bbb462287001bbb5eb440b873d6dd0d1320f4410ff0eec23`)
 with W4 harness `906d655f`. The recorder and bundles landed together in
-`03c64885`. To reproduce, run the source cases listed above on FREE23 over
+`03c64885`. On 2026-12-22 these fields were edited by hand, because the product
+changed after that recording: `execution_identity` (added by `66b47bc7`) and
+`rewrite_algorithm_version` 3 (`906d655f`) in all bundles except
+`set_session_level.json`, and `effects`/`sast` of `preview_dml.json` (`d58dc32a`).
+The live FREE23 comparison over stdio and HTTP passes with them. To reproduce the
+original recording, run the source cases listed above on FREE23 over
 stdio and HTTP with the same release binary. Pass both result files, that
 binary, its full source revision and a fresh output directory to the recorder:
 
