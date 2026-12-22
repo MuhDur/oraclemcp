@@ -48,7 +48,8 @@ on result masking, or on a `sql_policy`.
   governed object through a synonym is refused, and so is an `UPDATE` or
   `DELETE` on a view while a rule selects a schema or object.
 - **Vulnerable dependencies are updated**: rustls, rustls-webpki, webpki-roots,
-  serde_json, cap-primitives, ctutils, rustix, anyhow and Arrow.
+  serde_json, cap-primitives, ctutils, rustix, anyhow and Arrow, and in the dashboard
+  seroval, source-map-js, Vite and Vitest.
   curve25519-dalek 4.1.3 (RUSTSEC-2026-0620) has no compatible fix yet, so the
   release binaries, the images and `install.sh --source` select its unaffected
   serial backend. For a direct `cargo install oraclemcp` on a nightly toolchain,
