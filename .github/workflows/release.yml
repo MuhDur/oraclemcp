@@ -252,8 +252,10 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             build_tool: cargo
-            binary_warn_bytes: 43000000
-            binary_limit_bytes: 48000000
+            # 0.11.0 was 47.5 MB. The walk through every nested query block (#52)
+            # brings 0.11.1 to 50.3 MB.
+            binary_warn_bytes: 51000000
+            binary_limit_bytes: 53000000
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             build_tool: cargo
