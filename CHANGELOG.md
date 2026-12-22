@@ -213,6 +213,9 @@ on result masking, or on a `sql_policy`.
   `DELETE` or `MERGE` can read a table that a `sql_policy` rule denies.
 - A quoted column with a lowercase non-ASCII letter, such as `"Xä"`, is mistaken for
   the unquoted name `xä`. Oracle reads that as `XÄ` and runs a function of that name.
+- A `TIMESTAMP WITH LOCAL TIME ZONE` column comes back shifted by the database's own
+  time zone when `SELECT DBTIMEZONE FROM dual` is not `+00:00`. Until 0.12.0, read it
+  as `CAST(col AS TIMESTAMP(9) WITH TIME ZONE)`. 0.11.0 does the same.
 
 ## [0.11.0] — 2026-09-17
 
