@@ -91,57 +91,78 @@ fn externally_rederives_a_sample_verdict_and_confirms_its_bound_audit_hash() {
     assert_eq!(verified.observed_scn, Some(42_000_001));
 }
 
+/// The classifier that issued the certificates in the two signed records below.
+const SIGNED_WITH_CLASSIFIER: &str = "oraclemcp-guard/0.11.0;registry=1";
+
+/// A record signed by an older audit schema keeps its hash and its signature in
+/// every later release. The certificate in it belongs to the classifier that
+/// issued it, so another classifier version must refuse it instead of guessing.
+fn assert_signed_record_stays_authentic(schema_version: u16, entry_hash: &str, signature: &str) {
+    let sql = "SELECT 1 FROM dual";
+    let (current, mut record, key) = evidence_for(sql);
+    let mut issued = current.clone();
+    issued.classifier_version = SIGNED_WITH_CLASSIFIER.to_owned();
+    record.schema_version = schema_version;
+    record.verdict_certificate_core_hash = Some(issued.core_hash());
+    record.entry_hash = entry_hash.to_owned();
+    record.signature = Some(signature.to_owned());
+    assert!(record.hash_is_valid(), "schema {schema_version} hash");
+    assert!(
+        record.signature_is_valid(&key),
+        "schema {schema_version} signature"
+    );
+
+    let verify = |certificate: VerdictCertificate, record: &AuditRecord| {
+        let certificate = certificate
+            .bind_to_persisted_audit(
+                &record.sql_sha256,
+                record.verdict_certificate_core_hash.as_deref(),
+                &record.entry_hash,
+            )
+            .unwrap();
+        verify_verdict(VerdictEvidence {
+            sql,
+            certificate: &certificate,
+            audit_record: record,
+            audit_keys: std::slice::from_ref(&key),
+        })
+        .map(|verified| verified.audit_entry_hash)
+    };
+    let expected = if current.classifier_version == SIGNED_WITH_CLASSIFIER {
+        Ok(entry_hash.to_owned())
+    } else {
+        Err(VerdictVerificationError::UnsupportedClassifierVersion)
+    };
+    assert_eq!(verify(issued, &record), expected);
+
+    // The current classifier accepts the schema itself: with a hash that is not
+    // the record's own, verification gets past the schema check and stops there.
+    record.verdict_certificate_core_hash = Some(current.core_hash());
+    record.entry_hash = format!("sha256:{}", "0".repeat(64));
+    assert_eq!(
+        verify(current, &record),
+        Err(VerdictVerificationError::AuditRecordHashInvalid)
+    );
+}
+
 #[test]
 fn verifies_pre_quarantine_schema_certificate() {
-    let sql = "SELECT 1 FROM dual";
-    let (certificate, mut record, key) = evidence_for(sql);
     // Signed by the v14 writer at 930ef73a for the deterministic input above.
-    record.schema_version = 14;
-    record.entry_hash =
-        "sha256:48b2809bd601e0da772a7165e81854e5a577ad4072cde569555633df190b79e3".into();
-    record.signature =
-        Some("hmac-sha256:a594278b5ecb3718f85546a9cfccc3d5b9e586b17ea26f87a8651de01aac69c1".into());
-    let certificate = certificate
-        .bind_to_persisted_audit(
-            &record.sql_sha256,
-            record.verdict_certificate_core_hash.as_deref(),
-            &record.entry_hash,
-        )
-        .unwrap();
-    let verified = verify_verdict(VerdictEvidence {
-        sql,
-        certificate: &certificate,
-        audit_record: &record,
-        audit_keys: &[key],
-    })
-    .unwrap();
-    assert_eq!(verified.audit_entry_hash, record.entry_hash);
+    assert_signed_record_stays_authentic(
+        14,
+        "sha256:48b2809bd601e0da772a7165e81854e5a577ad4072cde569555633df190b79e3",
+        "hmac-sha256:a594278b5ecb3718f85546a9cfccc3d5b9e586b17ea26f87a8651de01aac69c1",
+    );
 }
 
 #[test]
 fn verifies_schema_15_certificate_after_scoped_grant_schema_upgrade() {
-    let sql = "SELECT 1 FROM dual";
-    let (certificate, mut record, key) = evidence_for(sql);
     // v15 binds the v14 record above and the absent custom-tool evidence.
-    record.schema_version = 15;
-    record.entry_hash =
-        "sha256:175bf6d822786ee9973dbb2f7f5c8039f876aa33f47eed36be05c7c81fb5044a".into();
-    record.signature =
-        Some("hmac-sha256:4d83611d58afa353d6649d71cc589b3b9cf90ca715916b2dbc2515555ba0a9db".into());
-    let certificate = certificate
-        .bind_to_persisted_audit(
-            &record.sql_sha256,
-            record.verdict_certificate_core_hash.as_deref(),
-            &record.entry_hash,
-        )
-        .unwrap();
-    verify_verdict(VerdictEvidence {
-        sql,
-        certificate: &certificate,
-        audit_record: &record,
-        audit_keys: &[key],
-    })
-    .unwrap();
+    assert_signed_record_stays_authentic(
+        15,
+        "sha256:175bf6d822786ee9973dbb2f7f5c8039f876aa33f47eed36be05c7c81fb5044a",
+        "hmac-sha256:4d83611d58afa353d6649d71cc589b3b9cf90ca715916b2dbc2515555ba0a9db",
+    );
 }
 
 #[test]

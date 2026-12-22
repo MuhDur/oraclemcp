@@ -159,6 +159,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   else. Rotated logs named like `audit.jsonl.1` may stay there.
 - **Windows: a state path through a junction, symbolic link or mounted folder is
   refused.** The error names the folder. Set `XDG_STATE_HOME` to the real path.
+- **Windows: no repair command for a name that ends in a dot or a space.**
+  Windows would apply it to a different path, so the error only names the path.
 - While a `sql_policy` has a rule that selects a schema or object, every
   statement with a subquery is refused, whichever tables it names.
 - Reads that call Oracle Text `CONTAINS(...)`, `COLLECT(...)`, `JSON(...)` or the

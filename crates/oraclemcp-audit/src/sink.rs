@@ -1511,10 +1511,14 @@ fn windows_repair_refusal(
 
 /// Whether cmd.exe and PowerShell both leave the double-quoted path as it is.
 /// U+201C to U+201E close a PowerShell string; U+FFFD marks a name that could
-/// not be shown exactly.
+/// not be shown exactly. Without the verbatim prefix, Windows drops dots and
+/// spaces at the end of a name, so the commands would change another path.
 #[cfg(any(test, windows))]
 fn is_plain_windows_shell_path(path: &str) -> bool {
     !path.ends_with('\\')
+        && !path
+            .split(['\\', '/'])
+            .any(|name| name.ends_with(['.', ' ']))
         && !path.contains([
             '$', '`', '%', '"', '\u{201c}', '\u{201d}', '\u{201e}', '\u{fffd}',
         ])
@@ -6570,6 +6574,9 @@ mod tests {
             r"C:\a`b",
             r"C:\%TEMP%\state",
             r"C:\state\",
+            r"C:\state.",
+            r"C:\state \audit",
+            r"C:\state.\audit",
             "C:\\a\u{201d}b",
         ] {
             let text =
