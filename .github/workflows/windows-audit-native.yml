@@ -1,8 +1,4 @@
-# The operator uses this exact-SHA verdict to verify Windows audit ACL
-# hardening (.12.1) before the 0.12 release. The observed defect is the
-# elevated runner's TokenOwner differing from TokenUser on fresh objects.
-# Remove this manual lane when the regular Windows workspace job is required
-# on main again.
+# Throw-away probe: which takeown/icacls commands repair a directory we cannot use.
 name: Windows audit native proof
 
 on:
@@ -18,30 +14,81 @@ permissions:
 
 jobs:
   windows-audit-native:
-    name: Windows audit native workspace
+    name: Windows takeown probe
     runs-on: windows-latest
-    timeout-minutes: 110
-    env:
-      RUSTC_WRAPPER: ""
-      CARGO_PROFILE_TEST_DEBUG: "0"
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Verify exact source revision
+      - name: Probe
         shell: pwsh
-        env:
-          EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
-          $actual = git rev-parse HEAD
-          if ($actual -ne $env:EXPECTED_SHA) {
-            throw "Windows proof checked out $actual, expected $env:EXPECTED_SHA"
+          $ErrorActionPreference = "Continue"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $base = Join-Path $env:RUNNER_TEMP "probe"
+          New-Item -ItemType Directory $base | Out-Null
+          $n = 0
+          $script = Join-Path $base "run.cmd"
+          takeown /? | ForEach-Object { Write-Output "HELP $_" }
+          function Run([string]$cmd) {
+            Set-Content -LiteralPath $script "@$cmd <nul" -Encoding ascii
+            $out = & cmd.exe /D /C $script 2>&1
+            $code = $LASTEXITCODE
+            Write-Output "    [$code] $cmd"
+            $out | Where-Object { "$_".Trim() } | ForEach-Object { Write-Output "        $_" }
           }
-      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
-        with:
-          toolchain: nightly-2026-05-11
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          cache-on-failure: true
-      - name: Test Windows workspace libraries and binaries
-        run: cargo test --workspace --lib --bins
+          function Quiet([string]$cmd) {
+            Set-Content -LiteralPath $script "@$cmd" -Encoding ascii
+            $out = & cmd.exe /D /C $script 2>&1
+            if ($LASTEXITCODE -ne 0) { Write-Output "    FIXTURE FAILED [$LASTEXITCODE] $cmd :: $out" }
+          }
+          function Show([string]$label, [string]$path) {
+            try {
+              $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
+              Write-Output "    $label $($acl.Sddl)"
+            } catch { Write-Output "    $label UNREADABLE $($_.Exception.Message)" }
+          }
+          $variants = [ordered]@{
+            "takeown_root_only"  = @('takeown /F "{0}" /A')
+            "root_and_grant"     = @('takeown /F "{0}" /A', 'icacls "{0}" /grant "*{1}:(OI)(CI)F"')
+            "root_grant_R_skip"  = @('takeown /F "{0}" /A', 'icacls "{0}" /grant "*{1}:(OI)(CI)F"', 'takeown /F "{0}" /A /R /SKIPSL')
+            "root_grant_R"       = @('takeown /F "{0}" /A', 'icacls "{0}" /grant "*{1}:(OI)(CI)F"', 'takeown /F "{0}" /A /R')
+            "R_skip_DY_grant"    = @('takeown /F "{0}" /A /R /SKIPSL /D Y', 'icacls "{0}" /grant "*{1}:(OI)(CI)F"')
+          }
+          foreach ($protected in @($false, $true)) {
+            foreach ($link in @("none", "junction", "symlinkd", "symlink")) {
+              foreach ($name in $variants.Keys) {
+                $n++
+                $dir = Join-Path $base "c$n"
+                $state = Join-Path $dir "state dir"
+                $outside = Join-Path $dir "outside"
+                New-Item -ItemType Directory (Join-Path $state "objects") -Force | Out-Null
+                New-Item -ItemType Directory $outside | Out-Null
+                Set-Content (Join-Path $state "objects\log.jsonl") "1"
+                Set-Content (Join-Path $state "lock") "1"
+                Set-Content (Join-Path $outside "theirs") "1"
+                Write-Output "=== protected=$protected link=$link $name"
+                Quiet "icacls `"$state`" /setowner *S-1-5-19 /T"
+                Quiet "icacls `"$outside`" /setowner *S-1-5-19 /T"
+                switch ($link) {
+                  "junction" { Quiet "mklink /J `"$state\objects\link`" `"$outside`"" }
+                  "symlinkd" { Quiet "mklink /D `"$state\objects\link`" `"$outside`"" }
+                  "symlink"  { Quiet "mklink `"$state\objects\link`" `"$outside\theirs`"" }
+                }
+                if ($protected) {
+                  Quiet "icacls `"$state\objects\log.jsonl`" /inheritance:r /grant *S-1-5-19:F"
+                  Quiet "icacls `"$state\objects`" /inheritance:r /grant *S-1-5-19:(OI)(CI)F"
+                }
+                Quiet "icacls `"$state`" /inheritance:r /grant *S-1-5-19:(OI)(CI)F"
+                $before = (Get-Acl $outside).Sddl + (Get-Acl (Join-Path $outside "theirs")).Sddl
+                foreach ($c in $variants[$name]) { Run ($c -f $state, $me) }
+                Show "root   " $state
+                Show "lock   " (Join-Path $state "lock")
+                Show "objects" (Join-Path $state "objects")
+                Show "log    " (Join-Path $state "objects\log.jsonl")
+                $after = (Get-Acl $outside).Sddl + (Get-Acl (Join-Path $outside "theirs")).Sddl
+                Write-Output "    OUTSIDE_CHANGED=$($before -ne $after)"
+                if ($before -ne $after) { Write-Output "      before $before"; Write-Output "      after  $after" }
+              }
+            }
+          }
+          exit 0
