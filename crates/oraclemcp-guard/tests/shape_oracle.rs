@@ -118,7 +118,7 @@ fn flashback_and_partition_values_join_the_block_predicate() {
 
     let mut keyed = table(&["APP", "ORDERS"], None);
     if let ShapeSource::Table { partition, .. } = &mut keyed.source {
-        *partition = Some(ShapePartition::For(vec![name(&["STATUS"])]));
+        *partition = Some(ShapePartition::For(vec![ShapeExpr::Literal]));
     }
     let sql = render(query(select(
         vec![ShapeSelectItem::Wildcard],
@@ -127,8 +127,43 @@ fn flashback_and_partition_values_join_the_block_predicate() {
     .unwrap();
     assert_eq!(
         sql,
-        "SELECT * FROM APP.ORDERS WHERE COALESCE(STATUS) IS NOT NULL"
+        "SELECT * FROM APP.ORDERS WHERE COALESCE(0) IS NOT NULL"
     );
+}
+
+/// No column is visible in these modifiers, so Oracle calls the function of that
+/// name. In the block's predicate it would pass as a column.
+#[test]
+fn a_name_in_a_table_modifier_refuses_the_statement() {
+    let scalar = ShapeExpr::Subquery {
+        kind: ShapeSubqueryKind::Scalar,
+        query: Box::new(query(select(
+            vec![item(name(&["ID"]))],
+            vec![from(table(&["APP", "ITEMS"], None))],
+        ))),
+    };
+    for value in [
+        name(&["STATUS"]),
+        name(&["o", "STATUS"]),
+        ShapeExpr::Group(vec![ShapeExpr::Literal, name(&["STATUS"])]),
+        ShapeExpr::Call {
+            name: vec![ident("NVL")],
+            builtin: true,
+            args: vec![name(&["STATUS"])],
+        },
+        scalar,
+    ] {
+        let mut flashback = table(&["APP", "ORDERS"], Some("o"));
+        flashback.flashback = vec![value.clone()];
+        let mut keyed = table(&["APP", "ORDERS"], Some("o"));
+        if let ShapeSource::Table { partition, .. } = &mut keyed.source {
+            *partition = Some(ShapePartition::For(vec![value]));
+        }
+        for source in [flashback, keyed] {
+            let block = select(vec![item(name(&["o", "ID"]))], vec![from(source)]);
+            assert_eq!(render(query(block)), None);
+        }
+    }
 }
 
 #[test]

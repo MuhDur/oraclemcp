@@ -20,10 +20,12 @@
 
 use std::fmt::Write as _;
 
-use sqlparser::ast::Statement;
+use sqlparser::ast::{Ident, Statement};
 use sqlparser::dialect::OracleDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
+
+use crate::classifier::{BuiltinIdentifierContext, is_semantic_builtin_identifier};
 
 /// Deepest parenthesis nesting a statement may have before any shape oracle
 /// is consulted. A grammar-backed oracle parses by recursive descent, so its
@@ -344,16 +346,13 @@ fn render_query(query: &ShapeQuery, out: &mut String) -> Option<()> {
         out.push_str(" ORDER BY ");
         list(&order_by, out, render_expr)?;
     }
-    // Row limits carry no names or subqueries in the supported subset; one
-    // that did could not be placed in its block.
-    let mut row_limit = query.row_limit.clone();
-    if let ShapeBranch::Select(select) = &query.first {
-        row_limit.extend(select.row_limit.iter().cloned());
-    }
-    if row_limit.iter().any(|expr| !is_name_free(expr)) {
-        return None;
-    }
-    Some(())
+    refuse_names_in_row_limit(&query.row_limit)
+}
+
+/// The rendered statement has no row limit, so nothing would judge a name or a
+/// subquery in it.
+fn refuse_names_in_row_limit(row_limit: &[ShapeExpr]) -> Option<()> {
+    row_limit.iter().all(is_name_free).then_some(())
 }
 
 fn render_branch(branch: &ShapeBranch, out: &mut String) -> Option<()> {
@@ -372,6 +371,7 @@ fn render_select(select: &ShapeSelect, out: &mut String) -> Option<()> {
     if select.items.is_empty() || select.from.is_empty() {
         return None;
     }
+    refuse_names_in_row_limit(&select.row_limit)?;
     out.push_str("SELECT ");
     if select.distinct {
         out.push_str("DISTINCT ");
@@ -444,6 +444,23 @@ fn render_item(item: &ShapeSelectItem, out: &mut String) -> Option<()> {
     Some(())
 }
 
+/// Whether a value of a table modifier names something. No column is visible in
+/// `AS OF` or `PARTITION FOR`, so Oracle would call the function of that name.
+fn needs_a_column(value: &ShapeExpr) -> bool {
+    match value {
+        ShapeExpr::Literal | ShapeExpr::Star => false,
+        ShapeExpr::Name(parts) => !matches!(parts.as_slice(), [part] if !part.quoted
+        && is_semantic_builtin_identifier(
+            &Ident::new(part.text.as_str()),
+            BuiltinIdentifierContext::default(),
+        )),
+        ShapeExpr::Call { args, .. } => args.iter().any(needs_a_column),
+        ShapeExpr::Group(parts) => parts.iter().any(needs_a_column),
+        // Rendered into the predicate, it would see the block's columns.
+        ShapeExpr::Subquery { .. } => true,
+    }
+}
+
 fn render_table_ref(
     table: &ShapeTableRef,
     out: &mut String,
@@ -462,7 +479,12 @@ fn render_table_ref(
             match partition {
                 // A partition name is not a value; the relation is the table.
                 None | Some(ShapePartition::Named(_)) => {}
-                Some(ShapePartition::For(keys)) => extra.extend(keys.iter().cloned()),
+                Some(ShapePartition::For(keys)) => {
+                    if keys.iter().any(needs_a_column) {
+                        return None;
+                    }
+                    extra.extend(keys.iter().cloned());
+                }
             }
         }
         ShapeSource::Derived(query) => {
@@ -470,6 +492,9 @@ fn render_table_ref(
             render_query(query, out)?;
             out.push(')');
         }
+    }
+    if table.flashback.iter().any(needs_a_column) {
+        return None;
     }
     extra.extend(table.flashback.iter().cloned());
     if let Some(alias) = &table.alias {

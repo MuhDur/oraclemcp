@@ -4,6 +4,7 @@
 //! its existing order. Later guard work can strengthen that proof here without
 //! giving a served tool a raw query capability.
 
+use super::policy_scope::PolicyScope;
 use super::*;
 use oraclemcp_db::{
     FgaEvidence, FgaEvidencePolicy, PlanStatementId, ReadPlanProofError, ReadQueryProvenance,
@@ -705,6 +706,8 @@ pub(super) struct ResolvedRead {
     pub(super) fga_evidence: FgaEvidence,
     pub(super) relation_security: Vec<RelationSecurityObservation>,
     pub(super) view_proofs: Vec<oraclemcp_audit::AuditViewProof>,
+    /// Owner and name of every object the proof followed, views included.
+    pub(super) view_objects: Vec<(String, String)>,
 }
 
 /// Per-read proof policy supplied by the active dispatcher profile.
@@ -857,6 +860,11 @@ async fn resolve_query_block_read_with_routines(
     let relations = proof.relations.clone();
     let fga_evidence = proof.fga_evidence;
     let relation_security = proof.relation_security.clone();
+    let view_objects = proof
+        .view_proofs
+        .iter()
+        .map(|proof| (proof.identity.owner.clone(), proof.identity.name.clone()))
+        .collect();
     let view_proofs = if proof
         .view_proofs
         .iter()
@@ -928,7 +936,19 @@ async fn resolve_query_block_read_with_routines(
         fga_evidence,
         relation_security,
         view_proofs,
+        view_objects,
     })
+}
+
+/// The SQL a read outside `oracle_query` runs under the policy of the profile it reads.
+fn govern_read_sql(
+    scope: &PolicyScope<'_>,
+    sql: &str,
+    session: &SessionLevelState,
+) -> Result<String, ErrorEnvelope> {
+    let base = READ_PRECHECK_CLASSIFIER.classify(sql);
+    let admission = scope.admit_read(&READ_PRECHECK_CLASSIFIER, &base, sql, session)?;
+    Ok(admission.effective_sql.unwrap_or_else(|| sql.to_owned()))
 }
 
 fn fga_refusal(code: &'static str) -> ErrorEnvelope {
@@ -1077,17 +1097,34 @@ pub(super) struct AdmittedWitnessRead {
     binds: Vec<OracleBind>,
 }
 
+/// A preview witness as the caller wrote it, with the policy it is read under.
+pub(super) struct WitnessRequest<'a> {
+    pub(super) sql: &'a str,
+    pub(super) binds: Vec<OracleBind>,
+    pub(super) active_profile: Option<&'a str>,
+    pub(super) policy_scope: PolicyScope<'a>,
+    pub(super) session: &'a SessionLevelState,
+}
+
 impl AdmittedWitnessRead {
     pub(super) async fn admit(
         cx: &Cx,
         conn: &dyn OracleConnection,
         cache: &OracleCatalogResolverCache,
-        sql: String,
-        binds: Vec<OracleBind>,
+        request: WitnessRequest<'_>,
     ) -> Result<Self, ErrorEnvelope> {
+        let WitnessRequest {
+            sql,
+            binds,
+            active_profile,
+            policy_scope,
+            session,
+        } = request;
+        let policy_sql = govern_read_sql(&policy_scope, sql, session)?;
+        let sql = with_audit_marker(&policy_sql, active_profile, "oracle_preview_dml");
         // A preview-DML witness belongs to the write ladder, which R36 leaves
         // unchanged: it still requires proven FGA evidence.
-        resolve_query_block_read_with_security_policy(
+        let read = resolve_query_block_read_with_security_policy(
             cx,
             conn,
             cache,
@@ -1101,6 +1138,7 @@ impl AdmittedWitnessRead {
             },
         )
         .await?;
+        policy_scope.ensure_read_seen(&policy_sql, &read)?;
         Ok(Self { sql, binds })
     }
 
@@ -1499,13 +1537,16 @@ impl<'a> GuardedReadExecutor<'a> {
             } else {
                 read_precheck.classify(&parsed.sql)
             };
-            let policy = apply_sql_policy(
-                sql_policy.as_ref(),
-                current_schema.as_deref(),
-                context.principal_key(),
+            let policy_scope = PolicyScope {
+                policy: sql_policy.as_ref(),
+                current_schema: current_schema.as_deref(),
+                principal: context.principal_key(),
+            };
+            let policy = policy_scope.admit_read(
                 &engine_proof.precheck,
                 &base_decision,
                 &parsed.sql,
+                scoped_level,
             )?;
             let policy_sql = policy
                 .effective_sql
@@ -1565,7 +1606,12 @@ impl<'a> GuardedReadExecutor<'a> {
                 ),
                 Some(Arc::clone(&engine_proof.oracle)),
             )
-            .await;
+            .await
+            .and_then(|read| {
+                policy_scope.ensure_read_seen(&policy_sql, &read)?;
+                policy_scope.ensure_routine_reads_seen(&engine_proof)?;
+                Ok(read)
+            });
             let (
                 gate,
                 verdict_certificate,
@@ -1892,13 +1938,16 @@ impl<'a> GuardedReadExecutor<'a> {
                         .prepare(cx, state.conn.as_ref(), &state.catalog_cache, &parsed.sql)
                         .await,
                 );
-                let policy = apply_sql_policy(
-                    sql_policy.as_ref(),
-                    current_schema.as_deref(),
-                    context.principal_key(),
+                let policy_scope = PolicyScope {
+                    policy: sql_policy.as_ref(),
+                    current_schema: current_schema.as_deref(),
+                    principal: context.principal_key(),
+                };
+                let policy = policy_scope.admit_read(
                     &engine_proof.precheck,
                     &engine_proof.precheck.classify(&parsed.sql),
                     &parsed.sql,
+                    &scoped_level,
                 )?;
                 let policy_sql = policy
                     .effective_sql
@@ -1923,7 +1972,12 @@ impl<'a> GuardedReadExecutor<'a> {
                     },
                     Some(Arc::clone(&engine_proof.oracle)),
                 )
-                .await;
+                .await
+                .and_then(|read| {
+                    policy_scope.ensure_read_seen(&policy_sql, &read)?;
+                    policy_scope.ensure_routine_reads_seen(&engine_proof)?;
+                    Ok(read)
+                });
                 let (
                     gate,
                     verdict_certificate,
@@ -2902,8 +2956,11 @@ impl OracleDispatcher {
             fga_evidence_policy,
             require_security_feature_evidence,
             trusted_views,
+            policy_scope,
+            session,
         } = request;
-        let executed_sql = with_audit_marker(sql, active_profile, "oracle_diff");
+        let policy_sql = govern_read_sql(&policy_scope, sql, session)?;
+        let executed_sql = with_audit_marker(&policy_sql, active_profile, "oracle_diff");
         let admitted = resolve_read_only_relations_with_security_policy(
             cx,
             observed_conn,
@@ -2914,6 +2971,7 @@ impl OracleDispatcher {
             trusted_views,
         )
         .await?;
+        policy_scope.ensure_read_seen(&policy_sql, &admitted)?;
         let relations = admitted.relations;
         append_view_proof_admission_audit(
             cx,
@@ -3057,6 +3115,7 @@ impl OracleDispatcher {
             subject,
             budget,
             infer_key,
+            principal,
         } = request;
 
         let lease = match self
@@ -3115,7 +3174,22 @@ impl OracleDispatcher {
                 quarantine: None,
                 provenance: ReadQueryProvenance::CallerRead,
             };
-            let executed_sql = with_audit_marker(sql, Some(profile), "oracle_diff");
+            // The side's own profile decides its SQL policy too.
+            let current_schema = match policy.sql_policy {
+                Some(_) => describe_conn(cx, &observed)
+                    .await
+                    .ok()
+                    .and_then(|info| info.current_schema)
+                    .map(|schema| schema.to_ascii_uppercase()),
+                None => None,
+            };
+            let policy_scope = PolicyScope {
+                policy: policy.sql_policy.as_ref(),
+                current_schema: current_schema.as_deref(),
+                principal,
+            };
+            let policy_sql = govern_read_sql(&policy_scope, sql, &policy.level)?;
+            let executed_sql = with_audit_marker(&policy_sql, Some(profile), "oracle_diff");
             let catalog_cache = OracleCatalogResolverCache::new();
             // The side's own profile decides its FGA evidence rule.
             let admitted = resolve_read_only_relations_with_security_policy(
@@ -3128,6 +3202,7 @@ impl OracleDispatcher {
                 policy.trusted_views.as_ref(),
             )
             .await?;
+            policy_scope.ensure_read_seen(&policy_sql, &admitted)?;
             let relations = admitted.relations;
             append_view_proof_admission_audit(
                 cx,
@@ -3381,7 +3456,7 @@ mod fga_shape_tests {
 
     #[test]
     fn generated_sample_shape_is_eligible_for_semantic_read_proof() {
-        let sql = "SELECT * FROM (SELECT * FROM APP.ORDERS) WHERE ROWNUM <= :1";
+        let sql = "SELECT * FROM APP.ORDERS WHERE ROWNUM <= :1";
         let preliminary = READ_PRECHECK_CLASSIFIER.classify(sql);
         ensure_read_only_decision(preliminary).expect("sample shape must pass read precheck");
         semantic_read_plan_checked(sql).expect("sample shape must have a semantic read plan");

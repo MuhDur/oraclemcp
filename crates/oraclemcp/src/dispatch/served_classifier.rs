@@ -214,6 +214,8 @@ impl Default for RoutineReadPolicy {
 pub(super) struct ClosureBinding {
     closure: RoutineClosure,
     key: ClosureFactKey,
+    /// Owner and name of every table and view the closure reads.
+    reads: Vec<(String, String)>,
     #[cfg(feature = "plsql-intelligence")]
     sql_columns: plsql_engine::SqlColumnEvidence,
     #[cfg(feature = "plsql-intelligence")]
@@ -248,6 +250,11 @@ pub(super) struct CallEffects {
 }
 
 impl PreparedClassifier {
+    /// Owner and name of every table and view the statement's functions read.
+    pub(super) fn routine_reads(&self) -> impl Iterator<Item = &(String, String)> {
+        self.bindings.iter().flat_map(|binding| &binding.reads)
+    }
+
     /// The effects of every routine `sql` calls, exactly as this profile
     /// generation's served engine proved them; None when it calls none. A
     /// statement that cannot be parsed, or a CALL statement, may call anything
@@ -455,9 +462,13 @@ impl PreparedClassifier {
                         .await
                         .map_err(|_| stale())?;
                 }
-                engine::prove_read_dependencies(cx, conn, &cache, &current, &self.read_policy)
-                    .await
-                    .map_err(|_| stale())?;
+                let reads =
+                    engine::prove_read_dependencies(cx, conn, &cache, &current, &self.read_policy)
+                        .await
+                        .map_err(|_| stale())?;
+                if reads != binding.reads {
+                    return Err(stale());
+                }
             }
         }
         self.require_current_generation()
@@ -713,7 +724,7 @@ mod engine {
                 root = Some(exact);
             }
             let root = root.ok_or("routine_identity_unresolved")?;
-            let (closure, facts, sources) =
+            let (closure, facts, sources, reads) =
                 load_closure(cx, conn, cache, root.clone(), policy).await?;
             let sql_columns = source_columns(cx, conn, &facts).await;
             let package_specs = package_specs(cx, conn, &facts).await?;
@@ -722,6 +733,7 @@ mod engine {
             bindings.push(ClosureBinding {
                 closure,
                 key: facts.key,
+                reads,
                 sql_columns,
                 package_specs,
                 calls: resolutions,
@@ -790,13 +802,21 @@ mod engine {
         Ok(())
     }
 
+    /// A closure with its facts, its sources and the tables and views it reads.
+    type LoadedClosure = (
+        RoutineClosure,
+        ClosureFacts,
+        Vec<(MemberFact, String)>,
+        Vec<(String, String)>,
+    );
+
     async fn load_closure(
         cx: &Cx,
         conn: &dyn OracleConnection,
         cache: &OracleCatalogResolverCache,
         root: RoutineRef,
         policy: &RoutineReadPolicy,
-    ) -> Result<(RoutineClosure, ClosureFacts, Vec<(MemberFact, String)>), &'static str> {
+    ) -> Result<LoadedClosure, &'static str> {
         let mut closure = RoutineClosure {
             root: root.clone(),
             members: Vec::new(),
@@ -865,7 +885,7 @@ mod engine {
         let facts = extract_closure_facts(cx, conn, &closure, Some(cache.generation().0))
             .await
             .map_err(|_| "catalog_incomplete")?;
-        prove_read_dependencies(cx, conn, cache, &facts, policy).await?;
+        let reads = prove_read_dependencies(cx, conn, cache, &facts, policy).await?;
         let mut sources = Vec::new();
         for member in &facts.members {
             if member
@@ -881,7 +901,7 @@ mod engine {
                 .map_err(|_| "source_unbound")?;
             sources.push((member.clone(), source));
         }
-        Ok((closure, facts, sources))
+        Ok((closure, facts, sources, reads))
     }
 
     pub(super) async fn prove_read_dependencies(
@@ -890,7 +910,8 @@ mod engine {
         cache: &OracleCatalogResolverCache,
         facts: &ClosureFacts,
         policy: &RoutineReadPolicy,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Vec<(String, String)>, &'static str> {
+        let mut reads = Vec::new();
         for dependency in &facts.dependencies {
             if matches!(dependency.object_type.as_str(), "TABLE" | "VIEW") {
                 if !simple(&dependency.owner) || !simple(&dependency.name) {
@@ -900,7 +921,7 @@ mod engine {
                     "SELECT * FROM \"{}\".\"{}\"",
                     dependency.owner, dependency.name
                 );
-                read_executor::resolve_query_block_read_with_security_policy(
+                let read = read_executor::resolve_query_block_read_with_security_policy(
                     cx,
                     conn,
                     cache,
@@ -910,9 +931,11 @@ mod engine {
                 )
                 .await
                 .map_err(|_| "dependency_read_effects_unproven")?;
+                reads.push((dependency.owner.clone(), dependency.name.clone()));
+                reads.extend(read.view_objects);
             }
         }
-        Ok(())
+        Ok(reads)
     }
 
     fn qualified_source(member: &MemberFact, source: &str) -> Result<String, &'static str> {
@@ -2177,6 +2200,7 @@ mod generation_tests {
             proof.bindings.push(ClosureBinding {
                 closure: closure.clone(),
                 key: key.clone(),
+                reads: Vec::new(),
                 #[cfg(feature = "plsql-intelligence")]
                 sql_columns,
                 #[cfg(feature = "plsql-intelligence")]
@@ -2194,6 +2218,28 @@ mod generation_tests {
                 .await
                 .unwrap();
             assert_eq!(conn.executions.swap(0, Ordering::SeqCst), 1);
+
+            // A rule on a table that only the function reads.
+            proof.bindings[0].reads = vec![("APP".into(), "EMPLOYEES".into())];
+            for (object, refused) in [("EMPLOYEES", true), ("ORDERS", false)] {
+                let policy: oraclemcp_guard::SqlPolicyConfig =
+                    serde_json::from_value(serde_json::json!({
+                        "version": 1,
+                        "rules": [{
+                            "id": "deny",
+                            "match": { "schema": "APP", "object": object, "verb": "select" },
+                            "effect": { "kind": "deny" },
+                        }],
+                    }))
+                    .unwrap();
+                let scope = crate::dispatch::policy_scope::PolicyScope {
+                    policy: Some(&policy),
+                    current_schema: Some("APP"),
+                    principal: None,
+                };
+                assert_eq!(scope.ensure_routine_reads_seen(&proof).is_err(), refused);
+            }
+            proof.bindings[0].reads.clear();
 
             conn.changed_schema.store(true, Ordering::SeqCst);
             let context = cache

@@ -2419,10 +2419,11 @@ async fn prove_semantic_read_plan_inner(
                 }
             }
             if block.parent.is_some() && !local_scope_binds_value_qualifier(block, name) {
-                let mut ancestor = block.parent;
-                while let Some(id) = ancestor {
+                let mut found = false;
+                for id in plan.outer_scopes(block.id) {
                     let outer = &plan.blocks[id.0];
                     if projected_from_local_source(plan, outer, name) {
+                        found = true;
                         break;
                     }
                     let outer_context = cache
@@ -2443,11 +2444,11 @@ async fn prove_semantic_read_plan_inner(
                         && object.kind == CatalogObjectKind::Column
                     {
                         proved_value_columns.insert(name.clone());
+                        found = true;
                         break;
                     }
-                    ancestor = outer.parent;
                 }
-                if ancestor.is_some() {
+                if found {
                     continue;
                 }
             }
@@ -6054,6 +6055,7 @@ mod tests {
     #[test]
     fn dictionary_queries_bind_every_dynamic_identifier_and_bound_every_result() {
         assert!(OBJECTS_SQL.contains("owner = :1 AND object_name = :2"));
+        assert!(OBJECTS_SQL.contains("subobject_name IS NULL"));
         assert!(OBJECTS_SQL.contains("ROWNUM <= :3"));
         assert!(SYNONYMS_SQL.contains("s.owner = :1 AND s.synonym_name = :2"));
         assert!(SYNONYMS_SQL.contains("ROWNUM <= :3"));

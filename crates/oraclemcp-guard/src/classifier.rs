@@ -32,7 +32,7 @@
 //! `ProvenReadOnly` is classified ≥ `Guarded`. The batch danger is the max over
 //! statements; any `Forbidden` sub-statement rejects the whole batch.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -1666,7 +1666,9 @@ impl StatementClass {
 }
 
 /// Known Oracle SQL built-in functions that are pure (never trigger the UDF
-/// purity consult). Anything *not* here that is called as `ident(` is treated
+/// purity consult). Every name must be one Oracle binds to the built-in even when
+/// the schema has a routine of that name, so `extract` is not here: only its
+/// `EXTRACT(field FROM …)` form is grammar. Anything *not* here that is called as `ident(` is treated
 /// as a user-defined function → consult the oracle (default `Unknown`).
 fn is_builtin_function(name: &str, verified_local_vector_embedding: bool) -> bool {
     const BUILTINS: &[&str] = &[
@@ -1706,7 +1708,6 @@ fn is_builtin_function(name: &str, verified_local_vector_embedding: bool) -> boo
         "sqrt",
         "greatest",
         "least",
-        "extract",
         "row_number",
         "rank",
         "dense_rank",
@@ -1728,6 +1729,46 @@ fn is_builtin_function(name: &str, verified_local_vector_embedding: bool) -> boo
         "exists",
         "cardinality",
         "vector_distance",
+        "convert",
+        "corr",
+        "covar_pop",
+        "covar_samp",
+        "cume_dist",
+        "current_date",
+        "current_timestamp",
+        "deref",
+        "exp",
+        "first_value",
+        "grouping",
+        "lag",
+        "last_value",
+        "lead",
+        "ln",
+        "log",
+        "nth_value",
+        "ntile",
+        "percent_rank",
+        "percentile_cont",
+        "percentile_disc",
+        "regr_avgx",
+        "regr_avgy",
+        "regr_count",
+        "regr_intercept",
+        "regr_r2",
+        "regr_slope",
+        "regr_sxx",
+        "regr_sxy",
+        "regr_syy",
+        "remainder",
+        "stddev_pop",
+        "stddev_samp",
+        "translate",
+        "var_pop",
+        "var_samp",
+        "ref",
+        "set",
+        "value",
+        "width_bucket",
     ];
     let name = name.to_ascii_lowercase();
     BUILTINS.contains(&name.as_str())
@@ -1897,26 +1938,294 @@ fn exact_oracle_oson_index_expression(expression: &str) -> bool {
         && matches!(tokens[15], Token::RParen)
 }
 
-/// Keyword-collision identifiers that, when used as a **bare** `name(` call, are
-/// genuine routine-name candidates rather than SQL syntax. These are the
-/// non-reserved Oracle words an agent can legally define a side-effecting UDF /
-/// package member under (PURGE/MERGE/DELETE/COMMENT/ANALYZE/REFRESH/…). The old
-/// blanket `keyword != NoKeyword { continue }` fail-OPENED *all* of them straight
-/// to `Safe`; routing them through `is_builtin_function` + the purity consult
-/// closes that hole (oracle-ajm2.1).
+/// Words that are syntax in an Oracle query. Oracle reserves few of them, so even
+/// these can name a routine; see [`QueryWords`].
+#[rustfmt::skip]
+const ORACLE_SYNTAX_WORDS: &[&str] = &[
+    "ALL", "AND", "ANY", "APPLY", "AS", "ASC", "AT", "BETWEEN", "BOTH", "BY", "CASE", "CONNECT",
+    "CONNECT_BY_ROOT", "COUNT", "CROSS", "CUBE", "CURRENT", "DESC", "DISTINCT", "ELSE", "END",
+    "ERROR", "ESCAPE", "EXCEPT", "EXCLUDE", "EXISTS", "FALSE", "FETCH", "FILTER", "FIRST",
+    "FOLLOWING", "FOR", "FROM", "FULL", "GROUP", "GROUPING", "GROUPS", "HAVING", "IGNORE", "IN",
+    "INNER", "INTERSECT", "INTERVAL", "INTO", "IS", "JOIN", "KEEP", "LAST", "LATERAL", "LEADING",
+    "LEFT", "LIKE", "LOCAL", "LOCKED", "MINUS", "NATURAL", "NEXT", "NO", "NOCYCLE", "NOT",
+    "NOWAIT", "NULL", "NULLS", "OF", "OFFSET", "ON", "ONLY", "OR", "ORDER", "OTHERS", "OUTER",
+    "OVER", "OVERFLOW", "PARTITION", "PERCENT", "PIVOT", "PRECEDING", "PRIOR", "RANGE", "RESPECT", "RIGHT",
+    "ROLLUP", "ROW", "ROWS", "SAMPLE", "SELECT", "SETS", "SIBLINGS", "SKIP", "SOME", "START",
+    "THEN", "TIES", "TO", "TRAILING", "TRUE", "TRUNCATE", "UNBOUNDED", "UNION", "UNIQUE", "UPDATE",
+    "USING", "VALUES", "WHEN", "WHERE", "WINDOW", "WITH", "WITHIN", "WITHOUT", "ZONE",
+    // `TABLE(…)`, `JSON_TABLE(…)` and `XMLTABLE(…)`.
+    "COLUMNS", "DEFAULT", "EMPTY", "JSON_TABLE", "NESTED", "ORDINALITY", "PASSING", "PATH",
+    "TABLE", "XMLTABLE",
+    // Less common clauses.
+    "BLOCK", "COLLATE", "OVERLAPS", "SEED",
+    // Data types and datetime fields.
+    "TIMEZONE_ABBR", "TIMEZONE_HOUR", "TIMEZONE_MINUTE", "TIMEZONE_REGION",
+    "BLOB", "BOOLEAN", "CHAR", "CHARACTER", "CLOB", "DATE", "DAY", "DEC", "DECIMAL", "DOUBLE",
+    "FLOAT", "HOUR", "INT", "INTEGER", "LONG", "MINUTE", "MONTH", "NCHAR", "NCLOB", "NUMBER",
+    "NUMERIC", "NVARCHAR2", "PRECISION", "RAW", "REAL", "SECOND", "SMALLINT", "TIME", "TIMESTAMP",
+    "VARCHAR", "VARCHAR2", "VARYING", "YEAR",
+];
+
+/// How the parser understood the bare, unquoted words of a query, uppercased.
 ///
-/// The complement — structural / clause-introducing keywords that legally
-/// precede `(` in well-formed SQL but are never routine names (`AS (` for a CTE,
-/// `IN (…)`, `VALUES (…)`, `OVER (…)`, `OR (…)`, `JOIN (…)`, …) — is left to the
-/// default skip so a plain read is never mis-flagged Guarded. Schema-qualified
-/// `schema.name(` forms are handled separately (always a routine call), so this
-/// set only governs the *bare* case.
-fn is_routine_name_keyword(name: &str) -> bool {
-    const ROUTINE_NAME_KEYWORDS: &[&str] = &[
-        "purge", "merge", "delete", "comment", "analyze", "refresh", "load", "export", "import",
-        "truncate", "replace", "rename", "call",
-    ];
-    ROUTINE_NAME_KEYWORDS.contains(&name.to_ascii_lowercase().as_str())
+/// Oracle calls the routine for any word it does not reserve, while the parser
+/// reads many of those words as syntax that Oracle does not have (`TOP(1)`,
+/// `UUID "x"`). So a keyword is taken for syntax only if Oracle has that syntax
+/// and the parser saw no call there, or if the parser reports it as a name.
+#[derive(Default)]
+struct QueryWords {
+    /// Names called as a function.
+    called: HashSet<String>,
+    /// Names of columns, relations and aliases, once per occurrence.
+    names: HashMap<String, usize>,
+}
+
+impl QueryWords {
+    /// `None` when `sql` parses neither as statements nor as one expression.
+    fn of(sql: &str) -> Option<Self> {
+        let sql = normalize_vector_embedding_for_parser(sql);
+        let mut words = Self::default();
+        if let Ok(statements) = Parser::parse_sql(&OracleDialect {}, &sql) {
+            let _ = statements.visit(&mut words);
+            return Some(words);
+        }
+        let mut parser = Parser::new(&OracleDialect {}).try_with_sql(&sql).ok()?;
+        let expression = parser.parse_expr().ok()?;
+        if parser.peek_token().token != Token::EOF {
+            return None;
+        }
+        let _ = expression.visit(&mut words);
+        Some(words)
+    }
+
+    fn name(&mut self, ident: &Ident) {
+        if ident.quote_style.is_none() {
+            *self
+                .names
+                .entry(ident.value.to_ascii_uppercase())
+                .or_default() += 1;
+        }
+    }
+
+    fn call(&mut self, word: &str) {
+        self.called.insert(word.to_ascii_uppercase());
+    }
+
+    fn object(name: &sqlparser::ast::ObjectName) -> Option<&Ident> {
+        match name.0.as_slice() {
+            [part] => part.as_ident().filter(|ident| ident.quote_style.is_none()),
+            _ => None,
+        }
+    }
+
+    fn alias(&mut self, alias: Option<&TableAlias>) {
+        if let Some(alias) = alias {
+            // Followed by its column list, it is not a bare word.
+            if alias.columns.is_empty() {
+                self.name(&alias.name);
+            }
+            for column in &alias.columns {
+                self.name(&column.name);
+            }
+        }
+    }
+
+    fn joins(&mut self, table: &TableWithJoins) {
+        if let TableFactor::NestedJoin {
+            table_with_joins, ..
+        } = &table.relation
+        {
+            self.joins(table_with_joins);
+        }
+        for join in &table.joins {
+            if let TableFactor::NestedJoin {
+                table_with_joins, ..
+            } = &join.relation
+            {
+                self.joins(table_with_joins);
+            }
+            if let Some(sqlparser::ast::JoinConstraint::Using(columns)) =
+                join_constraint(&join.join_operator)
+            {
+                for column in columns.iter().filter_map(Self::object) {
+                    self.name(column);
+                }
+            }
+        }
+    }
+}
+
+fn join_constraint(
+    operator: &sqlparser::ast::JoinOperator,
+) -> Option<&sqlparser::ast::JoinConstraint> {
+    use sqlparser::ast::JoinOperator as Join;
+    match operator {
+        Join::Join(constraint)
+        | Join::Inner(constraint)
+        | Join::Left(constraint)
+        | Join::LeftOuter(constraint)
+        | Join::Right(constraint)
+        | Join::RightOuter(constraint)
+        | Join::FullOuter(constraint) => Some(constraint),
+        _ => None,
+    }
+}
+
+impl Visitor for QueryWords {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        for table in query.with.iter().flat_map(|with| &with.cte_tables) {
+            self.alias(Some(&table.alias));
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
+        for item in &select.projection {
+            if let sqlparser::ast::SelectItem::ExprWithAlias { alias, .. } = item {
+                self.name(alias);
+            }
+        }
+        for window in &select.named_window {
+            self.name(&window.0);
+        }
+        for table in &select.from {
+            self.joins(table);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(
+        &mut self,
+        relation: &sqlparser::ast::ObjectName,
+    ) -> ControlFlow<Self::Break> {
+        if let Some(name) = Self::object(relation) {
+            self.name(name);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+        match factor {
+            TableFactor::Table {
+                name, args, alias, ..
+            } => {
+                if args.is_some()
+                    && let Some(name) = Self::object(name)
+                {
+                    self.call(&name.value);
+                }
+                self.alias(alias.as_ref());
+            }
+            TableFactor::Function { name, alias, .. } => {
+                if let Some(name) = Self::object(name) {
+                    self.call(&name.value);
+                }
+                self.alias(alias.as_ref());
+            }
+            TableFactor::Derived { alias, .. } | TableFactor::NestedJoin { alias, .. } => {
+                self.alias(alias.as_ref());
+            }
+            TableFactor::Pivot {
+                aggregate_functions,
+                value_source,
+                alias,
+                ..
+            } => {
+                let values = match value_source {
+                    sqlparser::ast::PivotValueSource::List(values) => values.as_slice(),
+                    _ => &[],
+                };
+                for item in aggregate_functions.iter().chain(values) {
+                    if let Some(alias) = &item.alias {
+                        self.name(alias);
+                    }
+                }
+                self.alias(alias.as_ref());
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        let is_string = |value: &sqlparser::ast::Value| {
+            matches!(value, sqlparser::ast::Value::SingleQuotedString(_))
+        };
+        match expr {
+            Expr::Identifier(name) => self.name(name),
+            Expr::Function(function) => {
+                if let Some(name) = Self::object(&function.name) {
+                    // Oracle evaluates these built-ins without parentheses.
+                    if matches!(function.args, FunctionArguments::None)
+                        && is_builtin_function(&name.value, false)
+                    {
+                        self.name(name);
+                    } else {
+                        self.call(&name.value);
+                    }
+                }
+                match &function.over {
+                    Some(sqlparser::ast::WindowType::NamedWindow(name)) => self.name(name),
+                    Some(sqlparser::ast::WindowType::WindowSpec(window)) => {
+                        if let Some(name) = &window.window_name {
+                            self.name(name);
+                        }
+                    }
+                    None => {}
+                }
+                if let FunctionArguments::List(list) = &function.args {
+                    for argument in &list.args {
+                        if let FunctionArg::Named { name, .. } = argument {
+                            self.name(name);
+                        }
+                    }
+                }
+            }
+            // `INTERVAL id` and `TIME "x"` are a call with an alias in Oracle.
+            Expr::Interval(interval) if !matches!(interval.value.as_ref(), Expr::Value(value) if is_string(&value.value)) =>
+            {
+                self.call("INTERVAL");
+            }
+            Expr::TypedString(typed) if !is_string(&typed.value.value) => {
+                // `TIME(1)` calls TIME.
+                let data_type = typed.data_type.to_string();
+                let word = data_type
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .next();
+                self.call(word.unwrap_or_default());
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Whether the parenthesis at `open` starts the column list of a CTE:
+/// `WITH w(a, b) AS (`. Oracle has no other `word (words) AS (`.
+fn names_cte_columns(toks: &[&Token], open: usize) -> bool {
+    let is_word = |at: usize, word: &str| {
+        matches!(toks.get(at), Some(Token::Word(found))
+            if found.quote_style.is_none() && found.value.eq_ignore_ascii_case(word))
+    };
+    let Some(before) = open.checked_sub(2) else {
+        return false;
+    };
+    if !is_word(before, "WITH") && !matches!(toks[before], Token::Comma) {
+        return false;
+    }
+    let mut at = open + 1;
+    while matches!(toks.get(at), Some(Token::Word(_))) {
+        match toks.get(at + 1) {
+            Some(Token::Comma) => at += 2,
+            Some(Token::RParen) => {
+                return is_word(at + 2, "AS") && matches!(toks.get(at + 3), Some(Token::LParen));
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Token-based UDF detection: an identifier (optionally `schema.`-qualified)
@@ -1932,7 +2241,37 @@ fn user_defined_calls(sql: &str, verified_local_vector_embedding: bool) -> Vec<O
         .iter()
         .filter(|t| !matches!(t, Token::Whitespace(_)))
         .collect();
+    let parsed_words = QueryWords::of(sql);
+    let is_parsed = parsed_words.is_some();
+    let mut words = parsed_words.unwrap_or_default();
+    let is_syntax = |words: &QueryWords, word: &str| {
+        let word = word.to_ascii_uppercase();
+        ORACLE_SYNTAX_WORDS.contains(&word.as_str())
+            && (!words.called.contains(&word) || is_builtin_function(&word, false))
+    };
     let mut calls = Vec::new();
+    // Oracle needs no parentheses to call a routine. A keyword without them must be
+    // syntax, a bind name or one of the names the parser reported. Text it cannot
+    // read is not checked: the read path only gets there with the analysis text.
+    for (i, token) in toks.iter().enumerate().filter(|_| is_parsed) {
+        let is_dotted = |at: Option<usize>| {
+            at.and_then(|at| toks.get(at))
+                .is_some_and(|token| matches!(token, Token::Period))
+        };
+        if let Token::Word(word) = token
+            && word.keyword != Keyword::NoKeyword
+            && !matches!(toks.get(i + 1), Some(Token::LParen))
+            && !is_dotted(i.checked_sub(1))
+            && !(i > 0 && matches!(toks[i - 1], Token::Colon))
+            && !is_dotted(Some(i + 1))
+            && !is_syntax(&words, &word.value)
+        {
+            match words.names.get_mut(&word.value.to_ascii_uppercase()) {
+                Some(count) if *count > 0 => *count -= 1,
+                _ => calls.push(ObjectRef::new(None, word.value.clone())),
+            }
+        }
+    }
     for i in 0..toks.len() {
         if !matches!(toks[i], Token::LParen) {
             continue;
@@ -1960,14 +2299,30 @@ fn user_defined_calls(sql: &str, verified_local_vector_embedding: bool) -> Vec<O
             // A schema-qualified `schema.name(` is unambiguously a routine call
             // (SQL constructs like VALUES/IN/CAST/AS are never schema-qualified),
             // so it is NEVER skipped — closing the headline `billing.purge()`
-            // fail-open. A *bare* keyword-named `name(` is skipped only when the
-            // keyword is a structural / clause word that legally precedes `(`
-            // (AS/IN/VALUES/OVER/OR/JOIN/…); a keyword that is also a plausible
-            // non-reserved Oracle routine name (PURGE/MERGE/DELETE/COMMENT/…) is
-            // still routed through the purity consult (oracle-ajm2.1).
-            if !is_qualified
+            // fail-open. A *bare* keyword is skipped only where Oracle has that
+            // syntax and the parser saw no call (AS/IN/VALUES/OVER/OR/JOIN/…).
+            // `(object).name(` is a member call, which no built-in is.
+            let is_member = i >= 2 && matches!(toks[i - 2], Token::Period);
+            if !is_member
                 && name.keyword != Keyword::NoKeyword
-                && !is_routine_name_keyword(&name.value)
+                && name.quote_style.is_none()
+                && is_syntax(&words, &name.value)
+            {
+                continue;
+            }
+            if names_cte_columns(&toks, i) {
+                continue;
+            }
+            // `EXTRACT(field FROM …)` is grammar; every other form can be a routine.
+            if !is_member
+                && name.quote_style.is_none()
+                && name.value.eq_ignore_ascii_case("EXTRACT")
+                && matches!(toks.get(i + 1), Some(Token::Word(_)))
+                && matches!(
+                    toks.get(i + 2),
+                    Some(Token::Word(from))
+                        if from.quote_style.is_none() && from.keyword == Keyword::FROM
+                )
             {
                 continue;
             }
@@ -2008,7 +2363,11 @@ fn user_defined_calls(sql: &str, verified_local_vector_embedding: bool) -> Vec<O
             // module's own stated invariant ("a schema-qualified name is never
             // skipped") and the earlier keyword-named-UDF fix (oracle-ajm2); the
             // qualified-builtin subcase was the remaining gap (oracle-b6yl.2).
-            if is_qualified || !is_builtin_function(&fname, verified_local_vector_embedding) {
+            // A quoted name is an identifier, so Oracle looks for a routine first.
+            if is_member
+                || has_quoted_identifier
+                || !is_builtin_function(&fname, verified_local_vector_embedding)
+            {
                 calls.push(ObjectRef::new(schema, fname));
             }
         }
@@ -2676,16 +3035,18 @@ fn collect_factor_qualifiers(factor: &TableFactor, out: &mut Vec<RelationQualifi
                 collect_table_with_joins_qualifiers(table_with_joins, out);
             }
         }
-        TableFactor::Pivot { table, alias, .. }
-        | TableFactor::Unpivot { table, alias, .. }
-        | TableFactor::MatchRecognize { table, alias, .. } => {
-            if let Some(alias) = alias {
-                out.push(alias_qualifier(alias));
-            } else {
-                collect_factor_qualifiers(table, out);
-            }
+        // Without an alias of their own these have no qualifier: Oracle no
+        // longer sees the name of the source, and `pkg.fn` calls the package.
+        TableFactor::Pivot {
+            alias: Some(alias), ..
         }
-        TableFactor::Derived {
+        | TableFactor::Unpivot {
+            alias: Some(alias), ..
+        }
+        | TableFactor::MatchRecognize {
+            alias: Some(alias), ..
+        }
+        | TableFactor::Derived {
             alias: Some(alias), ..
         }
         | TableFactor::TableFunction {
@@ -3039,6 +3400,7 @@ fn unresolved_qualified_calls(query: &Query, oracle: &dyn SideEffectOracle) -> V
     visitor.unresolved
 }
 
+#[derive(Default)]
 struct SemanticValueVisitor {
     values: Vec<RawName>,
     builtin_contexts: Vec<BuiltinIdentifierContext>,
@@ -3059,7 +3421,14 @@ impl Visitor for SemanticValueVisitor {
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
         self.order_alias_expressions
-            .extend(direct_select_order_alias_expressions(query));
+            .extend(order_alias_expressions(query));
+        self.builtin_contexts
+            .push(BuiltinIdentifierContext::from_query(query));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+        self.builtin_contexts.pop();
         ControlFlow::Continue(())
     }
 
@@ -3149,15 +3518,26 @@ impl Visitor for SemanticValueVisitor {
     }
 }
 
-fn direct_select_order_alias_expressions(query: &Query) -> Vec<*const Expr> {
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        return Vec::new();
-    };
+/// The `ORDER BY` names that can only be an output of the query.
+fn order_alias_expressions(query: &Query) -> Vec<*const Expr> {
     let Some(order_by) = &query.order_by else {
         return Vec::new();
     };
     let OrderByKind::Expressions(items) = &order_by.kind else {
         return Vec::new();
+    };
+    let select = match query.body.as_ref() {
+        SetExpr::Select(select) => select,
+        // After a set operation Oracle accepts nothing but an output here: any
+        // other name is ORA-01785, never a call.
+        SetExpr::SetOperation { .. } => {
+            return items
+                .iter()
+                .filter(|item| matches!(item.expr, Expr::Identifier(_)))
+                .map(|item| &item.expr as *const Expr)
+                .collect();
+        }
+        _ => return Vec::new(),
     };
     let aliases = select
         .projection
@@ -3243,13 +3623,21 @@ fn is_vector_distance_metric(metric: &Ident) -> bool {
 }
 
 #[derive(Clone, Copy, Default)]
-struct BuiltinIdentifierContext {
+pub(crate) struct BuiltinIdentifierContext {
     hierarchy: bool,
     nocycle: bool,
     column_value_source: bool,
 }
 
 impl BuiltinIdentifierContext {
+    /// What the clauses after the query's body see.
+    fn from_query(query: &Query) -> Self {
+        match query.body.as_ref() {
+            SetExpr::Select(select) => Self::from_select(select),
+            _ => Self::default(),
+        }
+    }
+
     fn from_select(select: &Select) -> Self {
         Self {
             hierarchy: !select.connect_by.is_empty(),
@@ -3267,7 +3655,10 @@ impl BuiltinIdentifierContext {
     }
 }
 
-fn is_semantic_builtin_identifier(ident: &Ident, context: BuiltinIdentifierContext) -> bool {
+pub(crate) fn is_semantic_builtin_identifier(
+    ident: &Ident,
+    context: BuiltinIdentifierContext,
+) -> bool {
     if ident.quote_style.is_some() {
         return false;
     }
@@ -3275,14 +3666,12 @@ fn is_semantic_builtin_identifier(ident: &Ident, context: BuiltinIdentifierConte
         ident.value.to_ascii_uppercase().as_str(),
         "CURRENT_DATE"
             | "CURRENT_TIMESTAMP"
-            | "CURRENT_USER"
             | "LEVEL"
             | "ROWID"
             | "ROWNUM"
             | "ORA_ROWSCN"
             | "SESSIONTIMEZONE"
             | "DBTIMEZONE"
-            | "SESSION_USER"
             | "SYSDATE"
             | "SYSTIMESTAMP"
             | "UID"
@@ -3336,13 +3725,23 @@ fn raw_name_from_idents(parts: &[Ident], role: SyntacticRole) -> Option<RawName>
     Some(name)
 }
 
-fn raw_name_from_object(name: &sqlparser::ast::ObjectName, role: SyntacticRole) -> Option<RawName> {
+pub(crate) fn raw_name_from_object(
+    name: &sqlparser::ast::ObjectName,
+    role: SyntacticRole,
+) -> Option<RawName> {
     let parts = name
         .0
         .iter()
         .map(|part| part.as_ident().cloned())
         .collect::<Option<Vec<_>>>()?;
     raw_name_from_idents(&parts, role)
+}
+
+/// Every identifier evaluated as a value anywhere inside `node`.
+fn value_names(node: &impl Visit) -> Vec<RawName> {
+    let mut visitor = SemanticValueVisitor::default();
+    let _ = node.visit(&mut visitor);
+    visitor.values
 }
 
 fn simple_statement_relation(factor: &TableFactor) -> Option<StatementRelation> {
@@ -3352,7 +3751,9 @@ fn simple_statement_relation(factor: &TableFactor) -> Option<StatementRelation> 
     else {
         return None;
     };
-    if args.is_some() {
+    // No column is visible inside a table factor (`AS OF`, `SAMPLE`), so Oracle
+    // would call a function of that name.
+    if args.is_some() || !value_names(factor).is_empty() {
         return None;
     }
     let name = raw_name_from_object(name, SyntacticRole::FromFactor)?;
@@ -3403,13 +3804,7 @@ pub fn semantic_read_plan_checked_with_shape(
     };
     let plan = query_blocks::build(query)?;
     planned_relations_match_base_objects(&plan, &query_base_objects(query))?;
-    let mut value_check = SemanticValueVisitor {
-        values: Vec::new(),
-        builtin_contexts: Vec::new(),
-        order_alias_expressions: HashSet::new(),
-        vector_metric_expressions: Vec::new(),
-        vector_embedding_model_expressions: Vec::new(),
-    };
+    let mut value_check = SemanticValueVisitor::default();
     let _ = query.visit(&mut value_check);
     let planned_values: HashSet<_> = plan.values.iter().cloned().collect();
     let checked_values: HashSet<_> = value_check.values.into_iter().collect();
@@ -9848,6 +10243,106 @@ mod tests {
         // The bare-name builtin filter still applies when NOT qualified.
         let safe = classify("SELECT ROUND(x) FROM dual");
         assert_eq!(safe.danger, DangerLevel::Safe);
+    }
+
+    /// Oracle binds each of these to a routine of that name, if the schema has one.
+    #[test]
+    fn a_cte_column_list_and_a_pivot_are_not_calls() {
+        for sql in [
+            "WITH w(a) AS (SELECT id FROM t) SELECT a FROM w",
+            "WITH v AS (SELECT id FROM t), w(a, b) AS (SELECT id, id FROM v) SELECT a FROM w",
+            "SELECT * FROM t PIVOT (SUM(id) FOR k IN (1 AS action)) pivoted",
+        ] {
+            assert_eq!(user_defined_calls(sql, false), [], "{sql}");
+        }
+        for (sql, called) in [
+            ("SELECT 1, w(id) FROM t", "w"),
+            ("SELECT w(id) AS x FROM t", "w"),
+            ("SELECT 1, pivot(id) AS x FROM t", "pivot"),
+            ("WITH w(a) AS (SELECT id FROM t) SELECT a, w(a) FROM w", "w"),
+        ] {
+            assert_eq!(
+                user_defined_calls(sql, false),
+                [ObjectRef::new(None, called)],
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pivot_hides_the_name_of_its_source() {
+        let calls = |projection: &str, alias: &str| {
+            let sql =
+                format!("SELECT {projection} FROM pkg PIVOT (SUM(v) FOR k IN ('a' AS a)) {alias}");
+            let statements = Parser::parse_sql(&OracleDialect {}, &sql).expect("it parses");
+            let [Statement::Query(query)] = statements.as_slice() else {
+                panic!("{sql} is a query");
+            };
+            unresolved_qualified_calls(query, &UnknownOracle)
+        };
+        assert_eq!(calls("pkg.fn", ""), ["pkg.fn"]);
+        assert_eq!(calls("pkg.fn", "p"), ["pkg.fn"]);
+        assert!(calls("p.id", "p").is_empty());
+    }
+
+    #[test]
+    fn a_routine_named_like_a_keyword_or_built_in_is_a_call() {
+        for sql in [
+            "SELECT notify('1') FROM t",
+            "SELECT position('1', '1') FROM t",
+            "SELECT substring('1', '1') FROM t",
+            "SELECT over('1') FROM t",
+            "SELECT id, COUNT(*) OVER (ORDER BY id), over('1') FROM t",
+            "SELECT id FROM t WHERE status('1') = 'x'",
+            "SELECT extract('1') FROM t",
+            "SELECT extract(id, '/a') FROM t",
+            "SELECT \"COUNT\"() FROM t",
+            "SELECT localtime FROM t",
+            "SELECT current_time FROM t",
+            "SELECT TOP('1') id FROM t",
+            "SELECT interval id FROM t",
+            "SELECT interval + 1 FROM t",
+            "SELECT interval \"X\" FROM t",
+            "SELECT uuid \"X\" FROM t",
+            "SELECT time \"X\" FROM t",
+            "SELECT time(1) \"X\" FROM t",
+            "SELECT numeric(1, 2) \"X\" FROM t",
+            "SELECT uuid \"X\", id uuid FROM t",
+            "SELECT enum('1') \"X\" FROM t",
+            "SELECT id FROM t WHERE '1' IN unnest('1')",
+            "SELECT (t.obj).length() FROM t",
+        ] {
+            assert_ne!(classify(sql).danger, DangerLevel::Safe, "{sql}");
+        }
+        for sql in [
+            "SELECT EXTRACT(YEAR FROM created) FROM t",
+            "SELECT id, LAG(id) OVER (PARTITION BY a ORDER BY id), NTILE(4) OVER (ORDER BY id) FROM t",
+            "SELECT STDDEV_POP(id), LN(id), LOG(2, id), TRANSLATE(a, 'a', 'b') FROM t",
+            "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY id) FROM t",
+            "SELECT CAST(id AS VARCHAR2(10)), CURRENT_TIMESTAMP(3), LOCALTIMESTAMP FROM t",
+            "SELECT id FROM t WHERE id IN (1, 2) AND (a = 1 OR EXISTS (SELECT 1 FROM u))",
+            "SELECT a, COUNT(*) FROM t GROUP BY ROLLUP (a)",
+            "SELECT a, b, GROUPING(a) FROM t GROUP BY GROUPING SETS ((a), (b))",
+            "SELECT a FROM t JOIN u USING (id)",
+            "WITH c AS (SELECT a FROM t) SELECT a FROM c",
+            "SELECT EXTRACT(TIMEZONE_HOUR FROM created) FROM t",
+            "SELECT a FROM t ORDER BY a COLLATE BINARY_CI",
+            "SELECT status, type AS name, owner AS schema, t.comment FROM t WHERE state = 'x'",
+            "SELECT location.id FROM app.source location JOIN target USING (version, id)",
+            "SELECT id FROM t WHERE d > DATE '2026-01-01' - INTERVAL '1' DAY",
+            "SELECT TRIM(BOTH 'x' FROM a), CAST(a AS TIMESTAMP WITH TIME ZONE) FROM t",
+            "SELECT SUM(id) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t",
+            "SELECT id FROM t ORDER BY id DESC NULLS LAST OFFSET 1 ROWS FETCH NEXT 5 ROWS ONLY",
+            "SELECT id FROM t START WITH id = 1 CONNECT BY NOCYCLE PRIOR id = parent",
+            "SELECT LISTAGG(a, ',' ON OVERFLOW TRUNCATE '...' WITHOUT COUNT) WITHIN GROUP (ORDER BY a) FROM t",
+            "SELECT id FROM t WHERE a LIKE 'x!%' ESCAPE '!' AND ROWNUM <= 5 AND b IS NOT NULL",
+        ] {
+            assert_eq!(classify(sql).danger, DangerLevel::Safe, "{sql}");
+        }
+        for name in ["session_user", "current_user"] {
+            let plan = semantic_read_plan(&format!("SELECT {name} FROM t")).expect("plain read");
+            assert_eq!(plan.values.len(), 1, "{name} must resolve to a column");
+        }
     }
 
     #[test]

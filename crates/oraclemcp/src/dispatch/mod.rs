@@ -5258,6 +5258,7 @@ use audit_marker::with_audit_marker;
 
 #[path = "../compile_parse_closure.rs"]
 pub mod compile_parse_closure;
+mod policy_scope;
 mod read_executor;
 mod served_classifier;
 pub use read_executor::{AdmittedRead, ServerSql};
@@ -6156,6 +6157,7 @@ struct DiffSideRequest<'a> {
     /// Infer the row key from this side's primary key. Only side A does this;
     /// both sides must align on one key, and it is side A's shape that names it.
     infer_key: bool,
+    principal: Option<&'a str>,
 }
 
 /// What one side of a cross-database diff returned.
@@ -6184,6 +6186,8 @@ struct TimeDiffReadRequest<'a> {
     fga_evidence_policy: FgaEvidencePolicy,
     require_security_feature_evidence: bool,
     trusted_views: &'a [String],
+    policy_scope: policy_scope::PolicyScope<'a>,
+    session: &'a SessionLevelState,
 }
 
 struct TimeDiffRead {
@@ -9784,6 +9788,11 @@ async fn preview_dml_inner(
         &base,
         &args.sql,
     )?;
+    let policy_scope = policy_scope::PolicyScope {
+        policy: ctx.sql_policy,
+        current_schema: ctx.current_schema,
+        principal: Some(ctx.grant_binding.subject_id.as_str()),
+    };
     let decision = policy.effective_decision.clone();
     if decision.danger == DangerLevel::Forbidden {
         return Err(execute_gate_error(
@@ -9805,6 +9814,10 @@ async fn preview_dml_inner(
             oraclemcp_guard::NotApplicableReason::LevelBelowRequired,
         ));
     }
+    policy_scope
+        .ensure_dml_target_seen(cx, conn, ctx.catalog_cache, &args.sql)
+        .await?;
+    policy_scope.ensure_routine_reads_seen(&proof)?;
     let requested_sql = args.sql.clone();
     let mut args = args;
     if let Some(sql) = policy.effective_sql.as_ref() {
@@ -9832,7 +9845,6 @@ async fn preview_dml_inner(
         .filter(|w| !w.is_empty())
     {
         Some(witness) => {
-            let marked = with_audit_marker(witness, ctx.active_profile, "oracle_preview_dml");
             let binds = args
                 .witness_binds
                 .iter()
@@ -9843,8 +9855,13 @@ async fn preview_dml_inner(
                     cx,
                     conn,
                     ctx.catalog_cache,
-                    marked,
-                    binds,
+                    read_executor::WitnessRequest {
+                        sql: witness,
+                        binds,
+                        active_profile: ctx.active_profile,
+                        policy_scope,
+                        session: ctx.session,
+                    },
                 )
                 .await
                 .inspect_err(|error| witness_refusal(witness, error))?,
@@ -10379,6 +10396,19 @@ async fn execute_sql_inner(
             session,
         )));
     }
+    // Needs the catalog, so only a statement that passed the level gate gets here.
+    let policy_scope = policy_scope::PolicyScope {
+        policy: ctx.sql_policy,
+        current_schema: ctx.current_schema,
+        principal: Some(ctx.grant_binding.subject_id.as_str()),
+    };
+    policy_scope
+        .ensure_dml_target_seen(cx, conn, ctx.catalog_cache, &args.sql)
+        .await
+        .map_err(write_not_started)?;
+    policy_scope
+        .ensure_routine_reads_seen(&proof)
+        .map_err(write_not_started)?;
     validate_execute_intent(&args, &decision, statement_level, ctx.checkpoints)?;
 
     // D2: CREATE EDITION has a database-enforced one-child constraint
@@ -16104,6 +16134,12 @@ impl OracleDispatcher {
                                             require_security_feature_evidence: state
                                                 .require_security_feature_evidence,
                                             trusted_views: state.trusted_views.as_ref(),
+                                            policy_scope: policy_scope::PolicyScope {
+                                                policy: sql_policy.as_ref(),
+                                                current_schema: current_schema.as_deref(),
+                                                principal: context.principal_key(),
+                                            },
+                                            session: &scoped_level,
                                         },
                                     )
                                     .await?;
@@ -16139,6 +16175,7 @@ impl OracleDispatcher {
                                             subject: &request_subject,
                                             budget: &final_budget,
                                             infer_key: explicit_key.is_empty(),
+                                            principal: context.principal_key(),
                                         },
                                     )
                                     .await?;
@@ -16156,6 +16193,7 @@ impl OracleDispatcher {
                                             subject: &request_subject,
                                             budget: &final_budget,
                                             infer_key: false,
+                                            principal: context.principal_key(),
                                         },
                                     )
                                     .await?;

@@ -119,6 +119,10 @@ pub enum QueryBlockKind {
     DerivedTable,
     Lateral,
     TableFunction,
+    /// Not a query of its own: the sources of the parent block that a join
+    /// condition, a pivot or a lateral subquery can see. The rest of the
+    /// parent's `FROM` list is invisible there.
+    JoinScope,
 }
 
 /// One lexical scope. Only `relations` are sent to the catalog as base
@@ -160,6 +164,34 @@ pub struct SemanticReadPlan {
     pub statement_scope: StatementScope,
     /// Every lexical query scope, including CTE definitions and subqueries.
     pub blocks: Vec<QueryBlock>,
+}
+
+impl SemanticReadPlan {
+    /// The enclosing blocks whose sources a name in block `id` can reach,
+    /// innermost first.
+    ///
+    /// Oracle calls the function of that name when no reachable source has the
+    /// column, so a column found anywhere else proves nothing.
+    #[must_use]
+    pub fn outer_scopes(&self, id: QueryBlockId) -> Vec<QueryBlockId> {
+        outer_scopes(&self.blocks, id)
+    }
+}
+
+pub(crate) fn outer_scopes(blocks: &[QueryBlock], id: QueryBlockId) -> Vec<QueryBlockId> {
+    let mut scopes = Vec::new();
+    let mut current = &blocks[id.0];
+    while let Some(parent) = current.parent {
+        match current.kind {
+            // A CTE sees nothing outside its own query.
+            QueryBlockKind::CteDefinition(_) => break,
+            // These do not see the other sources of the `FROM` they stand in.
+            QueryBlockKind::DerivedTable | QueryBlockKind::JoinScope => {}
+            _ => scopes.push(parent),
+        }
+        current = &blocks[parent.0];
+    }
+    scopes
 }
 
 /// Monotonic catalog-cache generation owned by the database-facing consumer.

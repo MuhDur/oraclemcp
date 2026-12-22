@@ -1044,6 +1044,13 @@ async fn prepare<'a>(
         Ok(target) => target,
         Err(e) => return Err(suspend(&state.scoped_grants, id, e)),
     };
+    let policy_scope = policy_scope::PolicyScope {
+        policy: policy.as_ref(),
+        current_schema: Some(schema),
+        principal: Some(&binding.subject_id),
+    };
+    policy_scope.ensure_seen(&args.sql, std::slice::from_ref(&target), &[])?;
+    policy_scope.ensure_routine_reads_seen(&proof)?;
     let count = precount(
         cx,
         &mut impact::RowsImpactContext {

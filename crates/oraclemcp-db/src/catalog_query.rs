@@ -3504,7 +3504,8 @@ pub(crate) const POLICY_OBSERVATION_BY_SCHEMA_SQL: &str = policy_observation_sna
 );
 pub(crate) const OBJECTS_SQL: &str = "SELECT owner, object_name, object_type, object_id, status, edition_name \
     FROM (SELECT owner, object_name, object_type, object_id, status, edition_name \
-          FROM SYS.all_objects WHERE owner = :1 AND object_name = :2 ORDER BY object_id) \
+          FROM SYS.all_objects WHERE owner = :1 AND object_name = :2 AND subobject_name IS NULL \
+          ORDER BY object_id) \
     WHERE ROWNUM <= :3";
 pub(crate) const SYNONYMS_SQL: &str = "SELECT s.owner, s.synonym_name, s.table_owner, s.table_name, s.db_link, \
     o.object_id, o.status, o.edition_name \

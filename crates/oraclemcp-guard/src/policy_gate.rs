@@ -48,18 +48,24 @@
 //! no policy is configured there is no attachment, and the console reports
 //! "not reported", which is honest: it is not the claim that no policy applied.
 
+use std::ops::ControlFlow;
+
 use serde_json::{Value, json};
-use sqlparser::ast::{FromTable, ObjectName, SetExpr, Statement, TableFactor};
+use sqlparser::ast::{
+    FromTable, ObjectName, Query, SetExpr, Statement, TableFactor, Visit, Visitor,
+};
 use sqlparser::dialect::OracleDialect;
 use sqlparser::parser::Parser;
 
-use crate::classifier::{Classifier, GuardDecision};
+use crate::classifier::{Classifier, GuardDecision, raw_name_from_object};
 use crate::levels::{DangerLevel, OperatingLevel};
 use crate::policy::{
     PolicyDenialReason, PolicyPredicateRewrite, PolicyRewriteDenialReason, PolicyTightening,
     SqlPolicyConfig, SqlPolicyEvaluationContext, SqlPolicyVerb, rewrite_predicates_and_reclassify,
+    rule_matches_context,
 };
 use crate::purity::{AdmissionContext, EffectRefusal, RoutineEffectsV1, admit};
+use crate::resolver::{RawName, SyntacticRole};
 
 /// Everything the gate needs, all of it server-derived.
 ///
@@ -363,11 +369,25 @@ fn identity_attachment(base_required_level: OperatingLevel) -> Value {
 
 /// Whether any rule selects a schema or object, i.e. whether an unprovable target
 /// could cause a rule to silently not match.
-fn policy_selects_a_target(policy: &SqlPolicyConfig) -> bool {
+#[must_use]
+pub fn policy_selects_a_target(policy: &SqlPolicyConfig) -> bool {
     policy
         .rules
         .iter()
         .any(|rule| rule.match_clause.schema.is_some() || rule.match_clause.object.is_some())
+}
+
+/// Whether a rule that selects a schema or object applies to `context`.
+///
+/// [`enforce_sql_policy`] matches the name a statement wrote. A caller that has
+/// followed that name through a synonym asks here whether a rule governs what it
+/// really reads or writes.
+#[must_use]
+pub fn policy_targets(policy: &SqlPolicyConfig, context: &SqlPolicyEvaluationContext) -> bool {
+    policy.rules.iter().any(|rule| {
+        (rule.match_clause.schema.is_some() || rule.match_clause.object.is_some())
+            && rule_matches_context(rule, context)
+    })
 }
 
 /// The server-derived facts a policy is matched against.
@@ -400,8 +420,14 @@ impl StatementPolicyFacts {
             return None;
         }
         let statement = statements.pop()?;
+        // A subquery reads relations this version cannot match against a rule, so
+        // a statement that has one names no single provable target.
+        let queries = count_queries(&statement);
         let (verb, name) = match statement {
-            Statement::Query(query) => (SqlPolicyVerb::Select, exact_query_target(&query)),
+            Statement::Query(query) => (
+                SqlPolicyVerb::Select,
+                exact_query_target(&query).filter(|_| queries == 1),
+            ),
             Statement::Update(update) => {
                 if update.from.is_some() || !update.table.joins.is_empty() {
                     return None;
@@ -412,7 +438,10 @@ impl StatementPolicyFacts {
                 if alias.is_some() {
                     return None;
                 }
-                (SqlPolicyVerb::Update, Some(name.clone()))
+                (
+                    SqlPolicyVerb::Update,
+                    Some(name.clone()).filter(|_| queries == 0),
+                )
             }
             Statement::Delete(delete) => {
                 if delete.using.is_some() || !delete.tables.is_empty() {
@@ -429,7 +458,10 @@ impl StatementPolicyFacts {
                 if alias.is_some() {
                     return None;
                 }
-                (SqlPolicyVerb::Delete, Some(name.clone()))
+                (
+                    SqlPolicyVerb::Delete,
+                    Some(name.clone()).filter(|_| queries == 0),
+                )
             }
             _ => return None,
         };
@@ -443,6 +475,45 @@ impl StatementPolicyFacts {
             object,
         })
     }
+}
+
+/// The name of the one table an UPDATE or DELETE writes, as the statement wrote
+/// it, for a caller that resolves it against the catalog. `None` whenever
+/// [`StatementPolicyFacts::derive`] reports no exact write target.
+#[must_use]
+pub fn exact_dml_target(sql: &str) -> Option<RawName> {
+    let facts = StatementPolicyFacts::derive(sql, None)?;
+    if facts.verb == SqlPolicyVerb::Select || facts.object.is_none() {
+        return None;
+    }
+    let relation = match Parser::parse_sql(&OracleDialect {}, sql).ok()?.pop()? {
+        Statement::Update(update) => update.table.relation,
+        Statement::Delete(delete) => match delete.from {
+            FromTable::WithFromKeyword(mut tables) | FromTable::WithoutKeyword(mut tables) => {
+                tables.pop()?.relation
+            }
+        },
+        _ => return None,
+    };
+    let TableFactor::Table { name, .. } = relation else {
+        return None;
+    };
+    raw_name_from_object(&name, SyntacticRole::FromFactor)
+}
+
+/// Count the query blocks of a statement, its own included.
+fn count_queries(statement: &Statement) -> usize {
+    struct Counter(usize);
+    impl Visitor for Counter {
+        type Break = ();
+        fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+            self.0 += 1;
+            ControlFlow::Continue(())
+        }
+    }
+    let mut counter = Counter(0);
+    let _ = statement.visit(&mut counter);
+    counter.0
 }
 
 /// Return the one exact target that v1 may use for a schema/object policy
@@ -1074,6 +1145,43 @@ mod tests {
             StatementPolicyFacts::derive("UPDATE hr.emp e SET id = 1 WHERE e.id = 2", Some("HR")),
             None
         );
+        // A subquery does not make an unprovable shape provable.
+        assert_eq!(
+            StatementPolicyFacts::derive(
+                "UPDATE hr.emp e SET id = 1 WHERE e.id IN (SELECT id FROM hr.dept)",
+                Some("HR")
+            ),
+            None
+        );
+    }
+
+    /// The write target keeps its spelling: a qualified name stays qualified, so
+    /// a caller cannot resolve another schema's object of the same name.
+    #[test]
+    fn exact_dml_target_is_the_name_as_written() {
+        let parts = |sql| {
+            exact_dml_target(sql).map(|name| {
+                name.parts
+                    .into_iter()
+                    .map(|part| part.text)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            parts("UPDATE rpt.orders SET id = 1 WHERE id = 2"),
+            Some(vec!["rpt".to_owned(), "orders".to_owned()])
+        );
+        assert_eq!(
+            parts("DELETE FROM orders WHERE id = 1"),
+            Some(vec!["orders".to_owned()])
+        );
+        for inexact in [
+            "UPDATE hr.emp e SET id = 1 WHERE e.id = 2",
+            "DELETE FROM hr.emp WHERE id IN (SELECT id FROM hr.dept)",
+            "SELECT * FROM hr.emp",
+        ] {
+            assert_eq!(parts(inexact), None, "{inexact}");
+        }
     }
 
     #[test]

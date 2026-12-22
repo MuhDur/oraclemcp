@@ -2740,6 +2740,16 @@ pub(super) fn execution_identity_row(
     ])
 }
 
+/// The synonyms of [`mock_plain_table_dictionary`]: owner and target table.
+fn mock_synonym_target(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        "EMP_SYN" => Some(("APP", "EMPLOYEES")),
+        "ORD_SYN" => Some(("APP", "ORDERS")),
+        "EMP_PUB" => Some(("PUBLIC", "EMPLOYEES")),
+        _ => None,
+    }
+}
+
 pub(super) fn mock_plain_table_dictionary(
     sql: &str,
     binds: &[OracleBind],
@@ -2953,10 +2963,18 @@ pub(super) fn mock_plain_table_dictionary(
     {
         let owner = string_bind(binds, 0).unwrap_or("APP");
         let name = string_bind(binds, 1).unwrap_or("DUAL");
+        if mock_synonym_target(name).is_some() {
+            return Some(Vec::new());
+        }
+        let kind = if name == "EMP_VIEW" || owner == "RPT" {
+            "VIEW"
+        } else {
+            "TABLE"
+        };
         return Some(vec![semantic_row(&[
             ("OWNER", Some(owner)),
             ("OBJECT_NAME", Some(name)),
-            ("OBJECT_TYPE", Some("TABLE")),
+            ("OBJECT_TYPE", Some(kind)),
             ("OBJECT_ID", Some("42")),
             ("STATUS", Some("VALID")),
             ("EDITION_NAME", None),
@@ -2965,7 +2983,7 @@ pub(super) fn mock_plain_table_dictionary(
     if normalized.contains("from sys.all_tab_columns") && normalized.contains("column_name = :1") {
         let column = string_bind(binds, 0).unwrap_or("ID").to_ascii_uppercase();
         return match column.as_str() {
-            "ID" | "EMBEDDING" | "LABEL" => Some(vec![semantic_row(&[
+            "ID" | "EMBEDDING" | "LABEL" | "ORDER_NOTE" => Some(vec![semantic_row(&[
                 ("OWNER", Some("APP")),
                 ("TABLE_NAME", Some("ORDERS")),
                 ("COLUMN_NAME", Some(column.as_str())),
@@ -2973,6 +2991,24 @@ pub(super) fn mock_plain_table_dictionary(
             ])]),
             _ => Some(Vec::new()),
         };
+    }
+    if normalized.contains("from sys.all_synonyms")
+        && let Some((name, (owner, table))) =
+            string_bind(binds, 1).and_then(|name| Some((name, mock_synonym_target(name)?)))
+    {
+        if string_bind(binds, 0) != Some(owner) {
+            return Some(Vec::new());
+        }
+        return Some(vec![semantic_row(&[
+            ("OWNER", Some(owner)),
+            ("SYNONYM_NAME", Some(name)),
+            ("TABLE_OWNER", Some("APP")),
+            ("TABLE_NAME", Some(table)),
+            ("DB_LINK", None),
+            ("OBJECT_ID", Some("43")),
+            ("STATUS", Some("VALID")),
+            ("EDITION_NAME", None),
+        ])]);
     }
     if normalized.contains("from sys.all_synonyms")
         || normalized.contains("from sys.all_arguments")
@@ -2983,6 +3019,10 @@ pub(super) fn mock_plain_table_dictionary(
     }
     if normalized.contains("from sys.all_tab_columns") && normalized.contains("table_name = :2") {
         let column = string_bind(binds, 2).unwrap_or("VALUE");
+        // The one column that only a single table has.
+        if column == "ORDER_NOTE" && string_bind(binds, 1) != Some("ORDERS") {
+            return Some(Vec::new());
+        }
         return Some(vec![semantic_row(&[
             ("COLUMN_NAME", Some(column)),
             ("COLUMN_ID", Some("1")),

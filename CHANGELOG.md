@@ -89,6 +89,56 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Free23 PL/SQL round trip, and scheduled guard fuzz corpora are recorded for
   the pending `v0.11.0` tag; the detailed release notes remain below.
 
+### Security
+
+- **A name that Oracle cannot see as a column no longer passes as one.** Oracle
+  then calls the function of that name, so a read could run a function that
+  writes. Such a name is now refused in an `ON` condition before a later join, in
+  the `ORDER BY` of an inline view, in `OFFSET`/`FETCH`, `AS OF` and
+  `PARTITION FOR`, outside a `PIVOT` that consumes the column, and where the
+  column list of a `WITH` query renames it. The name of a `PIVOT`'s source is
+  refused outside the `PIVOT` too: `pkg.fn` would call the package there.
+- **A subquery in the row limit of a `UNION`, `INTERSECT` or `MINUS` is refused.** It
+  ran unchecked, so it could call a function that writes.
+- **A function named like an SQL word is recognised as a call.** A schema function
+  called, for example, `notify`, `position`, `uuid`, `session_user` or `extract`
+  was taken for SQL syntax or a built-in. A word now counts as syntax only where
+  Oracle has that syntax, and as a built-in only if Oracle prefers the built-in
+  over a function of the same name.
+- **A `sql_policy` rule governs every tool that returns application rows,**
+  including both sides of `oracle_diff` and the witness of `oracle_preview_dml`,
+  and its `require_level` floor binds reads.
+- **A synonym, a view or a function no longer hides a governed table.** A read or
+  write that reaches a governed object under another name, or calls a function
+  that reads it, is refused. So is an `UPDATE` or `DELETE` on a view while a rule
+  selects a schema or object.
+
+### Fixed
+
+- A table with more than 31 partitions was refused as unresolved.
+- Ordinary reads that were refused now run: `ORDER BY` inside an inline view, a
+  column of an inline view without an alias, `WITH` queries with a column list, and
+  `ORDER BY` a column after `UNION`, `INTERSECT` or `MINUS`.
+
+### Changed
+
+- While a `sql_policy` has a rule that selects a schema or object, every
+  statement with a subquery is refused, whichever tables it names.
+- Reads that call Oracle Text `CONTAINS(...)`, `COLLECT(...)`, `JSON(...)` or the
+  old `EXTRACT(xml, path)` are refused for now: a schema can have its own function
+  of that name. `SELECT UNIQUE (id)` is refused too; use `DISTINCT`.
+- Reads with `UNPIVOT` are refused. Next to a `PIVOT`, only `*` and the plain
+  names of the columns it leaves alone can be selected.
+- An object attribute or JSON path in an inline view or `WITH` query
+  (`t.addr.city`) needs an alias before the outer query can use it.
+
+### Known limitations
+
+- `oracle_explain_plan` returns no rows and does not apply `sql_policy`. The
+  triggers a write fires are not checked against it either.
+- Before Oracle 23ai, which introduced it, a schema's own function named
+  `vector_distance` is still taken for the built-in.
+
 ## [0.11.0] — 2026-09-17
 
 A hardening pass over the dashboard, the audit shipper, and the release /

@@ -5534,10 +5534,7 @@ mod tests {
     #[test]
     fn server_read_sql_builders_validate_every_identifier_and_bind_values() {
         let sample = crate::query::sample_rows_sql("hr", "docs").expect("valid relation");
-        assert_eq!(
-            sample,
-            "SELECT * FROM (SELECT * FROM HR.DOCS) WHERE ROWNUM <= (:1 + 1)"
-        );
+        assert_eq!(sample, "SELECT * FROM HR.DOCS WHERE ROWNUM <= (:1 + 1)");
         assert!(crate::query::sample_rows_sql("hr", "docs;drop").is_err());
 
         let lob =

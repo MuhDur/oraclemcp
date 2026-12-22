@@ -84,12 +84,13 @@ pub use levels::{
 };
 pub use policy::{
     DefaultMode, PolicyDecision, SQL_POLICY_VERSION, SchemaPolicy, SchemaPolicyRaw,
-    SchemaPolicySet, SqlPolicyConfig, SqlPolicyEffectConfig, SqlPolicyMatchConfig,
-    SqlPolicyRuleConfig, SqlPolicyValidationError, SqlPolicyVerb,
+    SchemaPolicySet, SqlPolicyConfig, SqlPolicyEffectConfig, SqlPolicyEvaluationContext,
+    SqlPolicyMatchConfig, SqlPolicyRuleConfig, SqlPolicyValidationError, SqlPolicyVerb,
 };
 pub use policy_gate::{
     PolicyGate, PolicyGateAdmission, PolicyGateDenial, PolicyGateDenialReason, PolicyGateRequest,
-    StatementPolicyFacts, enforce_sql_policy, enforce_sql_policy_with_effects,
+    StatementPolicyFacts, enforce_sql_policy, enforce_sql_policy_with_effects, exact_dml_target,
+    policy_selects_a_target, policy_targets,
 };
 pub use purity::{
     AdmissionContext, EffectRefusal, ObjectRef, OperatorPureFunction,

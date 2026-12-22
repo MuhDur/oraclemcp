@@ -7601,6 +7601,9 @@ impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::policy_gate::Statemen
 pub fn oraclemcp_guard::policy_gate::StatementPolicyFacts::vzip(self) -> V
 pub fn oraclemcp_guard::policy_gate::enforce_sql_policy(&oraclemcp_guard::policy_gate::PolicyGateRequest<'_>) -> oraclemcp_guard::policy_gate::PolicyGate
 pub fn oraclemcp_guard::policy_gate::enforce_sql_policy_with_effects(&oraclemcp_guard::policy_gate::PolicyGateRequest<'_>, &oraclemcp_guard::purity::RoutineEffectsV1, oraclemcp_guard::purity::AdmissionContext) -> core::result::Result<oraclemcp_guard::policy_gate::PolicyGate, oraclemcp_guard::purity::EffectRefusal>
+pub fn oraclemcp_guard::policy_gate::exact_dml_target(&str) -> core::option::Option<oraclemcp_guard::resolver::RawName>
+pub fn oraclemcp_guard::policy_gate::policy_selects_a_target(&oraclemcp_guard::policy::SqlPolicyConfig) -> bool
+pub fn oraclemcp_guard::policy_gate::policy_targets(&oraclemcp_guard::policy::SqlPolicyConfig, &oraclemcp_guard::policy::SqlPolicyEvaluationContext) -> bool
 pub mod oraclemcp_guard::purity
 pub enum oraclemcp_guard::purity::AdmissionContext
 pub oraclemcp_guard::purity::AdmissionContext::ChangeRequestTest
@@ -8640,6 +8643,7 @@ pub oraclemcp_guard::resolver::QueryBlockKind::CteDefinition(oraclemcp_guard::re
 pub oraclemcp_guard::resolver::QueryBlockKind::DerivedTable
 pub oraclemcp_guard::resolver::QueryBlockKind::ExistsSubquery
 pub oraclemcp_guard::resolver::QueryBlockKind::InSubquery
+pub oraclemcp_guard::resolver::QueryBlockKind::JoinScope
 pub oraclemcp_guard::resolver::QueryBlockKind::Lateral
 pub oraclemcp_guard::resolver::QueryBlockKind::Root
 pub oraclemcp_guard::resolver::QueryBlockKind::ScalarSubquery
@@ -9505,6 +9509,8 @@ pub oraclemcp_guard::resolver::SemanticReadPlan::blocks: alloc::vec::Vec<oraclem
 pub oraclemcp_guard::resolver::SemanticReadPlan::relations: alloc::vec::Vec<oraclemcp_guard::resolver::RawName>
 pub oraclemcp_guard::resolver::SemanticReadPlan::statement_scope: oraclemcp_guard::resolver::StatementScope
 pub oraclemcp_guard::resolver::SemanticReadPlan::values: alloc::vec::Vec<oraclemcp_guard::resolver::RawName>
+impl oraclemcp_guard::resolver::SemanticReadPlan
+pub fn oraclemcp_guard::resolver::SemanticReadPlan::outer_scopes(&self, oraclemcp_guard::resolver::QueryBlockId) -> alloc::vec::Vec<oraclemcp_guard::resolver::QueryBlockId>
 impl core::clone::Clone for oraclemcp_guard::resolver::SemanticReadPlan
 pub fn oraclemcp_guard::resolver::SemanticReadPlan::clone(&self) -> oraclemcp_guard::resolver::SemanticReadPlan
 impl core::cmp::Eq for oraclemcp_guard::resolver::SemanticReadPlan
@@ -17825,6 +17831,7 @@ pub oraclemcp_guard::QueryBlockKind::CteDefinition(oraclemcp_guard::resolver::Ra
 pub oraclemcp_guard::QueryBlockKind::DerivedTable
 pub oraclemcp_guard::QueryBlockKind::ExistsSubquery
 pub oraclemcp_guard::QueryBlockKind::InSubquery
+pub oraclemcp_guard::QueryBlockKind::JoinScope
 pub oraclemcp_guard::QueryBlockKind::Lateral
 pub oraclemcp_guard::QueryBlockKind::Root
 pub oraclemcp_guard::QueryBlockKind::ScalarSubquery
@@ -23198,6 +23205,8 @@ pub oraclemcp_guard::SemanticReadPlan::blocks: alloc::vec::Vec<oraclemcp_guard::
 pub oraclemcp_guard::SemanticReadPlan::relations: alloc::vec::Vec<oraclemcp_guard::resolver::RawName>
 pub oraclemcp_guard::SemanticReadPlan::statement_scope: oraclemcp_guard::resolver::StatementScope
 pub oraclemcp_guard::SemanticReadPlan::values: alloc::vec::Vec<oraclemcp_guard::resolver::RawName>
+impl oraclemcp_guard::resolver::SemanticReadPlan
+pub fn oraclemcp_guard::resolver::SemanticReadPlan::outer_scopes(&self, oraclemcp_guard::resolver::QueryBlockId) -> alloc::vec::Vec<oraclemcp_guard::resolver::QueryBlockId>
 impl core::clone::Clone for oraclemcp_guard::resolver::SemanticReadPlan
 pub fn oraclemcp_guard::resolver::SemanticReadPlan::clone(&self) -> oraclemcp_guard::resolver::SemanticReadPlan
 impl core::cmp::Eq for oraclemcp_guard::resolver::SemanticReadPlan
@@ -23424,6 +23433,63 @@ pub type oraclemcp_guard::policy::SqlPolicyConfig::Output = T
 impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_guard::policy::SqlPolicyConfig where T: ?core::marker::Sized
 impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::policy::SqlPolicyConfig where V: ppv_lite86::types::MultiLane<T>
 pub fn oraclemcp_guard::policy::SqlPolicyConfig::vzip(self) -> V
+pub struct oraclemcp_guard::SqlPolicyEvaluationContext
+pub oraclemcp_guard::SqlPolicyEvaluationContext::object: core::option::Option<alloc::string::String>
+pub oraclemcp_guard::SqlPolicyEvaluationContext::principal: core::option::Option<alloc::string::String>
+pub oraclemcp_guard::SqlPolicyEvaluationContext::schema: core::option::Option<alloc::string::String>
+pub oraclemcp_guard::SqlPolicyEvaluationContext::verb: oraclemcp_guard::policy::SqlPolicyVerb
+impl oraclemcp_guard::policy::SqlPolicyEvaluationContext
+pub fn oraclemcp_guard::policy::SqlPolicyEvaluationContext::new(core::option::Option<alloc::string::String>, core::option::Option<alloc::string::String>, oraclemcp_guard::policy::SqlPolicyVerb, core::option::Option<alloc::string::String>) -> Self
+impl core::clone::Clone for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+pub fn oraclemcp_guard::policy::SqlPolicyEvaluationContext::clone(&self) -> oraclemcp_guard::policy::SqlPolicyEvaluationContext
+impl core::cmp::Eq for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+impl core::cmp::PartialEq for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+pub fn oraclemcp_guard::policy::SqlPolicyEvaluationContext::eq(&self, &oraclemcp_guard::policy::SqlPolicyEvaluationContext) -> bool
+impl core::fmt::Debug for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+pub fn oraclemcp_guard::policy::SqlPolicyEvaluationContext::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+impl core::marker::Freeze for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+impl core::marker::Send for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+impl core::marker::Sync for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+impl core::marker::Unpin for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+impl core::marker::UnsafeUnpin for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+impl core::panic::unwind_safe::RefUnwindSafe for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+impl core::panic::unwind_safe::UnwindSafe for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+impl<Q, K> equivalent::Equivalent<K> for oraclemcp_guard::policy::SqlPolicyEvaluationContext where Q: core::cmp::Eq + ?core::marker::Sized, K: core::borrow::Borrow<Q> + ?core::marker::Sized
+pub fn oraclemcp_guard::policy::SqlPolicyEvaluationContext::equivalent(&self, &K) -> bool
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Initialized, zerocopy::pointer::invariant::Initialized> for oraclemcp_guard::policy::SqlPolicyEvaluationContext where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<ST, DT> zerocopy::pointer::invariant::CastableFrom<ST, zerocopy::pointer::invariant::Uninit, zerocopy::pointer::invariant::Uninit> for oraclemcp_guard::policy::SqlPolicyEvaluationContext where ST: ?core::marker::Sized, DT: ?core::marker::Sized
+impl<T, U> core::convert::Into<U> for oraclemcp_guard::policy::SqlPolicyEvaluationContext where U: core::convert::From<T>
+pub fn oraclemcp_guard::policy::SqlPolicyEvaluationContext::into(self) -> U
+impl<T, U> core::convert::TryFrom<U> for oraclemcp_guard::policy::SqlPolicyEvaluationContext where U: core::convert::Into<T>
+pub type oraclemcp_guard::policy::SqlPolicyEvaluationContext::Error = core::convert::Infallible
+pub fn oraclemcp_guard::policy::SqlPolicyEvaluationContext::try_from(U) -> core::result::Result<T, <T as core::convert::TryFrom<U>>::Error>
+impl<T, U> core::convert::TryInto<U> for oraclemcp_guard::policy::SqlPolicyEvaluationContext where U: core::convert::TryFrom<T>
+pub type oraclemcp_guard::policy::SqlPolicyEvaluationContext::Error = <U as core::convert::TryFrom<T>>::Error
+pub fn oraclemcp_guard::policy::SqlPolicyEvaluationContext::try_into(self) -> core::result::Result<U, <U as core::convert::TryFrom<T>>::Error>
+impl<T> alloc::borrow::ToOwned for oraclemcp_guard::policy::SqlPolicyEvaluationContext where T: core::clone::Clone
+pub type oraclemcp_guard::policy::SqlPolicyEvaluationContext::Owned = T
+pub fn oraclemcp_guard::policy::SqlPolicyEvaluationContext::clone_into(&self, &mut T)
+pub fn oraclemcp_guard::policy::SqlPolicyEvaluationContext::to_owned(&self) -> T
+impl<T> asupersync::tracing_compat::Instrument for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+impl<T> core::any::Any for oraclemcp_guard::policy::SqlPolicyEvaluationContext where T: 'static + ?core::marker::Sized
+pub fn oraclemcp_guard::policy::SqlPolicyEvaluationContext::type_id(&self) -> core::any::TypeId
+impl<T> core::borrow::Borrow<T> for oraclemcp_guard::policy::SqlPolicyEvaluationContext where T: ?core::marker::Sized
+pub fn oraclemcp_guard::policy::SqlPolicyEvaluationContext::borrow(&self) -> &T
+impl<T> core::borrow::BorrowMut<T> for oraclemcp_guard::policy::SqlPolicyEvaluationContext where T: ?core::marker::Sized
+pub fn oraclemcp_guard::policy::SqlPolicyEvaluationContext::borrow_mut(&mut self) -> &mut T
+impl<T> core::clone::CloneToUninit for oraclemcp_guard::policy::SqlPolicyEvaluationContext where T: core::clone::Clone
+pub unsafe fn oraclemcp_guard::policy::SqlPolicyEvaluationContext::clone_to_uninit(&self, *mut u8)
+impl<T> core::convert::From<T> for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+pub fn oraclemcp_guard::policy::SqlPolicyEvaluationContext::from(T) -> T
+impl<T> opentelemetry::context::future_ext::FutureExt for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+impl<T> tracing::instrument::Instrument for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+impl<T> tracing::instrument::WithSubscriber for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+impl<T> typenum::type_operators::Same for oraclemcp_guard::policy::SqlPolicyEvaluationContext
+pub type oraclemcp_guard::policy::SqlPolicyEvaluationContext::Output = T
+impl<T> zerocopy::pointer::invariant::Read<zerocopy::pointer::invariant::Exclusive, zerocopy::pointer::invariant::BecauseExclusive> for oraclemcp_guard::policy::SqlPolicyEvaluationContext where T: ?core::marker::Sized
+impl<V, T> ppv_lite86::types::VZip<V> for oraclemcp_guard::policy::SqlPolicyEvaluationContext where V: ppv_lite86::types::MultiLane<T>
+pub fn oraclemcp_guard::policy::SqlPolicyEvaluationContext::vzip(self) -> V
 pub struct oraclemcp_guard::SqlPolicyMatchConfig
 pub oraclemcp_guard::SqlPolicyMatchConfig::object: core::option::Option<alloc::string::String>
 pub oraclemcp_guard::SqlPolicyMatchConfig::principal: core::option::Option<alloc::string::String>
@@ -24264,6 +24330,7 @@ pub fn oraclemcp_guard::builtin_only_virtual_column_expression(&str, &str) -> bo
 pub fn oraclemcp_guard::canonical_binds(&[oraclemcp_guard::action_envelope::CanonicalBind<'_>]) -> zeroize::Zeroizing<alloc::vec::Vec<u8>>
 pub fn oraclemcp_guard::enforce_sql_policy(&oraclemcp_guard::policy_gate::PolicyGateRequest<'_>) -> oraclemcp_guard::policy_gate::PolicyGate
 pub fn oraclemcp_guard::enforce_sql_policy_with_effects(&oraclemcp_guard::policy_gate::PolicyGateRequest<'_>, &oraclemcp_guard::purity::RoutineEffectsV1, oraclemcp_guard::purity::AdmissionContext) -> core::result::Result<oraclemcp_guard::policy_gate::PolicyGate, oraclemcp_guard::purity::EffectRefusal>
+pub fn oraclemcp_guard::exact_dml_target(&str) -> core::option::Option<oraclemcp_guard::resolver::RawName>
 pub fn oraclemcp_guard::function_free_virtual_column_expression(&str) -> bool
 pub fn oraclemcp_guard::hard_parse_user_calls(&str) -> core::result::Result<alloc::vec::Vec<oraclemcp_guard::purity::ObjectRef>, oraclemcp_guard::PlanMismatch>
 pub fn oraclemcp_guard::is_allowed_alter_session(&str) -> bool
@@ -24272,6 +24339,8 @@ pub fn oraclemcp_guard::is_builtin_dictionary_view(&str, &str) -> bool
 pub fn oraclemcp_guard::named_bind_placeholders(&str) -> alloc::vec::Vec<alloc::string::String>
 pub fn oraclemcp_guard::parse_edition_lifecycle_sql(&str) -> oraclemcp_guard::edition_lifecycle::EditionLifecycleParse
 pub fn oraclemcp_guard::parse_trusted_proof_target(&str) -> core::option::Option<alloc::vec::Vec<alloc::string::String>>
+pub fn oraclemcp_guard::policy_selects_a_target(&oraclemcp_guard::policy::SqlPolicyConfig) -> bool
+pub fn oraclemcp_guard::policy_targets(&oraclemcp_guard::policy::SqlPolicyConfig, &oraclemcp_guard::policy::SqlPolicyEvaluationContext) -> bool
 pub fn oraclemcp_guard::read_only_setup_statements(oraclemcp_guard::levels::OperatingLevel) -> alloc::vec::Vec<&'static str>
 pub fn oraclemcp_guard::reclassify_at_replay(&oraclemcp_guard::classifier::Classifier, &str) -> oraclemcp_guard::classifier::GuardDecision
 pub fn oraclemcp_guard::requires_change_request(&str, bool) -> bool

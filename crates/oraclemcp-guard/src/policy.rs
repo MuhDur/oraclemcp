@@ -458,7 +458,10 @@ fn policy_deny(reason: PolicyDenialReason, matched_rule_ids: Vec<String>) -> Pol
     })
 }
 
-fn rule_matches_context(rule: &SqlPolicyRuleConfig, context: &SqlPolicyEvaluationContext) -> bool {
+pub(crate) fn rule_matches_context(
+    rule: &SqlPolicyRuleConfig,
+    context: &SqlPolicyEvaluationContext,
+) -> bool {
     let matcher = &rule.match_clause;
     optional_identifier_matches(matcher.schema.as_deref(), context.schema.as_deref())
         && optional_identifier_matches(matcher.object.as_deref(), context.object.as_deref())
