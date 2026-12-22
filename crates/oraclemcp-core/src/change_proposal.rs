@@ -1977,7 +1977,7 @@ mod tests {
             EditionOperationIntent, EditionOperationKind, EditionStateSnapshot,
         };
         let dir = tempfile::tempdir().unwrap();
-        let store = ChangeProposalStore::open(dir.path()).unwrap();
+        let store = ChangeProposalStore::open(dir.path().join("state")).unwrap();
         let profile = lifecycle_profile();
         let observed = EditionConnectionState {
             db_unique_name: "SYNTHETIC_DB".into(),

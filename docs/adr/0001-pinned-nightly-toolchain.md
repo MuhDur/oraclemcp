@@ -4,7 +4,7 @@
 
 Accepted (0.4.0), updated by `.11.12` on 2026-10-31. The default and release
 pin remains `nightly-2026-05-11`; Linux/macOS also check, test and package on
-stable Rust. The pinned `oraclemcp-driver-cx` 0.9.3 driver's own source is stable-clean,
+stable Rust. The pinned `oraclemcp-driver-cx` 0.10.0 driver's own source is stable-clean,
 and both driver and server now disable defaults for asupersync 0.3.9 while
 retaining the features they use. The `nightly-outcome-try` feature is forbidden
 by the feature-tree checks. Windows still requires nightly for
@@ -61,12 +61,13 @@ decided; corrected here:
    asupersync gates them behind its `nightly-outcome-try` cargo feature
    (`asupersync-0.3.5/src/lib.rs:52-53`). The feature is opt-in — it is merely
    in asupersync's `default` set. A consumer that opts out does not get it.
-2. **"the driver is not the reason for the pin" is inaccurate.** The pinned `oraclemcp-driver-cx` 0.9.3 driver's own source is stable-clean,
-   but it declares its asupersync dependency **without
-   `default-features = false`**, so cargo feature unification re-enables the
+2. **"the driver is not the reason for the pin" is inaccurate.** The pinned `oraclemcp-driver-cx` 0.10.0 driver's own source is stable-clean,
+   but up to 0.9.3 it declared its asupersync dependency **without
+   `default-features = false`**, so cargo feature unification re-enabled the
    nightly feature for the whole graph — overriding this workspace's own opt-out.
-   `cargo tree -i asupersync -e features` shows `asupersync feature "default"
-   <- oraclemcp-driver-cx`. It is the proximate cause.
+   `cargo tree -i asupersync -e features` showed `asupersync feature "default"
+   <- oraclemcp-driver-cx`. It was the proximate cause; 0.10.0 turns the default
+   features off.
 3. **Missed at the time:** on **Windows**, `oraclemcp-core` independently needs
    `windows_by_handle` for `MetadataExt::number_of_links` (hard-linked-lock
    refusal). Windows needs nightly even if 1 and 2 are resolved.

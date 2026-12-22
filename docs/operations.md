@@ -131,7 +131,7 @@ the classifier or policy.
 Linux and macOS also check, test and package on stable Rust. This checkout
 resolves **asupersync 0.3.9** with default features disabled in both server and
 driver; its optional `nightly-outcome-try` feature must remain absent.
-The `oraclemcp-driver-cx` 0.9.3 driver's own source is stable-clean.
+The `oraclemcp-driver-cx` 0.10.0 driver's own source is stable-clean.
 Windows still needs nightly for `windows_by_handle` in both `oraclemcp-core`
 and `oraclemcp-audit` (link counts and volume/file identity).
 [`toolchain.md`](toolchain.md) §1 describes the enforced feature graph.
@@ -876,13 +876,9 @@ own reactor and Oracle connection. The local pool's operating posture:
   fallback. Closing the peer socket or the operating system's TCP timeout
   releases the held slot; a timed-out actor session is never reused. See
   [ADR 0014](adr/0014-blocking-driver-backend-execution-model.md#residual-upstream-limit-mitigated).
-- **Upstream `EXPIRE_TIME` status.** The pinned `oraclemcp-driver-cx` 0.9.3 stack parses
-  `EXPIRE_TIME` into `Description::expire_time`, and `TRANSPORT_CONNECT_TIMEOUT`
-  is honored for bounded connect handshakes, but rust-oracledb#14 still tracks
-  applying `EXPIRE_TIME` as TCP keepalive on established sockets. `oraclemcp`
-  does not fake that driver-owned socket option in the adapter; it relies on the
-  profile call timeout, request budget, liveness ping, and dirty-discard rules
-  above until the upstream keepalive hook lands.
+- **`EXPIRE_TIME`.** The pinned `oraclemcp-driver-cx` 0.10.0 stack parses
+  `EXPIRE_TIME`, applies it as TCP keepalive on the connection, and honors
+  `TRANSPORT_CONNECT_TIMEOUT` for the connect handshake.
 
 Checkout accounting is observable via `PoolMetrics` (`acquired`, `released`,
 `discarded`, `in_use`, `open`); `is_balanced()` asserts every acquire was

@@ -134,7 +134,7 @@ fn catalog_facts_live_roundtrip() {
     };
     let package = package_name();
     let dir = tempfile::tempdir().expect("private state directory");
-    let state_dir = dir.path().to_path_buf();
+    let state_dir = dir.path().join("state");
     run_with_cx(|cx| async move {
         let Some((conn, _)) = connect(&cx).await else {
             panic!("Free23 credentials disappeared");
@@ -255,7 +255,7 @@ fn catalog_facts_live_recompile_is_stale() {
         let facts = extract_closure_facts(&cx, &conn, &closure, None)
             .await
             .expect("pre-recompile extraction");
-        let store = CatalogFactFileStore::open(dir.path()).expect("state FileStore");
+        let store = CatalogFactFileStore::open(dir.path().join("state")).expect("state FileStore");
         store
             .save("synthetic-free23-profile", &facts)
             .expect("persist pre-recompile facts");

@@ -251,7 +251,7 @@ require_contains \
   "behavior-inventory driver-cx pin"
 require_contains \
   "docs/behavior-inventory.md" \
-  "\`oraclemcp-driver-cx-protocol = $protocol_version\` from the T0.2a git revision" \
+  "\`oraclemcp-driver-cx-protocol = $protocol_version\` from the release candidate git revision" \
   "behavior-inventory protocol pin"
 require_contains \
   "docs/comparison.md" \
@@ -263,7 +263,7 @@ require_contains \
   "workspace driver provenance"
 require_contains \
   "Cargo.toml" \
-  "protocol package $protocol_version in the T0.2a revision" \
+  "protocol package $protocol_version in the release candidate revision" \
   "workspace protocol provenance"
 require_contains \
   ".github/workflows/ci.yml" \

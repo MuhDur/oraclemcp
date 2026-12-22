@@ -1633,7 +1633,7 @@ fn assert_tstz_representations(
     );
     assert_eq!(
         official, expected_utc,
-        "official beta.5 exposes exact UTC components"
+        "official driver exposes exact UTC components"
     );
     let driver =
         chrono::DateTime::parse_from_rfc3339(driver.as_str().expect("driver timestamp")).unwrap();
@@ -1644,7 +1644,7 @@ fn assert_tstz_representations(
 }
 
 #[test]
-#[should_panic(expected = "official beta.5 exposes exact UTC components")]
+#[should_panic(expected = "official driver exposes exact UTC components")]
 fn tstz_parity_rejects_a_shifted_utc_instant() {
     assert_tstz_representations(
         &json!("2026-09-16T07:04:56.123456789-05:30"),

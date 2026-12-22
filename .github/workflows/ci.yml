@@ -509,7 +509,7 @@ jobs:
       - run: bash scripts/release_acceptance_ci_suite.sh --skip-feature-powerset
 
   # Linux/macOS build on stable with nightly-outcome-try disabled.
-  # oraclemcp-driver-cx 0.9.3 is stable-clean; runtime defaults stay disabled.
+  # oraclemcp-driver-cx 0.10.0 is stable-clean; runtime defaults stay disabled.
   stable-toolchain:
     name: stable-toolchain (${{ matrix.os }})
     needs: web-build

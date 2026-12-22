@@ -29,7 +29,7 @@ Linux and macOS check, test and package on the current stable Rust toolchain.
 The pinned nightly remains the default and the release toolchain so those
 builds stay reproducible. Changing the default is a separate decision.
 
-The `oraclemcp-driver-cx` 0.9.3 driver's own source is stable-clean.
+The `oraclemcp-driver-cx` 0.10.0 driver's own source is stable-clean.
 
 **Runtime features.** Both the server and driver opt out of asupersync 0.3.9's
 default features. The driver explicitly retains `tls` and `proc-macros`;

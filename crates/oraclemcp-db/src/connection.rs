@@ -178,7 +178,7 @@ pub trait CqnNotificationReceiver {
 /// name an `oraclemcp_driver_cx::` path — so consumers (e.g. `oraclemcp doctor`'s trio-stack
 /// provenance) can report the *driver's* version without reaching for
 /// `env!("CARGO_PKG_VERSION")`, which would resolve to the wrong crate. Because
-/// the whole workspace pins `oraclemcp-driver-cx = "=0.9.3"`, this is `"0.9.3"`.
+/// the whole workspace pins `oraclemcp-driver-cx = "=0.10.0"`, this is `"0.10.0"`.
 pub const DRIVER_VERSION: &str = oraclemcp_driver_cx::VERSION;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2628,10 +2628,10 @@ fn timestamp_tz_utc_clock(
     (1..=9999).contains(&utc.year()).then_some(utc)
 }
 
-/// Both thin drivers expose LTZ wire fields in UTC. Oracle renders them in the
-/// session zone, so project only a numeric session offset we can prove here.
-/// Region zones need date-specific DST rules and are refused rather than
-/// silently returning UTC as a local wall clock.
+/// Both drivers return LTZ values in UTC, and every such cell is created with a
+/// `Z`. Oracle renders them in the session zone, so show them there if it is a
+/// numeric offset. A region zone needs date-specific DST rules, so the value
+/// stays in UTC, marked as such.
 pub(crate) fn project_tsltz_rows(
     rows: &mut [OracleRow],
     session_zone: &str,
@@ -2645,9 +2645,7 @@ pub(crate) fn project_tsltz_rows(
         && zone[4].is_ascii_digit()
         && zone[5].is_ascii_digit();
     if !valid {
-        return Err(DbError::UnsupportedFeature(
-            "TIMESTAMP WITH LOCAL TIME ZONE requires a numeric session time zone offset".to_owned(),
-        ));
+        return Ok(());
     }
     let hours = i64::from((zone[1] - b'0') * 10 + zone[2] - b'0');
     let minutes = i64::from((zone[4] - b'0') * 10 + zone[5] - b'0');
@@ -2664,8 +2662,14 @@ pub(crate) fn project_tsltz_rows(
                 continue;
             }
             let Some(raw) = &cell.value else { continue };
-            let utc = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f")
-                .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f"))
+            // chrono wants a sign in front of a five-digit year: the last hours of
+            // 9999 in a zone west of UTC are already year 10000 there.
+            let signed = if raw.starts_with('-') {
+                raw.replacen('T', " ", 1)
+            } else {
+                format!("+{}", raw.replacen('T', " ", 1))
+            };
+            let utc = chrono::NaiveDateTime::parse_from_str(&signed, "%Y-%m-%d %H:%M:%S%.fZ")
                 .map_err(|_| {
                     DbError::Query("invalid TIMESTAMP WITH LOCAL TIME ZONE wire value".to_owned())
                 })?;
@@ -2674,6 +2678,10 @@ pub(crate) fn project_tsltz_rows(
                     "TIMESTAMP WITH LOCAL TIME ZONE outside supported date range".to_owned(),
                 )
             })?;
+            // Oracle has no year 10000 and no year 0; UTC is still the right instant.
+            if wall.year() > 9999 || (wall.year() < 1 && utc.year() >= 1) {
+                continue;
+            }
             let mut value = format!(
                 "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
                 wall.year(),
@@ -2696,21 +2704,30 @@ pub(crate) fn project_tsltz_rows(
 
 #[cfg(test)]
 mod tsltz_projection_tests {
-    use super::{DbError, OracleCell, OracleRow, project_tsltz_rows};
+    use super::{OracleCell, OracleRow, project_tsltz_rows};
 
     #[test]
     fn numeric_session_offsets_project_utc_wire_fields_and_preserve_null() {
         for (utc, zone, expected) in [
             (
-                "2026-01-01 00:00:00",
+                "2026-01-01 00:00:00Z",
                 "+05:45",
                 "2026-01-01 05:45:00 +05:45",
             ),
             (
-                "2020-03-08 07:01:00.123456789",
+                "2020-03-08 07:01:00.123456789Z",
                 "-04:00",
                 "2020-03-08 03:01:00.123456789 -04:00",
             ),
+            // "No end date", stored west of UTC.
+            (
+                "10000-01-01 04:59:59Z",
+                "-05:00",
+                "9999-12-31 23:59:59 -05:00",
+            ),
+            ("10000-01-01T04:59:59Z", "+00:00", "10000-01-01T04:59:59Z"),
+            ("9999-12-31 23:59:59Z", "+02:00", "9999-12-31 23:59:59Z"),
+            ("0001-01-01 00:00:00Z", "-05:00", "0001-01-01 00:00:00Z"),
         ] {
             let mut rows = vec![OracleRow {
                 columns: vec![
@@ -2731,20 +2748,21 @@ mod tsltz_projection_tests {
     }
 
     #[test]
-    fn region_zone_is_typed_refusal() {
+    fn region_zone_leaves_the_value_in_utc() {
         let mut rows = vec![OracleRow {
             columns: vec![(
                 "VALUE".to_owned(),
                 OracleCell::new(
                     "TIMESTAMP WITH LOCAL TIME ZONE",
-                    Some("2020-03-08 07:01:00".to_owned()),
+                    Some("2020-03-08 07:01:00Z".to_owned()),
                 ),
             )],
         }];
-        assert!(matches!(
-            project_tsltz_rows(&mut rows, "America/New_York"),
-            Err(DbError::UnsupportedFeature(reason)) if reason == "TIMESTAMP WITH LOCAL TIME ZONE requires a numeric session time zone offset"
-        ));
+        project_tsltz_rows(&mut rows, "America/New_York").expect("a region zone is no error");
+        assert_eq!(
+            rows[0].columns[0].1.value.as_deref(),
+            Some("2020-03-08 07:01:00Z")
+        );
     }
 }
 
@@ -4666,12 +4684,13 @@ mod driver {
                 minute,
                 second,
                 nanosecond,
-            }) => OracleCell::new(
-                oracle_type,
-                Some(format_datetime(
-                    year, month, day, hour, minute, second, nanosecond,
-                )),
-            ),
+            }) => {
+                let mut text = format_datetime(year, month, day, hour, minute, second, nanosecond);
+                if meta.ora_type_num() == ORA_TYPE_NUM_TIMESTAMP_LTZ {
+                    text.push('Z');
+                }
+                OracleCell::new(oracle_type, Some(text))
+            }
             Some(QueryValue::TimestampTz {
                 year,
                 month,
@@ -7164,6 +7183,7 @@ mod driver {
                 schema: Some("HR".to_owned()),
                 type_name: Some("ADDRESS_T".to_owned()),
                 packed_data: vec![0xde, 0xad, 0xbe, 0xef],
+                db_time_zone: oraclemcp_driver_cx::protocol::thin::DbTimeZone::NotReported,
             };
             let marker = structured_object_marker(&object);
             let expected = json!({
@@ -7194,6 +7214,7 @@ mod driver {
                 schema: Some("HR".to_owned()),
                 type_name: Some("OUTER_T".to_owned()),
                 packed_data: image,
+                db_time_zone: oraclemcp_driver_cx::protocol::thin::DbTimeZone::NotReported,
             };
             let object_type = ObjectType {
                 schema: "HR".to_owned(),
@@ -7219,6 +7240,7 @@ mod driver {
                 schema: Some("HR".to_owned()),
                 type_name: Some("CHILD_TAB".to_owned()),
                 packed_data: image,
+                db_time_zone: oraclemcp_driver_cx::protocol::thin::DbTimeZone::NotReported,
             };
             let collection_type = ObjectType {
                 schema: "HR".to_owned(),
@@ -7588,6 +7610,34 @@ mod driver {
             );
         }
 
+        /// Every read path builds its cells here, also those that never look up
+        /// the session time zone.
+        #[test]
+        fn only_a_local_time_zone_value_is_marked_as_utc() {
+            let value = QueryValue::DateTime {
+                year: 2026,
+                month: 6,
+                day: 1,
+                hour: 12,
+                minute: 0,
+                second: 0,
+                nanosecond: 0,
+            };
+            for (oracle_type, expected) in [
+                (ORA_TYPE_NUM_TIMESTAMP_LTZ, "2026-06-01 12:00:00Z"),
+                (ORA_TYPE_NUM_TIMESTAMP, "2026-06-01 12:00:00"),
+                (ORA_TYPE_NUM_DATE, "2026-06-01 12:00:00"),
+            ] {
+                let cell = owned_value_to_cell(
+                    &ColumnMetadata::new("V", oracle_type),
+                    Some(value.clone()),
+                    &SerializeOptions::default(),
+                )
+                .unwrap();
+                assert_eq!(cell.text(), Some(expected));
+            }
+        }
+
         #[test]
         fn named_region_tstz_preserves_utc_in_scalar_and_nested_values() {
             use oraclemcp_driver_cx::protocol::thin::OracleTimeZoneRegion;
@@ -7623,6 +7673,20 @@ mod driver {
             let error = driver_query_error(error.into(), &OracleConnectOptions::default(), None);
             assert!(matches!(error, DbError::UnsupportedFeature(detail)
                 if detail == "unknown TIMESTAMP WITH TIME ZONE region ID"));
+        }
+
+        #[test]
+        fn a_database_zone_the_driver_cannot_convert_is_named_with_the_way_around() {
+            use oraclemcp_driver_cx::protocol::ProtocolError;
+            let error = ProtocolError::NamedDbTimeZone {
+                region: "Europe/Vienna",
+            };
+            let error = driver_query_error(error.into(), &OracleConnectOptions::default(), None);
+            assert!(matches!(error, DbError::UnsupportedFeature(detail)
+                if detail.contains("Europe/Vienna") && detail.contains("CAST(")));
+            let error = ProtocolError::UnknownDbTimeZone { reason: "x" };
+            let error = driver_query_error(error.into(), &OracleConnectOptions::default(), None);
+            assert!(matches!(error, DbError::UnsupportedFeature(_)));
         }
 
         #[test]
@@ -7990,6 +8054,14 @@ mod driver {
             ) = &err
         {
             return DbError::UnsupportedFeature((*feature).into());
+        }
+        // These two name the cause and the way around it, and no secret.
+        if let oraclemcp_driver_cx::Error::Protocol(
+            zone @ (oraclemcp_driver_cx::protocol::ProtocolError::NamedDbTimeZone { .. }
+            | oraclemcp_driver_cx::protocol::ProtocolError::UnknownDbTimeZone { .. }),
+        ) = &err
+        {
+            return DbError::UnsupportedFeature(zone.to_string());
         }
         let detail = sanitize_driver_error(err, opts);
         let message = match context {
@@ -12510,31 +12582,31 @@ mod driver_seam {
     }
 
     #[test]
-    fn pin_is_0_9_3_and_seam_intact() {
+    fn pin_is_0_10_0_and_seam_intact() {
         let root = workspace_root();
         let manifest =
             std::fs::read_to_string(root.join("Cargo.toml")).expect("read workspace Cargo.toml");
         assert!(
             manifest.contains(
-                r#"oraclemcp-driver-cx = { version = "=0.9.3", default-features = false }"#
+                r#"oraclemcp-driver-cx = { version = "=0.10.0", default-features = false }"#
             ),
-            "workspace Cargo.toml must keep driver-cx exactly pinned at =0.9.3"
+            "workspace Cargo.toml must keep driver-cx exactly pinned at =0.10.0"
         );
 
         let lock = std::fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
         assert_eq!(
             lock_package_versions(&lock, "oraclemcp-driver-cx"),
-            vec!["0.9.3".to_owned()],
-            "Cargo.lock must resolve exactly one driver-cx package at 0.9.3"
+            vec!["0.10.0".to_owned()],
+            "Cargo.lock must resolve exactly one driver-cx package at 0.10.0"
         );
         assert_eq!(
             lock_package_versions(&lock, "oraclemcp-driver-cx-protocol"),
-            vec!["0.9.2".to_owned()],
-            "Cargo.lock must resolve the driver-cx protocol package at 0.9.2"
+            vec!["0.10.0".to_owned()],
+            "Cargo.lock must resolve the driver-cx protocol package at 0.10.0"
         );
         assert_eq!(
             lock_package_versions(&lock, "oracledb"),
-            vec!["26.0.0-beta.5".to_owned()],
+            vec!["26.0.0-beta.7".to_owned()],
             "Cargo.lock must resolve exactly Oracle's official optional driver pin"
         );
         assert!(

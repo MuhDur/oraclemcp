@@ -118,6 +118,11 @@ fn parse_key(pem: &[u8]) -> PrivateKeyDer<'static> {
     PrivateKeyDer::from_pem_slice(pem).expect("private key PEM parses")
 }
 
+#[allow(deprecated)] // no post-quantum key exchange, which this test does not need
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 fn server_config_trusting_client_ca(
     material: &SyntheticMaterial,
     client_ca_pem: &[u8],
@@ -126,14 +131,12 @@ fn server_config_trusting_client_ca(
     for cert in parse_certs(client_ca_pem) {
         roots.add(cert).expect("add synthetic CA root");
     }
-    let verifier = WebPkiClientVerifier::builder_with_provider(
-        Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
-    )
-    .build()
-    .expect("client verifier");
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::new(ring_provider()))
+            .build()
+            .expect("client verifier");
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_provider());
     ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("default protocol versions")
@@ -151,7 +154,7 @@ fn server_config(material: &SyntheticMaterial) -> Arc<ServerConfig> {
 }
 
 fn server_config_without_client_auth(material: &SyntheticMaterial) -> Arc<ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_provider());
     ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("default protocol versions")

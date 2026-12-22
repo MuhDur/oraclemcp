@@ -98,7 +98,7 @@ serves that outcome and never becomes the product.
 - Cargo workspace, `resolver = "2"`, `edition = "2024"`. The default and
   release toolchain stays **`nightly-2026-05-11`**. Linux and macOS also check,
   test and package on current stable Rust; see [`docs/toolchain.md`](docs/toolchain.md).
-  The `oraclemcp-driver-cx` 0.9.3 driver's own source is stable-clean.
+  The `oraclemcp-driver-cx` 0.10.0 driver's own source is stable-clean.
   Both server and driver disable defaults for the asupersync 0.3.9 runtime,
   retaining explicit `metrics`, `tls` and `proc-macros` features where
   needed, while `nightly-outcome-try` must stay absent from every target's

@@ -35,9 +35,9 @@ dependencies = [
 
 [[package]]
 name = "aes"
-version = "0.9.3"
+version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35f0f96ce78e38c3dc6d8948aa8163d06385be74000f3c7a95bf1eef35d3ea32"
+checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
 dependencies = [
  "cipher 0.5.2",
  "cpubits",
@@ -65,7 +65,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f"
 dependencies = [
  "aead 0.6.1",
- "aes 0.9.3",
+ "aes 0.9.4",
  "cipher 0.5.2",
  "ctr 0.10.1",
  "ctutils",
@@ -224,9 +224,9 @@ checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
 
 [[package]]
 name = "arrow-array"
-version = "59.1.0"
+version = "59.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9486151b2f0785bafc6fa04fc5c99fcb4495455662e58787ea32eaaed33c4192"
+checksum = "48fd7dff6ff36252331feeb62a29b343e75f24d07f5519fd8ef0b175d06570fc"
 dependencies = [
  "ahash",
  "arrow-buffer",
@@ -242,21 +242,21 @@ dependencies = [
 
 [[package]]
 name = "arrow-buffer"
-version = "59.1.0"
+version = "59.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4776577a87794bfdf0b4e90e2ea12454fa7738ea2823c4be5b9d1851da7b434"
+checksum = "d2efd8a063bdc2e88c67a6f5fa130346bb0ec9089754dea276380858535030c5"
 dependencies = [
  "bytes",
  "half",
- "num-bigint",
+ "num-bigint 0.5.1",
  "num-traits",
 ]
 
 [[package]]
 name = "arrow-data"
-version = "59.1.0"
+version = "59.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b38fe43e2e8704360f1464e6e8cc4fc381ef02cc4fb0192afa8df1aaa0115c66"
+checksum = "1aee86955e4b574e821fd64d65bd9bf41c2c61b863750671ecb38c75fa56de5d"
 dependencies = [
  "arrow-buffer",
  "arrow-schema",
@@ -267,9 +267,9 @@ dependencies = [
 
 [[package]]
 name = "arrow-ipc"
-version = "59.1.0"
+version = "59.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29dac499fcbc6ba74ee0324057821d381929a48526a3966bd9dffb44aa06d98c"
+checksum = "ea79f6056557715de2b463ea7f979fe54fbfd6088ffcd144401a777ef28914f9"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -281,15 +281,15 @@ dependencies = [
 
 [[package]]
 name = "arrow-schema"
-version = "59.1.0"
+version = "59.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9e4969dc350d571766247143ab36a5187d095d3d3690970408bc630d47c69e5"
+checksum = "f56aa009563c7100bafca7f0c4259b9ae83a439d676a6314b3a8c96f12a92f51"
 
 [[package]]
 name = "arrow-select"
-version = "59.1.0"
+version = "59.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "402770dba90865359d98d1ef92ef16e23d75c0cca9c2c880c8a05468b7743bf9"
+checksum = "83df2939d169e46983b07a65bea222bcca9aa564d33e1529877ecb3395cd20e6"
 dependencies = [
  "ahash",
  "arrow-array",
@@ -381,7 +381,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.11.0",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "signal-hook",
  "slab",
  "smallvec",
@@ -1169,7 +1169,7 @@ dependencies = [
  "asn1-rs",
  "displaydoc",
  "nom",
- "num-bigint",
+ "num-bigint 0.4.6",
  "num-traits",
  "rusticata-macros",
 ]
@@ -1338,7 +1338,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2026,7 +2026,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2055,6 +2055,58 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+
+[[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core",
+ "jiff-static",
+ "jiff-tzdb-platform",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+ "windows-link",
+]
+
+[[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
+]
+
+[[package]]
+name = "jiff-tzdb"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
+
+[[package]]
+name = "jiff-tzdb-platform"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc65b284afcfa8f6cf189c7274c805505314a7ab975c60e1f548bff56525420e"
+dependencies = [
+ "jiff-tzdb",
+]
 
 [[package]]
 name = "jobserver"
@@ -2223,6 +2275,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2368,7 +2430,7 @@ version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23"
 dependencies = [
- "num-bigint",
+ "num-bigint 0.4.6",
  "num-complex",
  "num-integer",
  "num-iter",
@@ -2381,6 +2443,16 @@ name = "num-bigint"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a5e44f723f1133c9deac646763579fdb3ac745e418f2a7af9cd0c431da1f20b9"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-bigint"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
 dependencies = [
  "num-integer",
  "num-traits",
@@ -2432,7 +2504,7 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
 dependencies = [
- "num-bigint",
+ "num-bigint 0.4.6",
  "num-integer",
  "num-traits",
 ]
@@ -2592,20 +2664,22 @@ dependencies = [
 
 [[package]]
 name = "oracledb"
-version = "26.0.0-beta.5"
+version = "26.0.0-beta.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27b98c7346f2bb5169ec4b2d4f066fb616529ac766b395440c5019fe88d1ef45"
+checksum = "4ecc27de77428684ccbe236394838a5caf93d8c60f5c96f9ac22570d3e4efddb"
 dependencies = [
- "aes 0.9.3",
+ "aes 0.9.4",
  "base16ct",
  "base64ct",
  "cbc 0.2.1",
- "chrono",
+ "jiff",
+ "md-5 0.11.0",
  "pbkdf2 0.13.0",
  "pkcs8 0.11.0",
- "rand 0.10.2",
+ "rand 0.10.5",
  "rustls",
- "sha2 0.11.0",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
  "uuid",
  "webpki-roots",
  "whoami",
@@ -2660,7 +2734,7 @@ dependencies = [
  "serde",
  "serde-saphyr",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "signal-hook",
  "sqlparser",
  "tempfile",
@@ -2686,7 +2760,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror",
  "tracing",
@@ -2704,7 +2778,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "thiserror",
  "wait-timeout",
  "zeroize",
@@ -2758,7 +2832,7 @@ dependencies = [
  "rustversion",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror",
  "toml 0.8.23",
@@ -2790,7 +2864,7 @@ dependencies = [
  "rustversion",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "syn 2.0.117",
  "tempfile",
  "thiserror",
@@ -2800,8 +2874,8 @@ dependencies = [
 
 [[package]]
 name = "oraclemcp-driver-cx"
-version = "0.9.3"
-source = "git+https://github.com/MuhDur/rust-oracledb?rev=e308c463a3c27a5f01488472515e65ededc14ab9#e308c463a3c27a5f01488472515e65ededc14ab9"
+version = "0.10.0"
+source = "git+https://github.com/MuhDur/rust-oracledb?rev=53a969564f3452d09c350a7e8f59f0a5d6cacc88#53a969564f3452d09c350a7e8f59f0a5d6cacc88"
 dependencies = [
  "asupersync",
  "base64",
@@ -2811,7 +2885,6 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-native-certs",
- "rustls-pemfile",
  "rustls-pki-types",
  "rustls-webpki",
  "thiserror",
@@ -2821,8 +2894,8 @@ dependencies = [
 
 [[package]]
 name = "oraclemcp-driver-cx-protocol"
-version = "0.9.2"
-source = "git+https://github.com/MuhDur/rust-oracledb?rev=e308c463a3c27a5f01488472515e65ededc14ab9#e308c463a3c27a5f01488472515e65ededc14ab9"
+version = "0.10.0"
+source = "git+https://github.com/MuhDur/rust-oracledb?rev=53a969564f3452d09c350a7e8f59f0a5d6cacc88#53a969564f3452d09c350a7e8f59f0a5d6cacc88"
 dependencies = [
  "aes 0.8.4",
  "cbc 0.1.2",
@@ -2831,11 +2904,11 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "libc",
- "md-5",
+ "md-5 0.10.6",
  "pbkdf2 0.12.2",
  "pkcs8 0.10.2",
  "rand 0.8.6",
- "rustls-pemfile",
+ "rustls-pki-types",
  "serde",
  "sha1 0.10.6",
  "sha2 0.10.9",
@@ -2862,7 +2935,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "sqlparser",
  "thiserror",
  "zeroize",
@@ -3038,9 +3111,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs5"
@@ -3048,14 +3121,14 @@ version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63d440a804ec8d6fafbb6b84471e013286658d373248927692ab3366686220ca"
 dependencies = [
- "aes 0.9.3",
+ "aes 0.9.4",
  "aes-gcm 0.11.1",
  "cbc 0.2.1",
  "der 0.8.2",
  "pbkdf2 0.13.0",
  "rand_core 0.10.1",
  "scrypt",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "spki 0.8.0",
 ]
 
@@ -3089,23 +3162,23 @@ checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 
 [[package]]
 name = "plsql-catalog"
-version = "0.7.0"
-source = "git+https://github.com/MuhDur/plsql-intelligence?rev=7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508#7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508"
+version = "0.8.0"
+source = "git+https://github.com/MuhDur/plsql-intelligence?rev=afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd#afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd"
 dependencies = [
  "chrono",
  "plsql-core",
  "plsql-output",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "thiserror",
  "tracing",
 ]
 
 [[package]]
 name = "plsql-cicd"
-version = "0.7.0"
-source = "git+https://github.com/MuhDur/plsql-intelligence?rev=7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508#7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508"
+version = "0.8.0"
+source = "git+https://github.com/MuhDur/plsql-intelligence?rev=afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd#afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd"
 dependencies = [
  "clap",
  "getrandom 0.3.4",
@@ -3124,8 +3197,8 @@ dependencies = [
 
 [[package]]
 name = "plsql-core"
-version = "0.7.0"
-source = "git+https://github.com/MuhDur/plsql-intelligence?rev=7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508#7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508"
+version = "0.8.0"
+source = "git+https://github.com/MuhDur/plsql-intelligence?rev=afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd#afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd"
 dependencies = [
  "miette",
  "serde",
@@ -3135,8 +3208,8 @@ dependencies = [
 
 [[package]]
 name = "plsql-depgraph"
-version = "0.7.0"
-source = "git+https://github.com/MuhDur/plsql-intelligence?rev=7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508#7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508"
+version = "0.8.0"
+source = "git+https://github.com/MuhDur/plsql-intelligence?rev=afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd#afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd"
 dependencies = [
  "clap",
  "miette",
@@ -3152,8 +3225,8 @@ dependencies = [
 
 [[package]]
 name = "plsql-doc"
-version = "0.7.0"
-source = "git+https://github.com/MuhDur/plsql-intelligence?rev=7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508#7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508"
+version = "0.8.0"
+source = "git+https://github.com/MuhDur/plsql-intelligence?rev=afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd#afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd"
 dependencies = [
  "plsql-core",
  "serde",
@@ -3161,8 +3234,8 @@ dependencies = [
 
 [[package]]
 name = "plsql-engine"
-version = "0.7.0"
-source = "git+https://github.com/MuhDur/plsql-intelligence?rev=7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508#7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508"
+version = "0.8.0"
+source = "git+https://github.com/MuhDur/plsql-intelligence?rev=afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd#afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd"
 dependencies = [
  "clap",
  "miette",
@@ -3184,8 +3257,8 @@ dependencies = [
 
 [[package]]
 name = "plsql-ir"
-version = "0.7.0"
-source = "git+https://github.com/MuhDur/plsql-intelligence?rev=7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508#7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508"
+version = "0.8.0"
+source = "git+https://github.com/MuhDur/plsql-intelligence?rev=afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd#afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd"
 dependencies = [
  "plsql-catalog",
  "plsql-core",
@@ -3193,14 +3266,14 @@ dependencies = [
  "plsql-privileges",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "tracing",
 ]
 
 [[package]]
 name = "plsql-lineage"
-version = "0.7.0"
-source = "git+https://github.com/MuhDur/plsql-intelligence?rev=7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508#7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508"
+version = "0.8.0"
+source = "git+https://github.com/MuhDur/plsql-intelligence?rev=afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd#afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd"
 dependencies = [
  "plsql-catalog",
  "plsql-core",
@@ -3214,8 +3287,8 @@ dependencies = [
 
 [[package]]
 name = "plsql-output"
-version = "0.7.0"
-source = "git+https://github.com/MuhDur/plsql-intelligence?rev=7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508#7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508"
+version = "0.8.0"
+source = "git+https://github.com/MuhDur/plsql-intelligence?rev=afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd#afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd"
 dependencies = [
  "plsql-core",
  "serde",
@@ -3225,8 +3298,8 @@ dependencies = [
 
 [[package]]
 name = "plsql-parser"
-version = "0.7.0"
-source = "git+https://github.com/MuhDur/plsql-intelligence?rev=7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508#7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508"
+version = "0.8.0"
+source = "git+https://github.com/MuhDur/plsql-intelligence?rev=afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd#afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd"
 dependencies = [
  "plsql-core",
  "serde",
@@ -3236,8 +3309,8 @@ dependencies = [
 
 [[package]]
 name = "plsql-parser-antlr"
-version = "0.7.0"
-source = "git+https://github.com/MuhDur/plsql-intelligence?rev=7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508#7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508"
+version = "0.8.0"
+source = "git+https://github.com/MuhDur/plsql-intelligence?rev=afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd#afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd"
 dependencies = [
  "antlr4rust",
  "plsql-core",
@@ -3246,8 +3319,8 @@ dependencies = [
 
 [[package]]
 name = "plsql-privileges"
-version = "0.7.0"
-source = "git+https://github.com/MuhDur/plsql-intelligence?rev=7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508#7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508"
+version = "0.8.0"
+source = "git+https://github.com/MuhDur/plsql-intelligence?rev=afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd#afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd"
 dependencies = [
  "plsql-catalog",
  "plsql-core",
@@ -3259,8 +3332,8 @@ dependencies = [
 
 [[package]]
 name = "plsql-project"
-version = "0.7.0"
-source = "git+https://github.com/MuhDur/plsql-intelligence?rev=7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508#7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508"
+version = "0.8.0"
+source = "git+https://github.com/MuhDur/plsql-intelligence?rev=afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd#afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd"
 dependencies = [
  "plsql-core",
  "serde",
@@ -3271,41 +3344,41 @@ dependencies = [
 
 [[package]]
 name = "plsql-render"
-version = "0.7.0"
-source = "git+https://github.com/MuhDur/plsql-intelligence?rev=7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508#7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508"
+version = "0.8.0"
+source = "git+https://github.com/MuhDur/plsql-intelligence?rev=afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd#afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd"
 dependencies = [
  "tracing",
 ]
 
 [[package]]
 name = "plsql-sast"
-version = "0.7.0"
-source = "git+https://github.com/MuhDur/plsql-intelligence?rev=7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508#7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508"
+version = "0.8.0"
+source = "git+https://github.com/MuhDur/plsql-intelligence?rev=afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd#afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd"
 dependencies = [
  "plsql-core",
  "plsql-ir",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
 ]
 
 [[package]]
 name = "plsql-store"
-version = "0.7.0"
-source = "git+https://github.com/MuhDur/plsql-intelligence?rev=7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508#7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508"
+version = "0.8.0"
+source = "git+https://github.com/MuhDur/plsql-intelligence?rev=afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd#afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd"
 dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "thiserror",
  "tracing",
 ]
 
 [[package]]
 name = "plsql-symbols"
-version = "0.7.0"
-source = "git+https://github.com/MuhDur/plsql-intelligence?rev=7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508#7508b5ab5b9fbb60ea1c5edb68ddf86c1bf20508"
+version = "0.8.0"
+source = "git+https://github.com/MuhDur/plsql-intelligence?rev=afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd#afa13c5b92c5e0dc7b481ec585a78e13c0a6c7fd"
 dependencies = [
  "plsql-core",
  "plsql-ir",
@@ -3367,6 +3440,15 @@ name = "portable-atomic"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c33a9471896f1c69cecef8d20cbe2f7accd12527ce60845ff44c153bb2a21b49"
+
+[[package]]
+name = "portable-atomic-util"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
+dependencies = [
+ "portable-atomic",
+]
 
 [[package]]
 name = "potential_utf"
@@ -3526,9 +3608,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.2"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7f5fa3a058cd35567ef9bfa5e75732bee0f9e4c55fa90477bef2dfcdbc4be80"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20 0.10.2",
  "getrandom 0.4.2",
@@ -3828,7 +3910,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3843,9 +3925,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -3966,7 +4048,7 @@ dependencies = [
  "cfg-if",
  "pbkdf2 0.13.0",
  "salsa20",
- "sha2 0.11.0",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -4112,9 +4194,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.0"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
@@ -4402,7 +4484,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4840,9 +4922,9 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "uuid"
-version = "1.26.1"
+version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
+checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.2",
  "js-sys",
@@ -5072,9 +5154,9 @@ dependencies = [
 
 [[package]]
 name = "webpki-roots"
-version = "1.0.10"
+version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c1c8e20c8a38fc7d65abfe74eb7280e4aa667e8eec8bc84996d2874810748d9"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]
@@ -5120,7 +5202,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

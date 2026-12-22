@@ -2,7 +2,7 @@
   "status": "estimated",
   "value": {
     "complete": false,
-    "engine_version": "0.7.0",
+    "engine_version": "0.8.0",
     "findings": [
       {
         "confidence": "High",
@@ -18,7 +18,7 @@
         "severity": "critical"
       }
     ],
-    "ruleset_digest": "a25d5fa3a8721419fdddbe40f4472c2fbca5dc907660f4f9d3e65c6c63bd43a2",
+    "ruleset_digest": "eacdd2705ae6de9d10fd6fb58d210acaf16d0425cd2982e6c8ecc35189b8b7fa",
     "skipped_rules": [
       {
         "detail": "no facts of required kind CrossSchemaWrite",

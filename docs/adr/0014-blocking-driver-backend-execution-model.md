@@ -11,6 +11,9 @@ acquisitions without a mutable wallet-directory configuration. The decision does
 deadline/thread-leak exception, a statement retry, or removal of the permanent
 driver-cx routes.
 
+Driver versions named below are those at the time of the decision; `Cargo.toml` has
+the current pin.
+
 ## Context
 
 Oracle's official `oracledb` 26.0.0-beta.3 driver is synchronous, while the

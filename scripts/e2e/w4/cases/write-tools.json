@@ -3058,7 +3058,7 @@
                 "before": [],
                 "after": []
               },
-              "engine_version": "0.7.0"
+              "engine_version": "0.8.0"
             }
           },
           "sast": {

@@ -413,7 +413,7 @@ fn initialize_completes_and_advertises_the_server() {
 #[test]
 fn change_request_distinguishes_invalid_arguments_from_an_unknown_proposal() {
     let temp = tempfile::tempdir().unwrap();
-    let owner = oraclemcp_core::FileStore::open(temp.path())
+    let owner = oraclemcp_core::FileStore::open(temp.path().join("state"))
         .unwrap()
         .acquire_service_owner("edition-arguments")
         .unwrap();

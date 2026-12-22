@@ -854,8 +854,10 @@ impl DbError {
                 ErrorClass::Transient,
                 format!("Oracle {operation} call timed out"),
             ),
-            DbError::UnsupportedAuth(msg) | DbError::UnsupportedFeature(msg) => {
+            DbError::UnsupportedAuth(msg) => ErrorEnvelope::new(ErrorClass::InvalidArguments, msg),
+            DbError::UnsupportedFeature(msg) => {
                 ErrorEnvelope::new(ErrorClass::InvalidArguments, msg)
+                    .with_next_step("change the request so that it avoids what the message names")
             }
             DbError::Quarantined { outcome, message } => ErrorEnvelope::new(
                 ErrorClass::ConnectionFailed,

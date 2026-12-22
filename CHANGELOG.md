@@ -127,6 +127,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A `TIMESTAMP WITH LOCAL TIME ZONE` value from a database whose own time zone
+  (`DBTIMEZONE`) is not UTC came back shifted by that offset.
+- Such a value now always carries its offset, also inside a returned `REF CURSOR`. In a
+  session with a named time zone such as `Europe/Vienna` it is returned in UTC (`Z`)
+  instead of being refused.
 - A table with more than 31 partitions was refused as unresolved.
 - Ordinary reads that were refused now run: `ORDER BY` inside an inline view, a
   column of an inline view without an alias, `WITH` queries with a column list, and
@@ -143,12 +148,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   names of the columns it leaves alone can be selected.
 - An object attribute or JSON path in an inline view or `WITH` query
   (`t.addr.city`) needs an alias before the outer query can use it.
-
+- Built on `oraclemcp-driver-cx` 0.10.0, the PL/SQL engine 0.8.0 and, for the
+  alternate backend, the official `oracledb` 26.0.0-beta.7. With the new driver a
+  server addressed by IP is checked only against the IP entries of its certificate,
+  and a connect string with `SOURCE_ROUTE` or `HTTPS_PROXY` is refused, because
+  ignoring them would connect somewhere else.
 - Writes that call a function over a database link are refused: its code cannot be
   checked from here.
 
 ### Known limitations
 
+- If the database's own time zone is a named region, reading a
+  `TIMESTAMP WITH LOCAL TIME ZONE` value is refused, because the server does not send
+  the region's daylight saving rules. With the default driver the message names the
+  `CAST` that works.
 - `oracle_explain_plan` returns no rows and does not apply `sql_policy`. The
   triggers a write fires are not checked against it either.
 - A trigger or package that selects a schema's own function named `MAXVALUE`,

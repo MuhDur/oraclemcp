@@ -100,7 +100,7 @@ fn tls_client_config(
         roots.add(cert).expect("server cert added to roots");
     }
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        crate::tls::ring_provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("default TLS versions")

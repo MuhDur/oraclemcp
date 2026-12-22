@@ -62,6 +62,13 @@ fn parse_certs(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, TlsError> {
         .map_err(|e| TlsError::BadPem(e.to_string()))
 }
 
+/// All of our TLS code uses *ring*. rustls deprecates this constructor only
+/// because *ring* offers no post-quantum key exchange.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Build the `rustls::ServerConfig` for the HTTPS transport. When
 /// `material.client_ca_pem` is set, the config **requires and verifies client
 /// certificates** (mutual TLS) against that CA; otherwise it is server-only TLS.
@@ -75,7 +82,7 @@ pub fn build_server_config(material: &TlsMaterial) -> Result<Arc<ServerConfig>, 
         PrivateKeyDer::from_pem_slice(&material.private_key_pem).map_err(|_| TlsError::NoKey)?;
 
     // Pin the `ring` provider explicitly (no process-global default needed).
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_provider());
     let builder = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| TlsError::Config(e.to_string()))?;
@@ -94,7 +101,7 @@ pub fn build_server_config(material: &TlsMaterial) -> Result<Arc<ServerConfig>, 
             }
             let verifier = WebPkiClientVerifier::builder_with_provider(
                 Arc::new(roots),
-                Arc::new(rustls::crypto::ring::default_provider()),
+                Arc::new(ring_provider()),
             )
             .build()
             .map_err(|e| TlsError::Verifier(e.to_string()))?;

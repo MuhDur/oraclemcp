@@ -53,9 +53,9 @@ separately from the SQLcl and genai-toolbox comparison:
   pure Rust.
 - **Oracle's official Rust driver — [`oracledb`](https://crates.io/crates/oracledb),
   [`github.com/oracle/rust-oracledb`](https://github.com/oracle/rust-oracledb).**
-  This workspace pins Oracle's pure-Rust synchronous driver at `26.0.0-beta.3`.
+  This workspace pins Oracle's pure-Rust synchronous driver at `26.0.0-beta.7`.
   It requires no Oracle Client libraries. The maintained primary driver remains
-  the async `oraclemcp-driver-cx`, pinned at `0.9.3` with a git revision in
+  the async `oraclemcp-driver-cx`, pinned at `0.10.0` with a git revision in
   `Cargo.toml`. The official `oracledb` adapter is compiled
   into release builds as an experimental, reduced-capability, bounded
   connect-time alternate for compatible password connections after a raw

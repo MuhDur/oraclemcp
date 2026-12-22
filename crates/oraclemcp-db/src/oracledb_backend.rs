@@ -798,6 +798,8 @@ fn set_driver_timeout(
 /// panics inside the driver on the first TCPS connect, which ends the actor
 /// and quarantines the session. Install ring, the provider oraclemcp's own TLS
 /// code already uses explicitly; a default installed earlier is kept.
+// rustls deprecates ring's constructor only for its missing post-quantum key exchange.
+#[allow(deprecated)]
 fn ensure_official_tls_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -1064,8 +1066,8 @@ fn number_cell(value: Option<oracledb::OracleNumber>, oracle_type: &'static str)
 /// metadata rather than inferring a timezone from its zero-valued fields.
 ///
 /// `OracleTimestamp` represents DATE, plain TIMESTAMP, LTZ, and TSTZ with the
-/// same struct. DATE and plain TIMESTAMP have no timezone. LTZ is projected
-/// through the session timezone elsewhere. Since beta.5, TSTZ contains only
+/// same struct. DATE and plain TIMESTAMP have no timezone. LTZ is UTC and
+/// shown in the session timezone elsewhere. Since beta.5, TSTZ contains only
 /// UTC components: the original offset is unavailable and must not be invented.
 fn format_official_timestamp_for_type(
     value: &oracledb::OracleTimestamp,
@@ -1073,9 +1075,8 @@ fn format_official_timestamp_for_type(
 ) -> Result<String, DbError> {
     match db_type {
         "DB_TYPE_DATE" => Ok(format_official_date_components(value)),
-        "DB_TYPE_TIMESTAMP" | "DB_TYPE_TIMESTAMP_LTZ" => {
-            Ok(format_official_timestamp_components(value))
-        }
+        "DB_TYPE_TIMESTAMP" => Ok(format_official_timestamp_components(value)),
+        "DB_TYPE_TIMESTAMP_LTZ" => Ok(format!("{}Z", format_official_timestamp_components(value))),
         "DB_TYPE_TIMESTAMP_TZ" => {
             if !value.is_utc() {
                 return Err(DbError::Query(
@@ -1225,10 +1226,16 @@ enum OfficialOperation {
 }
 
 fn official_error(error: oracledb::Error, operation: OfficialOperation) -> DbError {
-    let error_code = match error.kind() {
+    let code = |error: &oracledb::Error| match error.kind() {
         oracledb::ErrorKind::DbError(error) => i32::try_from(error.code()).ok(),
         _ => None,
     };
+    // A killed or expired session arrives as a dead connection with Oracle's error as its cause.
+    let error_code = code(&error).or_else(|| {
+        std::error::Error::source(&error)
+            .and_then(|cause| cause.downcast_ref::<oracledb::Error>())
+            .and_then(code)
+    });
     let detail = error_code.map_or_else(
         || "official Oracle driver operation failed".to_owned(),
         |code| format!("ORA-{code:05}: official Oracle driver operation failed"),
@@ -2732,7 +2739,8 @@ mod tests {
 
     #[test]
     fn timestamp_projection_obeys_column_timezone_metadata() {
-        let date = oracledb::OracleTimestamp::new_timestamp(2026, 6, 1, 12, 0, 0, 0);
+        let date = oracledb::OracleTimestamp::new_timestamp(2026, 6, 1, 12, 0, 0, 0)
+            .expect("valid DATE fields");
         assert_eq!(
             format_official_timestamp_for_type(&date, "DB_TYPE_DATE").expect("valid DATE"),
             "2026-06-01T12:00:00"
@@ -2752,11 +2760,17 @@ mod tests {
         );
 
         let plain_timestamp =
-            oracledb::OracleTimestamp::new_timestamp(2026, 6, 1, 12, 0, 0, 123_456_789);
+            oracledb::OracleTimestamp::new_timestamp(2026, 6, 1, 12, 0, 0, 123_456_789)
+                .expect("valid TIMESTAMP fields");
         assert_eq!(
             format_official_timestamp_for_type(&plain_timestamp, "DB_TYPE_TIMESTAMP")
                 .expect("valid TIMESTAMP"),
             "2026-06-01T12:00:00.123456789"
+        );
+        assert_eq!(
+            format_official_timestamp_for_type(&plain_timestamp, "DB_TYPE_TIMESTAMP_LTZ")
+                .expect("valid LTZ"),
+            "2026-06-01T12:00:00.123456789Z"
         );
         assert_eq!(
             serialize_cell(
@@ -2773,7 +2787,8 @@ mod tests {
         );
 
         let fractional_timestamp =
-            oracledb::OracleTimestamp::new_timestamp(2026, 6, 1, 12, 0, 0, 120_000_000);
+            oracledb::OracleTimestamp::new_timestamp(2026, 6, 1, 12, 0, 0, 120_000_000)
+                .expect("valid TIMESTAMP fields");
         assert_eq!(
             format_official_timestamp_for_type(&fractional_timestamp, "DB_TYPE_TIMESTAMP")
                 .expect("valid TIMESTAMP"),
@@ -2828,7 +2843,8 @@ mod tests {
         ] {
             let timestamp = oracledb::OracleTimestamp::new_utc_timestamp(
                 year, month, day, hour, minute, second, nanos,
-            );
+            )
+            .expect("valid UTC fields");
             assert_eq!(
                 format_official_timestamp_for_type(&timestamp, "DB_TYPE_TIMESTAMP_TZ")
                     .expect("valid TSTZ"),
@@ -2836,7 +2852,8 @@ mod tests {
                 "{label}"
             );
         }
-        let naive = oracledb::OracleTimestamp::new_timestamp(2026, 9, 16, 12, 34, 56, 0);
+        let naive = oracledb::OracleTimestamp::new_timestamp(2026, 9, 16, 12, 34, 56, 0)
+            .expect("valid naive fields");
         assert!(matches!(
             format_official_timestamp_for_type(&naive, "DB_TYPE_TIMESTAMP_TZ"),
             Err(DbError::Query(_))
@@ -2846,9 +2863,10 @@ mod tests {
             oracledb::OracleTimestamp::new_utc_timestamp(2026, 2, 30, 12, 0, 0, 0),
             oracledb::OracleTimestamp::new_utc_timestamp(2026, 9, 16, 24, 0, 0, 0),
         ] {
+            // Since beta.7 the driver refuses such fields itself.
             assert!(matches!(
-                format_official_timestamp_for_type(&invalid, "DB_TYPE_TIMESTAMP_TZ"),
-                Err(DbError::Query(_))
+                invalid.expect_err("impossible calendar fields").kind(),
+                oracledb::ErrorKind::OutOfRange(_)
             ));
         }
     }
