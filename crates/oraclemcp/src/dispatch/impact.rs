@@ -4261,12 +4261,16 @@ with oracledb.connect(user='sys', password=os.environ['OMCP_ROWS_PASSWORD'],
             let Resolution::Resolved(target) = cache.resolve(&dual, &context) else {
                 return Err(format!("{name}: DUAL did not resolve to a live object"));
             };
+            let target = LockTarget {
+                owner: target.owner.clone(),
+                name: target.name.clone(),
+            };
             let locks = compute_locks_impact(
                 &cx,
                 &conn,
                 Some(OperatingLevel::Ddl),
                 false,
-                std::slice::from_ref(target.as_ref()),
+                std::slice::from_ref(&target),
             )
             .await;
             match locks {
