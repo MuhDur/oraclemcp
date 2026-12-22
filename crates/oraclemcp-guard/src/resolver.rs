@@ -99,8 +99,9 @@ pub struct StatementRelation {
 /// falling back to syntactic guesses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticReadPlan {
-    /// Real top-level `FROM`/`JOIN` objects whose hidden query effects must be
-    /// proven read-only.
+    /// Real `FROM`/`JOIN` objects whose hidden query effects must be proven
+    /// read-only: the outer block's, in scope order, then those of every
+    /// subquery nested in an expression.
     pub relations: Vec<RawName>,
     /// Bare or qualified identifiers evaluated as values. Each must resolve to
     /// a real column (or another explicitly safe data identity).

@@ -41,7 +41,7 @@ pub use classifier::{
     BatchShape, Classifier, ClassifierConfig, GuardDecision, StageA,
     VERDICT_CERTIFICATE_CLASSIFIER_VERSION, VERDICT_CERTIFICATE_REGISTRY_GENERATION,
     VerdictCertificate, VerdictCertificateBindingError, VerdictDerivationStep, analyze_batch,
-    named_bind_placeholders, semantic_read_plan, stage_a,
+    named_bind_placeholders, partial_scope_join_values, semantic_read_plan, stage_a,
 };
 pub use clock::MonotonicDeadline;
 pub use exec_grant::{ExecGrantBinding, ExecGrantError, ExecGrantStore};
@@ -55,12 +55,13 @@ pub use levels::{
 };
 pub use policy::{
     DefaultMode, PolicyDecision, SQL_POLICY_VERSION, SchemaPolicy, SchemaPolicyRaw,
-    SchemaPolicySet, SqlPolicyConfig, SqlPolicyEffectConfig, SqlPolicyMatchConfig,
-    SqlPolicyRuleConfig, SqlPolicyValidationError, SqlPolicyVerb,
+    SchemaPolicySet, SqlPolicyConfig, SqlPolicyEffectConfig, SqlPolicyEvaluationContext,
+    SqlPolicyMatchConfig, SqlPolicyRuleConfig, SqlPolicyValidationError, SqlPolicyVerb,
 };
 pub use policy_gate::{
     PolicyGate, PolicyGateAdmission, PolicyGateDenial, PolicyGateDenialReason, PolicyGateRequest,
-    StatementPolicyFacts, enforce_sql_policy,
+    StatementPolicyFacts, enforce_sql_policy, exact_dml_target, policy_selects_a_target,
+    policy_targets,
 };
 pub use purity::{
     ObjectRef, OperatorPureFunction, OperatorPureFunctionAllowlist, OperatorPureFunctionError,

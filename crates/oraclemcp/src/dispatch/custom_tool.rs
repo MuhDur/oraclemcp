@@ -7,21 +7,30 @@
 use std::collections::HashMap;
 
 use asupersync::Cx;
+use oraclemcp_audit::{AuditSubject, Auditor};
 use oraclemcp_core::{CustomToolExecutor, ToolBody, narrow_to_read_path};
 use oraclemcp_db::{
-    DbError, OracleBind, OracleCatalogResolverCache, OracleConnection, QueryCaps, SerializeOptions,
-    read_query_named,
+    DbError, OracleBind, OracleCatalogResolverCache, OracleConnection, QueryCaps,
+    ResultMaskingPolicy, SerializeOptions, read_query_named,
 };
 use oraclemcp_error::{ErrorClass, ErrorEnvelope};
 use oraclemcp_guard::{OperatingLevel, named_bind_placeholders};
 use serde_json::{Value, json};
 
-use super::{ExecuteArgs, dispatch_checkpoint, ensure_resolved_read_only, invalid_args};
+use super::{
+    ExecuteArgs, GovernedRead, ReadPolicy, bind_result_masking_audit, dispatch_checkpoint,
+    invalid_args,
+};
 
 pub(super) struct ReadOnlyCustomToolExecutor<'a> {
     pub(super) cx: &'a Cx,
     pub(super) conn: &'a dyn OracleConnection,
     pub(super) catalog_cache: &'a OracleCatalogResolverCache,
+    pub(super) tool: &'a str,
+    pub(super) policy: ReadPolicy<'a>,
+    pub(super) result_masking: Option<ResultMaskingPolicy>,
+    pub(super) auditor: Option<&'a Auditor>,
+    pub(super) subject: &'a AuditSubject,
 }
 
 #[async_trait::async_trait(?Send)]
@@ -48,26 +57,46 @@ impl CustomToolExecutor for ReadOnlyCustomToolExecutor<'_> {
         // Only Form A reaches execution; Form B (`call = ...`) is rejected at
         // catalog load, so the body is always inline SQL (QA100 .65).
         let ToolBody::InlineSql(sql) = body;
-        let sql = sql.to_owned();
-        ensure_resolved_read_only(self.cx, self.conn, self.catalog_cache, &sql).await?;
+        let GovernedRead { sql, proof } = self.policy.govern(sql)?;
+        self.policy
+            .prove(self.cx, self.conn, self.catalog_cache, &sql)
+            .await?;
         // A9: operator-defined read tools also narrow the handler context to the
         // read-path capability row. The cancellation checkpoint runs under the
         // narrowed `read_cx`; only the locked, object-safe `OracleConnection`
         // round trip takes the full `cx` (the one documented IO exception).
         let read_cx = narrow_to_read_path(self.cx);
         dispatch_checkpoint(&read_cx, "oraclemcp.dispatch.custom_read.before")?;
-        read_query_named(
+        let serialize_opts = SerializeOptions {
+            result_masking: self.result_masking.clone(),
+            ..SerializeOptions::default()
+        };
+        let mut response = read_query_named(
             self.cx,
             self.conn,
             &sql,
             binds,
             QueryCaps::default(),
             0,
-            &SerializeOptions::default(),
+            &serialize_opts,
         )
         .await
-        .map(|resp| serde_json::to_value(resp).unwrap_or(Value::Null))
-        .map_err(DbError::into_envelope)
+        .map_err(DbError::into_envelope)?;
+        bind_result_masking_audit(
+            self.cx,
+            self.conn,
+            self.auditor,
+            self.subject,
+            self.tool,
+            &sql,
+            &mut response,
+        )
+        .await?;
+        let mut value = serde_json::to_value(response).unwrap_or(Value::Null);
+        if let (Some(proof), Some(object)) = (proof, value.as_object_mut()) {
+            object.insert("policy".to_owned(), proof);
+        }
+        Ok(value)
     }
 }
 

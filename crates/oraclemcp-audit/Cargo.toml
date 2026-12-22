@@ -1,6 +1,6 @@
 [package]
 name = "oraclemcp-audit"
-version = "0.11.0"
+version = "0.11.1"
 description = "Out-of-band durable audit sink (fsync-before-execute, hash chain) for oraclemcp (Apache-2.0 OR MIT)"
 edition.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-oraclemcp-error = { path = "../oraclemcp-error", version = "0.11.0" }
+oraclemcp-error = { path = "../oraclemcp-error", version = "0.11.1" }
 serde.workspace = true
 serde_json.workspace = true
 parking_lot.workspace = true
@@ -19,10 +19,10 @@ thiserror.workspace = true
 # D2 audit shipping: a forward failure is logged + dropped (fail-safe) rather
 # than failing the local durable chain; tracing is the warn/debug channel.
 tracing.workspace = true
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 getrandom = "0.2"
-cap-fs-ext = "4.0.2"
-cap-std = "4.0.2"
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
 
 [dev-dependencies]
 proptest = "1"

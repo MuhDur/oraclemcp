@@ -1071,12 +1071,12 @@ pub fn tool_registry() -> ToolRegistry {
         ToolDescriptor::new(
             "oracle_sample_rows",
             ToolTier::FoundationLiveDb,
-            "Read the first rows of a table or view with a hard row cap.",
+            "Read the first rows of a table with a hard row cap.",
         )
         .with_input_schema(object_schema(
             json!({
                 "owner": { "type": "string", "description": "Optional schema owner (case-insensitive). Defaults to current schema when available." },
-                "table": { "type": "string", "description": "Table or view name. May be OWNER.TABLE. Required unless table_name is supplied." },
+                "table": { "type": "string", "description": "Table name. May be OWNER.TABLE. Required unless table_name is supplied." },
                 "table_name": { "type": "string", "description": "Alias for table for compatibility with older clients. Prefer table." },
                 "max_rows": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum rows to return (default 50, hard cap 1000)." },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Alias for max_rows for compatibility with older clients. Prefer max_rows." }
@@ -1094,7 +1094,7 @@ pub fn tool_registry() -> ToolRegistry {
         .with_input_schema(object_schema(
             json!({
                 "owner": { "type": "string", "description": "Optional schema owner (case-insensitive). Defaults to current schema when available." },
-                "table": { "type": "string", "description": "Table or view name. May be OWNER.TABLE. Required unless table_name is supplied." },
+                "table": { "type": "string", "description": "Table name. May be OWNER.TABLE. Required unless table_name is supplied." },
                 "table_name": { "type": "string", "description": "Alias for table for compatibility with older clients. Prefer table." },
                 "clob_column": { "type": "string", "description": "CLOB/NCLOB/text column name (case-insensitive). Required unless clob_col is supplied." },
                 "clob_col": { "type": "string", "description": "Alias for clob_column. Prefer clob_column." },

@@ -15,11 +15,10 @@ support branch.
 
 | Version | Supported          |
 |---------|--------------------|
-| 0.10.x  | ✅ (current line)  |
-| 0.9.x   | ⚠️ critical fixes only |
-| < 0.9   | ❌                 |
+| 0.11.x  | ✅ (current line)  |
+| < 0.11  | ❌                 |
 
-The `0.10.0 → 0.11.0` line is the current release train; deploy the latest
+The `0.11.x` line is the current release train; deploy the latest
 `0.11.x`. Earlier minor lines receive no fixes.
 
 ## Reporting a vulnerability

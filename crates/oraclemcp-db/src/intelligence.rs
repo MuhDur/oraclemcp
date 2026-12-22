@@ -1907,8 +1907,23 @@ pub async fn get_sources_by_name(
     Ok(out)
 }
 
-/// Safe data sampling: the first `n` rows of a table. Schema/table are validated
-/// identifiers (they cannot be bound); `n` is bound.
+/// Exact SQL run by [`sample_rows`], so a caller can prove it read-only before
+/// it executes. Schema/table are validated identifiers (they cannot be bound).
+pub fn sample_rows_sql(owner: &str, table: &str) -> Result<String, DbError> {
+    if !is_simple_identifier(owner) || !is_simple_identifier(table) {
+        return Err(DbError::Query(format!(
+            "invalid object name: {owner}.{table}"
+        )));
+    }
+    Ok(format!(
+        "SELECT * FROM {}.{} WHERE ROWNUM <= :1",
+        owner.to_ascii_uppercase(),
+        table.to_ascii_uppercase()
+    ))
+}
+
+/// Safe data sampling: the first `n` rows of a table, using the exact SQL from
+/// [`sample_rows_sql`]; `n` is bound.
 pub async fn sample_rows(
     cx: &Cx,
     conn: &dyn OracleConnection,
@@ -1916,16 +1931,7 @@ pub async fn sample_rows(
     table: &str,
     n: usize,
 ) -> Result<Vec<OracleRow>, DbError> {
-    if !is_simple_identifier(owner) || !is_simple_identifier(table) {
-        return Err(DbError::Query(format!(
-            "invalid object name: {owner}.{table}"
-        )));
-    }
-    let sql = format!(
-        "SELECT * FROM (SELECT * FROM {}.{}) WHERE ROWNUM <= :1",
-        owner.to_ascii_uppercase(),
-        table.to_ascii_uppercase()
-    );
+    let sql = sample_rows_sql(owner, table)?;
     conn.query_rows(cx, &sql, &[OracleBind::from(n as i64)])
         .await
 }
@@ -2258,22 +2264,18 @@ pub fn diff_query_responses(
     })
 }
 
-/// Read one CLOB/NCLOB/text value by an equality key, capped by characters.
+/// Exact SQL run by [`read_lob`], so a caller can prove it read-only before it
+/// executes.
 ///
 /// The identifiers cannot be bound in Oracle SQL, so each identifier is
 /// restricted to a simple unquoted Oracle identifier before interpolation. The
 /// key value is always bound.
-#[allow(clippy::too_many_arguments)]
-pub async fn read_lob(
-    cx: &Cx,
-    conn: &dyn OracleConnection,
+pub fn read_lob_sql(
     owner: &str,
     table: &str,
     clob_column: &str,
     pk_column: &str,
-    pk_value: &str,
-    max_chars: usize,
-) -> Result<Option<LobText>, DbError> {
+) -> Result<String, DbError> {
     for (label, value) in [
         ("owner", owner),
         ("table", table),
@@ -2286,17 +2288,36 @@ pub async fn read_lob(
             )));
         }
     }
+    Ok(format!(
+        "SELECT {} AS LOB_VALUE \
+         FROM {}.{} \
+         WHERE {} = :1 \
+         FETCH FIRST 1 ROW ONLY",
+        clob_column.to_ascii_uppercase(),
+        owner.to_ascii_uppercase(),
+        table.to_ascii_uppercase(),
+        pk_column.to_ascii_uppercase(),
+    ))
+}
 
+/// Read one CLOB/NCLOB/text value by an equality key, capped by characters,
+/// using the exact SQL from [`read_lob_sql`].
+#[allow(clippy::too_many_arguments)]
+pub async fn read_lob(
+    cx: &Cx,
+    conn: &dyn OracleConnection,
+    owner: &str,
+    table: &str,
+    clob_column: &str,
+    pk_column: &str,
+    pk_value: &str,
+    max_chars: usize,
+) -> Result<Option<LobText>, DbError> {
+    let sql = read_lob_sql(owner, table, clob_column, pk_column)?;
     let owner = owner.to_ascii_uppercase();
     let table = table.to_ascii_uppercase();
     let clob_column = clob_column.to_ascii_uppercase();
     let pk_column = pk_column.to_ascii_uppercase();
-    let sql = format!(
-        "SELECT {clob_column} AS LOB_VALUE \
-         FROM {owner}.{table} \
-         WHERE {pk_column} = :1 \
-         FETCH FIRST 1 ROW ONLY"
-    );
     let rows = conn
         .query_rows(cx, &sql, &[OracleBind::from(pk_value)])
         .await?;

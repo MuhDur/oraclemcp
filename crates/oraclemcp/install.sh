@@ -1385,7 +1385,16 @@ install_source() {
   if [ "$TARGET_EXPLICIT" -eq 1 ]; then
     args+=("--target" "$TARGET")
   fi
-  cargo "${args[@]}"
+  # Registry installs ignore the repository's .cargo/config.toml, which forces
+  # curve25519-dalek's serial backend (RUSTSEC-2026-0620). Cargo gives the encoded
+  # variable precedence, so extend that one when it is set.
+  local serial='--cfg=curve25519_dalek_backend="serial"'
+  if [ -n "${CARGO_ENCODED_RUSTFLAGS+x}" ]; then
+    CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$'\x1f'}$serial" \
+      cargo "${args[@]}"
+  else
+    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$serial" cargo "${args[@]}"
+  fi
 }
 
 confirm_service_install() {

@@ -132,6 +132,16 @@ fn string_bind(binds: &[OracleBind], index: usize) -> Option<&str> {
     }
 }
 
+/// The synonyms of [`mock_plain_table_dictionary`]: owner and target table.
+fn mock_synonym_target(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        "EMP_SYN" => Some(("APP", "EMPLOYEES")),
+        "ORD_SYN" => Some(("APP", "ORDERS")),
+        "EMP_PUB" => Some(("PUBLIC", "EMPLOYEES")),
+        _ => None,
+    }
+}
+
 /// Shared live-catalog model for dispatcher mocks whose test concern is above
 /// semantic resolution. Dedicated security tests use `SemanticGuardMock`
 /// instead, so views, policies, and callables are never cleared by this model.
@@ -152,10 +162,18 @@ fn mock_plain_table_dictionary(sql: &str, binds: &[OracleBind]) -> Option<Vec<Or
     {
         let owner = string_bind(binds, 0).unwrap_or("APP");
         let name = string_bind(binds, 1).unwrap_or("DUAL");
+        if mock_synonym_target(name).is_some() {
+            return Some(Vec::new());
+        }
+        let kind = if name == "EMP_VIEW" || owner == "RPT" {
+            "VIEW"
+        } else {
+            "TABLE"
+        };
         return Some(vec![semantic_row(&[
             ("OWNER", Some(owner)),
             ("OBJECT_NAME", Some(name)),
-            ("OBJECT_TYPE", Some("TABLE")),
+            ("OBJECT_TYPE", Some(kind)),
             ("OBJECT_ID", Some("42")),
             ("STATUS", Some("VALID")),
             ("EDITION_NAME", None),
@@ -164,7 +182,7 @@ fn mock_plain_table_dictionary(sql: &str, binds: &[OracleBind]) -> Option<Vec<Or
     if normalized.contains("from all_tab_columns") && normalized.contains("column_name = :1") {
         let column = string_bind(binds, 0).unwrap_or("ID").to_ascii_uppercase();
         return match column.as_str() {
-            "ID" | "EMBEDDING" | "LABEL" => Some(vec![semantic_row(&[
+            "ID" | "EMBEDDING" | "LABEL" | "ORDER_NOTE" => Some(vec![semantic_row(&[
                 ("OWNER", Some("APP")),
                 ("TABLE_NAME", Some("ORDERS")),
                 ("COLUMN_NAME", Some(column.as_str())),
@@ -174,6 +192,24 @@ fn mock_plain_table_dictionary(sql: &str, binds: &[OracleBind]) -> Option<Vec<Or
         };
     }
     if normalized.contains("from all_synonyms")
+        && let Some((name, (owner, table))) =
+            string_bind(binds, 1).and_then(|name| Some((name, mock_synonym_target(name)?)))
+    {
+        if string_bind(binds, 0) != Some(owner) {
+            return Some(Vec::new());
+        }
+        return Some(vec![semantic_row(&[
+            ("OWNER", Some(owner)),
+            ("SYNONYM_NAME", Some(name)),
+            ("TABLE_OWNER", Some("APP")),
+            ("TABLE_NAME", Some(table)),
+            ("DB_LINK", None),
+            ("OBJECT_ID", Some("43")),
+            ("STATUS", Some("VALID")),
+            ("EDITION_NAME", None),
+        ])]);
+    }
+    if normalized.contains("from all_synonyms")
         || normalized.contains("from all_arguments")
         || (normalized.contains("from all_tab_columns") && !normalized.contains("table_name = :2"))
     {
@@ -181,6 +217,10 @@ fn mock_plain_table_dictionary(sql: &str, binds: &[OracleBind]) -> Option<Vec<Or
     }
     if normalized.contains("from all_tab_columns") && normalized.contains("table_name = :2") {
         let column = string_bind(binds, 2).unwrap_or("VALUE");
+        // The one column that only a single table has.
+        if column == "ORDER_NOTE" && string_bind(binds, 1) != Some("ORDERS") {
+            return Some(Vec::new());
+        }
         return Some(vec![semantic_row(&[
             ("COLUMN_NAME", Some(column)),
             ("COLUMN_ID", Some("1")),
@@ -609,6 +649,106 @@ fn served_read_gate_refuses_view_policy_and_zero_arg_function_before_evaluation(
 }
 
 #[test]
+fn issue52_hidden_dependencies_in_subqueries_are_refused_before_execution() {
+    for sql in [
+        "SELECT o.id FROM app.orders o WHERE EXISTS (SELECT 1 FROM app.side_view)",
+        "SELECT o.id FROM app.orders o WHERE o.id IN (SELECT id FROM app.side_view)",
+        "SELECT o.id FROM app.orders o WHERE o.id IN (SELECT id FROM app.policy_table)",
+        "SELECT (SELECT MAX(id) FROM app.policy_table) FROM app.orders o",
+        "SELECT o.id FROM app.orders o WHERE o.id IN (SELECT id FROM app.orders WHERE id IN (SELECT id FROM app.side_view))",
+        "SELECT o.id FROM app.orders o WHERE o.id IN (SELECT id FROM app.orders UNION ALL SELECT id FROM app.side_view)",
+        "SELECT o.id FROM app.orders o JOIN app.orders p ON p.id IN (SELECT id FROM app.side_view)",
+        "SELECT o.id FROM app.orders o ORDER BY (SELECT MAX(id) FROM app.side_view)",
+        "SELECT o.id FROM app.orders o WHERE EXISTS (SELECT 1 FROM (SELECT id FROM app.side_view))",
+        "SELECT o.id FROM app.orders o WHERE EXISTS (WITH q AS (SELECT id FROM app.side_view) SELECT 1 FROM q)",
+    ] {
+        let (dispatcher, state) = semantic_dispatcher();
+        let error = dispatcher
+            .dispatch("oracle_query", json!({"sql": sql}))
+            .expect_err("a nested hidden dependency must refuse before caller SQL");
+        assert_eq!(error.error_class, ErrorClass::ForbiddenStatement, "{sql}");
+        assert_eq!(state.caller_queries.load(Ordering::SeqCst), 0, "{sql}");
+    }
+}
+
+#[test]
+fn issue52_subquery_over_a_proven_table_is_still_admitted() {
+    for sql in [
+        "SELECT o.id FROM app.orders o WHERE EXISTS (SELECT 1 FROM app.orders)",
+        "SELECT o.id FROM app.orders o WHERE o.id IN (SELECT id FROM app.orders)",
+    ] {
+        let (dispatcher, state) = semantic_dispatcher();
+        dispatcher
+            .dispatch("oracle_query", json!({"sql": sql}))
+            .expect("a subquery over an ordinary table stays usable");
+        assert_eq!(state.caller_queries.load(Ordering::SeqCst), 1, "{sql}");
+    }
+}
+
+#[test]
+fn issue53_generated_application_reads_refuse_hidden_dependencies_before_execution() {
+    for table in ["POLICY_TABLE", "SIDE_VIEW"] {
+        for (tool, args) in [
+            (
+                "oracle_sample_rows",
+                json!({"owner": "APP", "table": table, "max_rows": 2}),
+            ),
+            (
+                "oracle_read_clob",
+                json!({
+                    "owner": "APP",
+                    "table": table,
+                    "clob_column": "LABEL",
+                    "pk_column": "ID",
+                    "pk_value": "1",
+                }),
+            ),
+        ] {
+            let (dispatcher, state) = semantic_dispatcher();
+            let error = dispatcher
+                .dispatch(tool, args)
+                .expect_err("a protected relation must refuse before application SQL");
+            assert_eq!(
+                error.error_class,
+                ErrorClass::ForbiddenStatement,
+                "{tool} {table}"
+            );
+            assert_eq!(
+                state.caller_queries.load(Ordering::SeqCst),
+                0,
+                "{tool} {table}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue53_generated_application_reads_still_serve_a_proven_table() {
+    for (tool, args) in [
+        (
+            "oracle_sample_rows",
+            json!({"owner": "APP", "table": "ORDERS", "max_rows": 2}),
+        ),
+        (
+            "oracle_read_clob",
+            json!({
+                "owner": "APP",
+                "table": "ORDERS",
+                "clob_column": "LABEL",
+                "pk_column": "ID",
+                "pk_value": "1",
+            }),
+        ),
+    ] {
+        let (dispatcher, state) = semantic_dispatcher();
+        dispatcher
+            .dispatch(tool, args)
+            .expect("an ordinary table stays readable");
+        assert_eq!(state.caller_queries.load(Ordering::SeqCst), 1, "{tool}");
+    }
+}
+
+#[test]
 fn served_read_gate_reports_missing_relations_and_columns_without_suggesting_escalation() {
     for (sql, expected_message) in [
         (
@@ -904,6 +1044,14 @@ impl OracleConnection for OneRowMock {
         }
         if catalog_extract_empty_rowset(&sql_lower) {
             return Ok(Vec::new());
+        }
+        if sql_lower.contains("as lob_value") {
+            return Ok(vec![OracleRow {
+                columns: vec![(
+                    "LOB_VALUE".to_owned(),
+                    OracleCell::new("CLOB", Some("sensitive document".to_owned())),
+                )],
+            }]);
         }
         Ok(vec![OracleRow {
                 columns: vec![
@@ -1993,6 +2141,15 @@ impl OracleConnection for ExecRecordingMock {
         Ok(Vec::new())
     }
 
+    async fn query_rows_named(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        _binds: &[(String, OracleBind)],
+    ) -> Result<Vec<OracleRow>, DbError> {
+        self.query_rows(cx, sql, &[]).await
+    }
+
     async fn execute(&self, cx: &Cx, sql: &str, b: &[OracleBind]) -> Result<u64, DbError> {
         self.state
             .executed
@@ -2799,7 +2956,11 @@ fn recoverable_pinned_quarantine_recycles_switchable_session_on_retry() {
         2,
         "the replacement handles the generated read's SCN probe and row query"
     );
-    assert_eq!(catalog_generation(&dispatcher), before_generation + 1);
+    assert_eq!(
+        catalog_generation(&dispatcher),
+        before_generation + 2,
+        "reconnect and the sample's semantic proof each refresh catalog evidence"
+    );
     assert!(
         dispatcher
             .connection_quarantine()
@@ -12632,6 +12793,73 @@ fn streaming_write_refusal_opens_zero_row_streams() {
     );
 }
 
+/// The row stream is a separate entry point, so it is checked separately: a
+/// deny rule, a level floor and a synonym are refused before a stream opens.
+#[test]
+fn streaming_reads_meet_the_sql_policy() {
+    for (table, effect, class) in [
+        (
+            "employees",
+            SqlPolicyEffectConfig::Deny,
+            ErrorClass::PolicyDenied,
+        ),
+        (
+            "emp_syn",
+            SqlPolicyEffectConfig::Deny,
+            ErrorClass::PolicyDenied,
+        ),
+        (
+            "employees",
+            SqlPolicyEffectConfig::RequireLevel {
+                level: OperatingLevel::Ddl,
+            },
+            ErrorClass::OperatingLevelTooLow,
+        ),
+    ] {
+        let state = Arc::new(ExecState::default());
+        let dispatcher = policed_dispatcher(
+            &state,
+            sql_policy(vec![policy_rule(
+                "employee-reads",
+                SqlPolicyVerb::Select,
+                effect,
+            )]),
+        );
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("asupersync test runtime builds");
+        let outcome = runtime.block_on(async {
+            let cx = Cx::current().expect("block_on installs a current Cx");
+            let (frames_tx, _frames_rx) = mpsc::channel(4);
+            dispatcher
+                .dispatch_stream(
+                    &cx,
+                    DispatchContext::default(),
+                    "oracle_query",
+                    json!({
+                        "sql": format!("SELECT id FROM app.{table}"),
+                        "streaming": true,
+                    }),
+                    frames_tx,
+                )
+                .await
+        });
+        match outcome {
+            Outcome::Err(err) => assert_eq!(err.error_class, class, "{table}: {err:?}"),
+            other => panic!("a governed stream should be refused, got {other:?}"),
+        }
+        assert!(
+            !state
+                .queried
+                .lock()
+                .expect("query mutex")
+                .iter()
+                .any(|sql| sql.contains(&format!("app.{table}"))),
+            "{table}"
+        );
+    }
+}
+
 #[test]
 fn row_streaming_recovers_when_receiver_disconnects_under_backpressure() {
     let stream_opens = Arc::new(AtomicUsize::new(0));
@@ -15578,6 +15806,35 @@ fn policy_rule(
     }
 }
 
+/// One operator-defined read of `app.<table>`.
+fn employees_tool_catalog(table: &str) -> CustomToolCatalog {
+    let defs = oraclemcp_core::parse_tools_file(
+        &r#"
+            [[tool]]
+            name = "app_employee_lookup"
+            description = "Lookup an employee by id"
+            sql = "SELECT id FROM app.employees WHERE id = :id"
+            output_mode = "rows"
+
+            [[tool.params]]
+            name = "id"
+            type = "integer"
+            required = true
+            description = "Employee id"
+            "#
+        .replace("app.employees", &format!("app.{table}")),
+    )
+    .expect("custom tool parses");
+    CustomToolCatalog::new(
+        oraclemcp_core::load_tools(
+            &defs,
+            &Classifier::engine_free_baseline(ClassifierConfig::new()),
+            OperatingLevel::ReadOnly,
+        )
+        .expect("custom tool loads"),
+    )
+}
+
 fn sql_policy(rules: Vec<SqlPolicyRuleConfig>) -> SqlPolicyConfig {
     SqlPolicyConfig { version: 1, rules }
 }
@@ -15719,6 +15976,348 @@ fn a_predicate_rule_rewrites_the_read_that_reaches_the_database() {
         "the predicate must reach Oracle — a policy that is reported but not \
          applied is not enforced: {queried:?}"
     );
+}
+
+/// `order_note` is a column of `app.orders` only. Before that table is joined, Oracle
+/// does not see the column and would call a function named `order_note`.
+#[test]
+fn an_on_condition_must_not_name_a_column_joined_later() {
+    let run = |joins: &str| {
+        let state = Arc::new(ExecState::default());
+        let result = OracleDispatcher::new(Box::new(ExecRecordingMock::new(Arc::clone(&state))))
+            .dispatch(
+                "oracle_query",
+                json!({ "sql": format!("SELECT e.id FROM app.employees e {joins}") }),
+            );
+        let ran = state
+            .queried
+            .lock()
+            .expect("query mutex")
+            .iter()
+            .any(|sql| sql.contains("app.employees"));
+        (result, ran)
+    };
+    let (refused, ran) =
+        run("JOIN app.depts d ON d.id = order_note JOIN app.orders o ON o.id = e.id");
+    let refused = refused.expect_err("order_note is not visible yet");
+    assert_eq!(refused.error_class, ErrorClass::ForbiddenStatement);
+    assert!(refused.message.contains("joined later"), "{refused:?}");
+    assert!(!ran);
+    let (accepted, ran) =
+        run("JOIN app.orders o ON o.id = order_note JOIN app.depts d ON d.id = e.id");
+    accepted.expect("order_note is a column of a joined table");
+    assert!(ran);
+}
+
+/// One call of every tool that returns application rows, each reading `table`.
+fn application_reads_of(table: &str) -> Vec<(&'static str, Value)> {
+    let read = format!("SELECT id FROM app.{table}");
+    vec![
+        ("oracle_query", json!({ "sql": read })),
+        (
+            "oracle_sample_rows",
+            json!({ "owner": "APP", "table": table }),
+        ),
+        (
+            "oracle_read_clob",
+            json!({
+                "owner": "APP", "table": table, "clob_column": "BODY",
+                "pk_column": "ID", "pk_value": "1",
+            }),
+        ),
+        (
+            "oracle_diff",
+            json!({ "sql": read, "scn_a": 1, "scn_b": 2, "key": ["ID"] }),
+        ),
+        (
+            "oracle_preview_dml",
+            json!({
+                "sql": "UPDATE app.orders SET name = name WHERE id = 1",
+                "witness": read,
+            }),
+        ),
+        ("app_employee_lookup", json!({ "id": 1 })),
+    ]
+}
+
+/// Every call must be refused with `class` before any SQL naming `table` runs.
+fn assert_reads_refused(
+    table: &str,
+    calls: Vec<(&'static str, Value)>,
+    effect: &SqlPolicyEffectConfig,
+    class: ErrorClass,
+) {
+    for (tool, args) in calls {
+        let state = Arc::new(ExecState::default());
+        let dispatcher = OracleDispatcher::new_switchable_with_custom_tools(
+            Box::new(ExecRecordingMock::new(Arc::clone(&state))),
+            Some("dev".to_owned()),
+            read_write_level(),
+            Arc::new(|_cx, _profile| Box::pin(async move { Ok(session_bundle(OneRowMock)) })),
+            employees_tool_catalog(table),
+            None,
+        )
+        .with_sql_policy(Some(sql_policy(vec![policy_rule(
+            "employee-reads",
+            SqlPolicyVerb::Select,
+            effect.clone(),
+        )])));
+
+        let error = dispatcher
+            .dispatch(tool, args)
+            .expect_err("the rule governs reading app.employees");
+        assert_eq!(error.error_class, class, "{tool}: {error:?}");
+        let queried = state.queried.lock().expect("query mutex").clone();
+        let read = format!("app.{table}");
+        assert!(
+            !queried
+                .iter()
+                .any(|sql| sql.to_ascii_lowercase().replace('"', "").contains(&read)),
+            "{tool} must refuse before application SQL: {queried:?}"
+        );
+        assert!(
+            executed_statements(&state)
+                .iter()
+                .all(|sql| !sql.contains("UPDATE")),
+            "{tool}"
+        );
+    }
+}
+
+/// Every tool that returns application rows meets the same policy as
+/// `oracle_query`: naming the table through another tool, or only inside a
+/// subquery, is not a way around a rule.
+#[test]
+fn a_deny_rule_governs_every_application_read() {
+    let mut calls = application_reads_of("employees");
+    calls.push((
+        "oracle_query",
+        json!({ "sql": "SELECT id FROM app.orders WHERE id IN (SELECT id FROM app.employees)" }),
+    ));
+    assert_reads_refused(
+        "employees",
+        calls,
+        &SqlPolicyEffectConfig::Deny,
+        ErrorClass::PolicyDenied,
+    );
+}
+
+/// A `require_level` floor binds reads too, although every read is READ_ONLY to
+/// the classifier.
+#[test]
+fn a_level_floor_governs_every_application_read() {
+    assert_reads_refused(
+        "employees",
+        application_reads_of("employees"),
+        &SqlPolicyEffectConfig::RequireLevel {
+            level: OperatingLevel::Ddl,
+        },
+        ErrorClass::OperatingLevelTooLow,
+    );
+}
+
+/// `app.emp_syn` is a synonym for `app.employees`: the rule names the table, so
+/// reading it through the synonym is refused rather than left unmatched.
+#[test]
+fn a_synonym_does_not_hide_a_governed_table_from_the_policy() {
+    assert_reads_refused(
+        "emp_syn",
+        application_reads_of("emp_syn"),
+        &SqlPolicyEffectConfig::Deny,
+        ErrorClass::PolicyDenied,
+    );
+
+    // A synonym for an object no rule names stays readable.
+    let state = Arc::new(ExecState::default());
+    policed_dispatcher(
+        &state,
+        sql_policy(vec![policy_rule(
+            "employee-reads",
+            SqlPolicyVerb::Select,
+            SqlPolicyEffectConfig::Deny,
+        )]),
+    )
+    .dispatch(
+        "oracle_query",
+        json!({ "sql": "SELECT id FROM app.ord_syn" }),
+    )
+    .expect("no rule governs app.orders");
+}
+
+/// The same for writes, where an updatable view would hide the table as well.
+#[test]
+fn a_synonym_or_view_does_not_hide_a_governed_write_target() {
+    let policy = || {
+        sql_policy(vec![policy_rule(
+            "no-employee-updates",
+            SqlPolicyVerb::Update,
+            SqlPolicyEffectConfig::Deny,
+        )])
+    };
+    for tool in ["oracle_execute", "oracle_preview_dml"] {
+        for (target, refused) in [
+            ("app.emp_syn", true),
+            ("emp_syn", true),
+            ("emp_pub", true),
+            ("app.emp_view", true),
+            // A view named like a table of the current schema: the table must not
+            // stand in for it.
+            ("rpt.orders", true),
+            // A remote table, named plainly and with a connection qualifier.
+            ("app.orders@link", true),
+            ("app.orders@link@qualifier", true),
+            ("app.ord_syn", false),
+            ("app.orders", false),
+        ] {
+            let state = Arc::new(ExecState::default());
+            let result = policed_dispatcher(&state, policy()).dispatch(
+                tool,
+                json!({ "sql": format!("UPDATE {target} SET name = name WHERE id = 1") }),
+            );
+            let ran = executed_statements(&state)
+                .iter()
+                .any(|sql| sql.contains("UPDATE"));
+            assert_eq!(ran, !refused, "{tool} {target}: {result:?}");
+            if refused {
+                assert_eq!(
+                    result.expect_err("refused").error_class,
+                    ErrorClass::PolicyDenied,
+                    "{tool} {target}"
+                );
+            } else {
+                result.unwrap_or_else(|error| panic!("{tool} {target}: {error:?}"));
+            }
+        }
+    }
+}
+
+/// The dry run really executes, so a rule that denies the write denies its
+/// preview, also when the rule's table is only read in a subquery.
+#[test]
+fn a_deny_rule_governs_the_dml_preview() {
+    for (verb, sql) in [
+        (
+            SqlPolicyVerb::Delete,
+            "DELETE FROM app.employees WHERE id = 1",
+        ),
+        (
+            SqlPolicyVerb::Select,
+            "DELETE FROM app.orders WHERE id IN (SELECT id FROM app.employees)",
+        ),
+    ] {
+        let state = Arc::new(ExecState::default());
+        let dispatcher = policed_dispatcher(
+            &state,
+            sql_policy(vec![policy_rule("deny", verb, SqlPolicyEffectConfig::Deny)]),
+        );
+        let error = dispatcher
+            .dispatch("oracle_preview_dml", json!({ "sql": sql }))
+            .expect_err("a denied statement is not dry-run either");
+        assert_eq!(error.error_class, ErrorClass::PolicyDenied, "{sql}");
+        assert!(executed_statements(&state).is_empty(), "{sql}");
+    }
+}
+
+/// A row predicate reaches the database through every tool that can carry it,
+/// and refuses the ones whose SQL is fixed.
+#[test]
+fn a_predicate_rule_narrows_or_refuses_every_application_read() {
+    let policed = |state: &Arc<ExecState>| {
+        OracleDispatcher::new_switchable_with_custom_tools(
+            Box::new(ExecRecordingMock::new(Arc::clone(state))),
+            Some("dev".to_owned()),
+            read_write_level(),
+            Arc::new(|_cx, _profile| Box::pin(async move { Ok(session_bundle(OneRowMock)) })),
+            employees_tool_catalog("employees"),
+            None,
+        )
+        .with_sql_policy(Some(sql_policy(vec![policy_rule(
+            "tenant-scope",
+            SqlPolicyVerb::Select,
+            SqlPolicyEffectConfig::RequirePredicate {
+                sql_fragment: "tenant_id = 42".to_owned(),
+            },
+        )])))
+    };
+    for (tool, args) in [
+        (
+            "oracle_preview_dml",
+            json!({
+                "sql": "UPDATE app.orders SET name = name WHERE id = 1",
+                "witness": "SELECT id FROM app.employees",
+            }),
+        ),
+        ("app_employee_lookup", json!({ "id": 1 })),
+    ] {
+        let state = Arc::new(ExecState::default());
+        policed(&state)
+            .dispatch(tool, args)
+            .expect("a narrowed read still runs");
+        let queried = state.queried.lock().expect("query mutex").clone();
+        let reads = queried
+            .iter()
+            .filter(|sql| sql.to_ascii_lowercase().contains("from app.employees"))
+            .collect::<Vec<_>>();
+        assert!(!reads.is_empty(), "{tool} read the table: {queried:?}");
+        assert!(
+            reads.iter().all(|sql| sql.contains("tenant_id = 42")),
+            "{tool}: {reads:?}"
+        );
+    }
+    for (tool, args) in [
+        (
+            "oracle_sample_rows",
+            json!({ "owner": "APP", "table": "EMPLOYEES" }),
+        ),
+        (
+            "oracle_read_clob",
+            json!({
+                "owner": "APP", "table": "EMPLOYEES", "clob_column": "BODY",
+                "pk_column": "ID", "pk_value": "1",
+            }),
+        ),
+    ] {
+        let state = Arc::new(ExecState::default());
+        let error = policed(&state)
+            .dispatch(tool, args)
+            .expect_err("fixed SQL cannot carry the predicate");
+        assert_eq!(error.error_class, ErrorClass::PolicyDenied, "{tool}");
+        assert_eq!(
+            error.suggested_tool.as_deref(),
+            Some("oracle_query"),
+            "{tool}"
+        );
+    }
+}
+
+/// A cross-database diff reads each side under that side's own policy.
+#[test]
+fn a_fleet_diff_applies_each_profiles_own_policy() {
+    let config = format!(
+        "{FLEET_CONFIG}\n{}",
+        r#"
+    [profiles.sql_policy]
+    version = 1
+
+    [[profiles.sql_policy.rules]]
+    id = "no-orders"
+    match = { schema = "APP", object = "ORDERS", verb = "select" }
+    effect = { kind = "deny" }
+"#
+    );
+    let error = fleet_dispatcher(
+        &config,
+        McpExposurePolicy::AllowAll,
+        vec![
+            ("prod", FleetLane::Rows(vec![("1", "same")])),
+            ("staging", FleetLane::Rows(vec![("1", "same")])),
+        ],
+        Arc::new(Mutex::new(Vec::new())),
+    )
+    .dispatch("oracle_diff", cross_db_args())
+    .expect_err("staging denies the compared table");
+    assert_eq!(error.error_class, ErrorClass::PolicyDenied);
+    assert!(error.message.contains("staging"), "{error:?}");
 }
 
 /// A policy can never admit what the base classifier refuses. It is a

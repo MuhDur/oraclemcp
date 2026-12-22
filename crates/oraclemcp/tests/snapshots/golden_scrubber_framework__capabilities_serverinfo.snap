@@ -2040,7 +2040,7 @@ expression: rendered
       "name": "oracle_sample_rows",
       "title": "Oracle Sample Rows",
       "tier": "foundation_live_db",
-      "summary": "Read the first rows of a table or view with a hard row cap.",
+      "summary": "Read the first rows of a table with a hard row cap.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -2061,7 +2061,7 @@ expression: rendered
             "type": "string"
           },
           "table": {
-            "description": "Table or view name. May be OWNER.TABLE. Required unless table_name is supplied.",
+            "description": "Table name. May be OWNER.TABLE. Required unless table_name is supplied.",
             "type": "string"
           },
           "table_name": {
@@ -2122,7 +2122,7 @@ expression: rendered
             "type": "string"
           },
           "table": {
-            "description": "Table or view name. May be OWNER.TABLE. Required unless table_name is supplied.",
+            "description": "Table name. May be OWNER.TABLE. Required unless table_name is supplied.",
             "type": "string"
           },
           "table_name": {

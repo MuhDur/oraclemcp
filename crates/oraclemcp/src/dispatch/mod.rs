@@ -66,9 +66,9 @@ use oraclemcp_db::{
     get_source, get_sources_by_name, incomparable_masked_columns, list_objects, list_objects_page,
     list_schema_projection_page, list_schemas, observe_vpd_rls_for_relations, paginated_sql,
     plan_cost_estimate, plscope_identifiers, plscope_statements, primary_key_columns,
-    probe_dependents, read_lob, read_query, read_query_as_of, resolved_relations_read_purity,
-    sample_rows, search_objects, search_source, semantic_search_query,
-    semantic_search_query_with_filter, semantic_search_text_query,
+    probe_dependents, read_lob, read_lob_sql, read_query, read_query_as_of,
+    resolved_relations_read_purity, sample_rows, sample_rows_sql, search_objects, search_source,
+    semantic_search_query, semantic_search_query_with_filter, semantic_search_text_query,
     semantic_search_text_query_with_filter, serialize_row,
 };
 use oraclemcp_db::{SearchDetailLevel, SourceText};
@@ -81,8 +81,9 @@ use oraclemcp_guard::{
     ExecGrantBinding, ExecGrantError, ExecGrantStore, GuardDecision, LevelDecision, ObjectRef,
     OperatingLevel, PolicyGate, PolicyGateAdmission, PolicyGateDenial, PolicyGateRequest, Purity,
     QuoteSemantics, RawName, Resolution, ResolvedObject, SessionLevelState, SideEffectOracle,
-    SqlPolicyConfig, VerdictCertificate, enforce_sql_policy, parse_edition_lifecycle_sql,
-    semantic_read_plan,
+    SqlPolicyConfig, SqlPolicyEvaluationContext, StatementPolicyFacts, StatementScope,
+    VerdictCertificate, enforce_sql_policy, exact_dml_target, parse_edition_lifecycle_sql,
+    policy_selects_a_target, policy_targets, semantic_read_plan,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1246,6 +1247,7 @@ impl OracleDispatcher {
             scn,
             serialize_defaults,
             subject,
+            principal,
             budget,
             infer_key,
         } = request;
@@ -1305,10 +1307,30 @@ impl OracleDispatcher {
                 inner: conn.as_ref(),
                 quarantine: None,
             };
-            let executed_sql = with_audit_marker(sql, Some(profile), "oracle_diff");
+            // Each side is governed by its own profile's policy, matched against the
+            // schema of its own connection.
+            let current_schema = if policy.sql_policy.is_some() {
+                describe_conn(cx, &observed)
+                    .await
+                    .ok()
+                    .and_then(|info| info.current_schema)
+                    .map(|schema| schema.to_ascii_uppercase())
+            } else {
+                None
+            };
+            let read_policy = ReadPolicy {
+                policy: policy.sql_policy.as_ref(),
+                current_schema: current_schema.as_deref(),
+                principal,
+                // A diff side is only ever read; it holds no elevation.
+                session: &default_read_only_level(),
+            };
+            let governed = read_policy.govern(sql)?;
+            let executed_sql = with_audit_marker(&governed.sql, Some(profile), "oracle_diff");
             let catalog_cache = OracleCatalogResolverCache::new();
-            let (relations, _) =
-                resolve_read_only_relations(cx, &observed, &catalog_cache, &executed_sql).await?;
+            let (relations, _) = read_policy
+                .prove(cx, &observed, &catalog_cache, &executed_sql)
+                .await?;
             let inferred_key = if infer_key {
                 inferred_diff_key_columns(cx, &observed, &relations).await?
             } else {
@@ -1358,6 +1380,7 @@ impl OracleDispatcher {
             .await?;
             Ok(DiffSideRead {
                 response,
+                policy: governed.proof,
                 inferred_key,
             })
         }
@@ -5120,6 +5143,7 @@ async fn resolve_read_only_relations_inner(
     let plan = semantic_read_plan(sql)
         .ok_or_else(|| unresolved_semantic_read("query scope is not exactly representable"))?;
     cache.invalidate(CatalogInvalidation::SemanticProofRefresh);
+    let outer_relations = plan.statement_scope.relations.len();
     let mut names = plan.relations.clone();
     names.extend(plan.values.iter().cloned());
     let context = cache
@@ -5156,6 +5180,11 @@ async fn resolve_read_only_relations_inner(
             ));
         }
     }
+    if !cache.on_conditions_name_visible_columns(sql, &relations, &context) {
+        return Err(unresolved_semantic_read(
+            "an ON condition names a column of a relation that is joined later",
+        ));
+    }
 
     let purity = resolved_relations_read_purity(cx, conn, &relations)
         .await
@@ -5176,7 +5205,43 @@ async fn resolve_read_only_relations_inner(
     };
     ensure_read_only_decision(decision.clone())
         .map_err(|error| attach_parameterization_hint(error, sql))?;
+    // Callers describe the result by its own sources (e.g. the diff key), so
+    // relations that only appear inside a subquery are proven but not returned.
+    relations.truncate(outer_relations);
     Ok((relations, decision))
+}
+
+/// Serialize the rows of a server-generated application read under the active
+/// profile's result-masking policy, as `oracle_query` does.
+fn generated_application_page(
+    rows: &[OracleRow],
+    result_masking: Option<ResultMaskingPolicy>,
+) -> QueryResponse {
+    let mask_certificate = result_masking
+        .as_ref()
+        .zip(rows.first())
+        .and_then(|(policy, row)| policy.certificate_for_row(row));
+    let serialize_opts = SerializeOptions {
+        result_masking,
+        ..SerializeOptions::default()
+    };
+    let columns = rows.first().map_or_else(Vec::new, |row| {
+        row.columns.iter().map(|(name, _)| name.clone()).collect()
+    });
+    QueryResponse {
+        columns,
+        rows: rows
+            .iter()
+            .map(|row| serialize_row(row, &serialize_opts))
+            .collect(),
+        row_count: rows.len(),
+        truncated: false,
+        next_cursor: None,
+        total_bytes: 0,
+        observed_scn: None,
+        rls_vpd: None,
+        mask_certificate,
+    }
 }
 
 fn normalize_diff_key_columns(raw: Vec<String>) -> Result<Vec<String>, ErrorEnvelope> {
@@ -5252,6 +5317,8 @@ struct DiffSideRequest<'a> {
     /// from the side's own profile, never the active session's.
     serialize_defaults: SerializeOptions,
     subject: &'a AuditSubject,
+    /// The caller's principal key, for the side's own SQL policy.
+    principal: Option<&'a str>,
     budget: &'a RequestBudget,
     /// Infer the row key from this side's primary key. Only side A does this;
     /// both sides must align on one key, and it is side A's shape that names it.
@@ -5261,6 +5328,8 @@ struct DiffSideRequest<'a> {
 /// What one side of a cross-database diff returned.
 struct DiffSideRead {
     response: QueryResponse,
+    /// The proof of the side's own SQL policy.
+    policy: Option<Value>,
     inferred_key: Vec<String>,
 }
 
@@ -6491,6 +6560,184 @@ fn apply_sql_policy(
     }
 }
 
+/// The active profile's policy as every tool that returns application rows
+/// applies it.
+#[derive(Clone, Copy)]
+struct ReadPolicy<'a> {
+    policy: Option<&'a SqlPolicyConfig>,
+    current_schema: Option<&'a str>,
+    principal: Option<&'a str>,
+    session: &'a SessionLevelState,
+}
+
+/// A read as the active policy lets it run.
+struct GovernedRead {
+    sql: String,
+    /// The policy's proof, for the response. `None` when no policy is configured.
+    proof: Option<Value>,
+}
+
+impl ReadPolicy<'_> {
+    /// Apply the policy to a read, its `require_level` floor included.
+    fn admit(&self, base: &GuardDecision, sql: &str) -> Result<PolicyGateAdmission, ErrorEnvelope> {
+        let admission = apply_sql_policy(
+            self.policy,
+            self.current_schema,
+            self.principal,
+            &READ_PRECHECK_CLASSIFIER,
+            base,
+            sql,
+        )?;
+        // Only a floor the policy raised is checked here. The read gate refuses a
+        // statement that needs more than READ_ONLY by itself.
+        let raised = base
+            .required_level
+            .is_some_and(|level| admission.required_level > level);
+        let gate = self.session.evaluate(Some(admission.required_level));
+        if raised && !matches!(gate, LevelDecision::Allow) {
+            let mut decision = admission.effective_decision.clone();
+            decision.required_level = Some(admission.required_level);
+            return Err(execute_gate_error(&decision, gate, self.session));
+        }
+        Ok(admission)
+    }
+
+    /// The SQL to run for a caller- or operator-written read.
+    fn govern(&self, sql: &str) -> Result<GovernedRead, ErrorEnvelope> {
+        let admission = self.admit(&READ_PRECHECK_CLASSIFIER.classify(sql), sql)?;
+        Ok(GovernedRead {
+            sql: admission.effective_sql.unwrap_or_else(|| sql.to_owned()),
+            proof: admission.attachment,
+        })
+    }
+
+    /// Admit a server-generated read whose SQL is fixed, so a row predicate
+    /// cannot be applied to it.
+    fn admit_fixed(&self, sql: &str) -> Result<(), ErrorEnvelope> {
+        if self.govern(sql)?.sql == sql {
+            return Ok(());
+        }
+        Err(ErrorEnvelope::new(
+            ErrorClass::PolicyDenied,
+            "the active profile's SQL policy restricts the rows of this table, which this tool cannot apply",
+        )
+        .with_suggested_tool("oracle_query")
+        .with_next_step(
+            "read the table with oracle_query, which applies the policy's row predicate",
+        ))
+    }
+
+    /// The policy matched the name the statement wrote. Refuse when the catalog
+    /// resolved that name to something else (a synonym, or another schema) and a
+    /// rule governs what it really reaches.
+    fn ensure_policy_saw(
+        &self,
+        sql: &str,
+        relations: &[ResolvedObject],
+    ) -> Result<(), ErrorEnvelope> {
+        let Some(policy) = self.policy.filter(|policy| policy_selects_a_target(policy)) else {
+            return Ok(());
+        };
+        // Always present: the policy refuses a statement without facts.
+        let Some(facts) = StatementPolicyFacts::derive(sql, self.current_schema) else {
+            return Err(unresolved_semantic_read("the policy target is not exact"));
+        };
+        let governed = |owner: &str, name: &str| {
+            policy_targets(
+                policy,
+                &SqlPolicyEvaluationContext::new(
+                    Some(owner.to_owned()),
+                    Some(name.to_owned()),
+                    facts.verb,
+                    self.principal.map(str::to_owned),
+                ),
+            )
+        };
+        let unseen = |relation: &ResolvedObject| {
+            !relation.synonym_chain.is_empty()
+                || facts.schema.as_deref() != Some(relation.owner.as_str())
+                || facts.object.as_deref() != Some(relation.name.as_str())
+        };
+        let hidden = relations
+            .iter()
+            .filter(|relation| unseen(relation))
+            .any(|relation| {
+                governed(&relation.owner, &relation.name)
+                    || relation
+                        .synonym_chain
+                        .iter()
+                        .any(|hop| governed(&hop.owner, &hop.name))
+            });
+        if !hidden {
+            return Ok(());
+        }
+        Err(ErrorEnvelope::new(
+            ErrorClass::PolicyDenied,
+            "the statement reaches an object governed by the active profile's SQL policy under another name",
+        )
+        .with_next_step("name the object itself, as OWNER.OBJECT, so that the policy can be applied"))
+    }
+
+    /// [`resolve_read_only_relations`], then [`Self::ensure_policy_saw`].
+    async fn prove(
+        &self,
+        cx: &Cx,
+        conn: &dyn OracleConnection,
+        cache: &OracleCatalogResolverCache,
+        sql: &str,
+    ) -> Result<(Vec<ResolvedObject>, GuardDecision), ErrorEnvelope> {
+        let (relations, decision) = resolve_read_only_relations(cx, conn, cache, sql).await?;
+        self.ensure_policy_saw(sql, &relations)?;
+        Ok((relations, decision))
+    }
+}
+
+/// An UPDATE or DELETE under a policy with schema/object rules must write the
+/// table it names: through a view or a synonym the rules would match the wrong
+/// name.
+async fn ensure_policy_sees_dml_target(
+    ctx: &DbToolCtx<'_>,
+    sql: &str,
+) -> Result<(), ErrorEnvelope> {
+    let Some(policy) = ctx
+        .sql_policy
+        .filter(|policy| policy_selects_a_target(policy))
+    else {
+        return Ok(());
+    };
+    let not_a_table = || {
+        ErrorEnvelope::new(
+            ErrorClass::PolicyDenied,
+            "the active profile's SQL policy has schema or object rules, and the statement's target is not a table visible to this session",
+        )
+        .with_next_step("write to the table itself, not through a view or a database link")
+    };
+    let name = exact_dml_target(sql).ok_or_else(not_a_table)?;
+    ctx.catalog_cache
+        .invalidate(CatalogInvalidation::SemanticProofRefresh);
+    let context = ctx
+        .catalog_cache
+        .preload(
+            ctx.cx,
+            ctx.conn,
+            std::slice::from_ref(&name),
+            StatementScope::default(),
+        )
+        .await
+        .map_err(DbError::into_envelope)?;
+    let target = match ctx.catalog_cache.resolve(&name, &context) {
+        Resolution::Resolved(object) if object.kind == CatalogObjectKind::Table => *object,
+        _ => return Err(not_a_table()),
+    };
+    ReadPolicy {
+        policy: Some(policy),
+        current_schema: ctx.current_schema,
+        principal: Some(ctx.grant_binding.subject_id.as_str()),
+        session: ctx.session,
+    }
+    .ensure_policy_saw(sql, &[target])
+}
+
 /// The preview's view of the policy. A statement the CLASSIFIER refused keeps the
 /// classifier's refusal — the preview must say "forbidden", not "policy denied",
 /// or it would credit the wrong control (and would say a policy refused it on a
@@ -7625,8 +7872,8 @@ fn generated_read_sql_is_allowlisted(sql: &str) -> bool {
         return true;
     }
 
-    let sample_shape = normalized.starts_with("SELECT * FROM (SELECT * FROM ")
-        && normalized.ends_with(") WHERE ROWNUM <= :1");
+    let sample_shape =
+        normalized.starts_with("SELECT * FROM ") && normalized.ends_with(" WHERE ROWNUM <= :1");
     let lob_lookup_shape = normalized.contains(" AS LOB_VALUE FROM ")
         && normalized.ends_with(" = :1 FETCH FIRST 1 ROW ONLY");
     sample_shape || lob_lookup_shape
@@ -8541,7 +8788,11 @@ fn preview_witness_max_rows(requested: Option<usize>) -> usize {
 /// - **The witness is a real read.** It is proven read-only by the same
 ///   classifier as `oracle_query`, so "before/after" is never a hole through
 ///   which unproven SQL runs.
-async fn preview_dml(ctx: DbToolCtx<'_>, args: PreviewDmlArgs) -> Result<Value, ErrorEnvelope> {
+async fn preview_dml(
+    ctx: DbToolCtx<'_>,
+    args: PreviewDmlArgs,
+    result_masking: Option<ResultMaskingPolicy>,
+) -> Result<Value, ErrorEnvelope> {
     let timeout_seconds = args.timeout_seconds;
     with_call_timeout(
         ctx.cx,
@@ -8550,7 +8801,7 @@ async fn preview_dml(ctx: DbToolCtx<'_>, args: PreviewDmlArgs) -> Result<Value, 
         ctx.request_budget.clone(),
         timeout_seconds,
         CompletionPolicy::EnforceDeadlineAfterBody,
-        || preview_dml_inner(ctx, args),
+        || preview_dml_inner(ctx, args, result_masking),
     )
     .await
 }
@@ -8558,15 +8809,29 @@ async fn preview_dml(ctx: DbToolCtx<'_>, args: PreviewDmlArgs) -> Result<Value, 
 async fn preview_dml_inner(
     ctx: DbToolCtx<'_>,
     args: PreviewDmlArgs,
+    result_masking: Option<ResultMaskingPolicy>,
 ) -> Result<Value, ErrorEnvelope> {
     let cx = ctx.cx;
     let conn = ctx.conn;
+    let principal = Some(ctx.grant_binding.subject_id.as_str());
     // This selects the sandbox protocol, not whether a read may execute: every
     // read is refused from this write-only tool before database I/O, while a
     // supplied witness goes through `ensure_resolved_read_only` below. Preserve
     // the explicit text precheck so an ordinary SELECT is not misclassified as
     // sandboxable DML by the guard library's strict admission default.
-    let decision = READ_PRECHECK_CLASSIFIER.classify(&args.sql);
+    let base = READ_PRECHECK_CLASSIFIER.classify(&args.sql);
+    // The dry run really runs, so the profile's policy governs it exactly as it
+    // governs oracle_execute.
+    let policy = apply_sql_policy(
+        ctx.sql_policy,
+        ctx.current_schema,
+        principal,
+        &READ_PRECHECK_CLASSIFIER,
+        &base,
+        &args.sql,
+    )?;
+    let decision = policy.effective_decision;
+    let sql = policy.effective_sql.as_deref().unwrap_or(&args.sql);
     let gate = decision.gate(ctx.session);
     if !matches!(gate, LevelDecision::Allow) {
         return Err(execute_gate_error(&decision, gate, ctx.session));
@@ -8595,6 +8860,10 @@ async fn preview_dml_inner(
             "use oracle_preview_sql to see the classifier verdict for DDL without executing anything",
         ));
     }
+    let policy_gate = ctx.session.evaluate(Some(policy.required_level));
+    if !matches!(policy_gate, LevelDecision::Allow) {
+        return Err(execute_gate_error(&decision, policy_gate, ctx.session));
+    }
     // A dry run must not cause an effect it cannot take back. Refuse — and label
     // it — instead of advancing the sequence and calling the result a preview.
     if decision.non_transactional_effect || decision.query_effect_requires_fetch {
@@ -8613,7 +8882,10 @@ async fn preview_dml_inner(
     }
     ensure_workspace_level(ctx.session, "oracle_preview_dml")?;
 
+    ensure_policy_sees_dml_target(&ctx, &args.sql).await?;
+
     // The witness is an ordinary proven read — same classifier, same gate.
+    let mut witness_proof = None;
     let witness = match args
         .witness
         .as_deref()
@@ -8621,8 +8893,18 @@ async fn preview_dml_inner(
         .filter(|w| !w.is_empty())
     {
         Some(witness) => {
-            let marked = with_audit_marker(witness, ctx.active_profile, "oracle_preview_dml");
-            ensure_resolved_read_only(cx, conn, ctx.catalog_cache, &marked).await?;
+            let read_policy = ReadPolicy {
+                policy: ctx.sql_policy,
+                current_schema: ctx.current_schema,
+                principal,
+                session: ctx.session,
+            };
+            let governed = read_policy.govern(witness)?;
+            witness_proof = governed.proof;
+            let marked = with_audit_marker(&governed.sql, ctx.active_profile, "oracle_preview_dml");
+            read_policy
+                .prove(cx, conn, ctx.catalog_cache, &marked)
+                .await?;
             let binds = args
                 .witness_binds
                 .iter()
@@ -8637,7 +8919,7 @@ async fn preview_dml_inner(
         .iter()
         .map(json_to_bind)
         .collect::<Result<Vec<_>, _>>()?;
-    let executed_sql = with_audit_marker(&args.sql, ctx.active_profile, "oracle_preview_dml");
+    let executed_sql = with_audit_marker(sql, ctx.active_profile, "oracle_preview_dml");
     if READ_PRECHECK_CLASSIFIER.classify(&executed_sql) != decision {
         return Err(ErrorEnvelope::new(
             ErrorClass::Internal,
@@ -8653,6 +8935,21 @@ async fn preview_dml_inner(
     let caps = QueryCaps {
         max_rows: witness_max_rows,
         ..QueryCaps::default()
+    };
+
+    // A masked witness needs an audit sink for its certificate: refuse before the
+    // dry run, not after it.
+    if witness.is_some() && result_masking.is_some() && ctx.audit.auditor.is_none() {
+        return Err(ErrorEnvelope::new(
+            ErrorClass::RuntimeStateRequired,
+            "result masking is active but no audit sink is configured; refusing to return a \
+             masked witness without hash-chain binding",
+        )
+        .with_next_step("configure audit logging, or preview without a witness"));
+    }
+    let witness_opts = SerializeOptions {
+        result_masking,
+        ..SerializeOptions::default()
     };
 
     // The sandbox is a write on the transaction: end any armed read-only one
@@ -8694,7 +8991,7 @@ async fn preview_dml_inner(
     let sandboxed = async {
         let before = match &witness {
             Some((sql, binds)) => Some(
-                read_query(cx, conn, sql, binds, caps, 0, &SerializeOptions::default())
+                read_query(cx, conn, sql, binds, caps, 0, &witness_opts)
                     .await
                     .map_err(DbError::into_envelope)?,
             ),
@@ -8705,7 +9002,7 @@ async fn preview_dml_inner(
             .map_err(DbError::into_envelope)?;
         let after = match &witness {
             Some((sql, binds)) => Some(
-                read_query(cx, conn, sql, binds, caps, 0, &SerializeOptions::default())
+                read_query(cx, conn, sql, binds, caps, 0, &witness_opts)
                     .await
                     .map_err(DbError::into_envelope)?,
             ),
@@ -8767,7 +9064,7 @@ async fn preview_dml_inner(
         );
     }
 
-    let (before, rows_affected, after) = match sandboxed {
+    let (mut before, rows_affected, mut after) = match sandboxed {
         Ok(result) => result,
         Err(error) => {
             append_terminal_audit(
@@ -8792,6 +9089,13 @@ async fn preview_dml_inner(
         Some(rows_affected),
         AuditOutcome::RolledBack,
     )?;
+    if let Some((witness_sql, _)) = &witness {
+        for page in [&mut before, &mut after].into_iter().flatten() {
+            // With the evidence already collected: the sandbox is gone, so this
+            // must not touch the connection again.
+            append_result_masking_audit(audit_entry, "oracle_preview_dml", witness_sql, page)?;
+        }
+    }
 
     let mut response = json!({
         "previewed": true,
@@ -8808,6 +9112,12 @@ async fn preview_dml_inner(
         "next_step": "nothing was committed. To apply this exact change: oracle_preview_sql for its confirmation, then oracle_execute with commit=true — which re-classifies and re-gates the statement rather than trusting this preview",
         "caveat": "a trigger or an autonomous transaction fired by the target objects can commit independently of this rollback; the classifier flags only what it can prove from the statement text",
     });
+    if let Some(proof) = policy.attachment {
+        response["policy"] = proof;
+    }
+    if let Some(proof) = witness_proof {
+        response["witness_policy"] = proof;
+    }
     // DI2: a clamp nobody can see is worse than no clamp. Someone approves a DML
     // on the strength of the witness rows in front of them, so a preview that
     // quietly shows fewer rows than the statement touches is how a change gets
@@ -8954,6 +9264,7 @@ async fn execute_sql_inner(
             "use NEXTVAL inside a governed DML or PL/SQL statement, then preview and confirm that exact statement",
         ));
     }
+    ensure_policy_sees_dml_target(&ctx, &args.sql).await?;
     // Arc I: hold = "leave this effect pending inside the reversible workspace".
     // It only means something with a checkpoint to undo to, it can never apply
     // to a statement Oracle commits implicitly, and it is the opposite of a
@@ -12141,6 +12452,12 @@ impl OracleDispatcher {
         }
         let current_schema = state.current_schema.clone();
         let scoped_level = scoped_session_level(&state.level, context);
+        let read_policy = ReadPolicy {
+            policy: sql_policy.as_ref(),
+            current_schema: current_schema.as_deref(),
+            principal: context.principal_key(),
+            session: &scoped_level,
+        };
         let scoped = context.scope_grant().is_some();
         if tool != "oracle_list_profiles"
             && tool != "oracle_connection_info"
@@ -12397,14 +12714,7 @@ impl OracleDispatcher {
                 } else {
                     READ_PRECHECK_CLASSIFIER.classify(&parsed.sql)
                 };
-                let policy = apply_sql_policy(
-                    sql_policy.as_ref(),
-                    current_schema.as_deref(),
-                    context.principal_key(),
-                    &READ_PRECHECK_CLASSIFIER,
-                    &base_decision,
-                    &parsed.sql,
-                )?;
+                let policy = read_policy.admit(&base_decision, &parsed.sql)?;
                 let policy_sql = policy
                     .effective_sql
                     .clone()
@@ -12427,7 +12737,11 @@ impl OracleDispatcher {
                         &executed_sql,
                     )
                     .await
-                };
+                }
+                .and_then(|(relations, decision)| {
+                    read_policy.ensure_policy_saw(&executed_sql, &relations)?;
+                    Ok((relations, decision))
+                });
                 let (gate, verdict_certificate, rls_vpd_relations) = match classified {
                     Ok((relations, decision)) => (
                         Ok(()),
@@ -12777,7 +13091,7 @@ impl OracleDispatcher {
                     audit,
                     quarantine: &self.quarantine,
                 };
-                return preview_dml(tool_ctx, a).await;
+                return preview_dml(tool_ctx, a, self.result_masking_policy()?).await;
             }
             "oracle_undo_to" => {
                 let a: UndoToArgs = parse_args(name, args)?;
@@ -12967,20 +13281,22 @@ impl OracleDispatcher {
                         let explicit_key = normalize_diff_key_columns(a.key.clone())?;
                         let caps = diff_query_caps_from_args(&a);
 
-                        let (before, after, key_columns, source_a, source_b) = match &mode {
+                        let (before, after, key_columns, source_a, source_b, policies) = match &mode {
                             DiffMode::Time { scn_a, scn_b } => {
+                                let governed = read_policy.govern(&a.sql)?;
                                 let executed_sql = with_audit_marker(
-                                    &a.sql,
+                                    &governed.sql,
                                     active_profile.as_deref(),
                                     "oracle_diff",
                                 );
-                                let (relations, _) = resolve_read_only_relations(
-                                    cx,
-                                    &observed_conn,
-                                    &state.catalog_cache,
-                                    &executed_sql,
-                                )
-                                .await?;
+                                let (relations, _) = read_policy
+                                    .prove(
+                                        cx,
+                                        &observed_conn,
+                                        &state.catalog_cache,
+                                        &executed_sql,
+                                    )
+                                    .await?;
                                 let key_columns = if explicit_key.is_empty() {
                                     inferred_diff_key_columns(
                                         cx,
@@ -13050,6 +13366,7 @@ impl OracleDispatcher {
                                     key_columns,
                                     QueryDiffSource::scn(*scn_a),
                                     QueryDiffSource::scn(*scn_b),
+                                    (governed.proof.clone(), governed.proof),
                                 )
                             }
                             DiffMode::Fleet {
@@ -13072,6 +13389,7 @@ impl OracleDispatcher {
                                             scn: *scn_a,
                                             serialize_defaults: serialize_defaults.clone(),
                                             subject: &request_subject,
+                                            principal: context.principal_key(),
                                             budget: &final_budget,
                                             infer_key: explicit_key.is_empty(),
                                         },
@@ -13089,6 +13407,7 @@ impl OracleDispatcher {
                                             scn: *scn_b,
                                             serialize_defaults,
                                             subject: &request_subject,
+                                            principal: context.principal_key(),
                                             budget: &final_budget,
                                             infer_key: false,
                                         },
@@ -13142,6 +13461,7 @@ impl OracleDispatcher {
                                     key_columns,
                                     QueryDiffSource::profile(profile_a).at_scn(*scn_a),
                                     QueryDiffSource::profile(profile_b).at_scn(*scn_b),
+                                    (side_a.policy, side_b.policy),
                                 )
                             }
                         };
@@ -13169,6 +13489,10 @@ impl OracleDispatcher {
                                     "after": after_mask_certificate,
                                 }),
                             );
+                        }
+                        if policies.0.is_some() || policies.1.is_some() {
+                            value["policy"] =
+                                json!({ "before": policies.0, "after": policies.1 });
                         }
                         Ok(value)
                     },
@@ -13789,14 +14113,37 @@ impl OracleDispatcher {
                     .clamp(1, MAX_SAMPLE_MAX_ROWS);
                 let (owner, table) =
                     owner_and_name_arg(cx, conn, a.owner, a.table, "table").await?;
+                let sql = sample_rows_sql(&owner, &table).map_err(DbError::into_envelope)?;
+                read_policy.admit_fixed(&sql)?;
+                read_policy
+                    .prove(cx, &observed_conn, &state.catalog_cache, &sql)
+                    .await?;
                 dispatch_checkpoint(cx, "oraclemcp.dispatch.sample_rows.before")?;
                 let rows = sample_rows(cx, &guarded_conn, &owner, &table, max_rows)
                     .await
                     .map_err(DbError::into_envelope)?;
                 dispatch_checkpoint(cx, "oraclemcp.dispatch.sample_rows.after")?;
-                Ok(
-                    json!({ "owner": owner, "table": table, "rows": rows_to_json(&rows), "row_count": rows.len() }),
+                let mut page = generated_application_page(&rows, self.result_masking_policy()?);
+                bind_result_masking_audit(
+                    cx,
+                    &observed_conn,
+                    self.auditor.as_deref(),
+                    &request_subject,
+                    tool,
+                    &sql,
+                    &mut page,
                 )
+                .await?;
+                let mut response = json!({
+                    "owner": owner,
+                    "table": table,
+                    "rows": page.rows,
+                    "row_count": page.row_count,
+                });
+                if let Some(certificate) = page.mask_certificate {
+                    response["mask_certificate"] = json!(certificate);
+                }
+                Ok(response)
             }
             "oracle_top_queries" => {
                 let a: TopQueriesArgs = parse_args(name, args)?;
@@ -13948,7 +14295,58 @@ impl OracleDispatcher {
                 let max_chars = a.max_chars.unwrap_or(DEFAULT_LOB_MAX_CHARS);
                 let (owner, table) =
                     owner_and_name_arg(cx, conn, a.owner, a.table, "table").await?;
+                let sql = read_lob_sql(&owner, &table, &a.clob_column, &a.pk_column)
+                    .map_err(DbError::into_envelope)?;
+                read_policy.admit_fixed(&sql)?;
+                read_policy
+                    .prove(cx, &observed_conn, &state.catalog_cache, &sql)
+                    .await?;
                 dispatch_checkpoint(cx, "oraclemcp.dispatch.read_lob.before")?;
+                let column = a.clob_column.to_ascii_uppercase();
+                if let Some(policy) = self
+                    .result_masking_policy()?
+                    .filter(|policy| policy.transforms_filter_column(None, None, &column))
+                {
+                    // Mask the whole value under its real column name, not the
+                    // LOB_VALUE alias. A token over a caller-chosen prefix, or
+                    // the value's length, would reveal part of the plaintext.
+                    let mut rows = guarded_conn
+                        .query_rows(cx, &sql, &[OracleBind::from(a.pk_value.as_str())])
+                        .await
+                        .map_err(DbError::into_envelope)?;
+                    for (name, _) in rows.iter_mut().flat_map(|row| row.columns.iter_mut()) {
+                        name.clone_from(&column);
+                    }
+                    dispatch_checkpoint(cx, "oraclemcp.dispatch.read_lob.after")?;
+                    let mut page = generated_application_page(&rows, Some(policy));
+                    bind_result_masking_audit(
+                        cx,
+                        &observed_conn,
+                        self.auditor.as_deref(),
+                        &request_subject,
+                        tool,
+                        &sql,
+                        &mut page,
+                    )
+                    .await?;
+                    let clob = page.rows.first().map(|row| {
+                        let value = &row[column.as_str()];
+                        json!({
+                            "owner": owner.to_ascii_uppercase(),
+                            "table": table.to_ascii_uppercase(),
+                            "column": column,
+                            "pk_column": a.pk_column.to_ascii_uppercase(),
+                            "value": value,
+                            "char_count": value.as_str().map_or(0, |text| text.chars().count()),
+                            "truncated": false,
+                        })
+                    });
+                    let mut response = json!({ "clob": clob });
+                    if let Some(certificate) = page.mask_certificate {
+                        response["mask_certificate"] = json!(certificate);
+                    }
+                    return Ok(response);
+                }
                 let clob = read_lob(
                     cx,
                     &guarded_conn,
@@ -14229,6 +14627,11 @@ impl OracleDispatcher {
                             cx,
                             conn: &observed_conn,
                             catalog_cache: &state.catalog_cache,
+                            tool: other,
+                            policy: read_policy,
+                            result_masking: self.result_masking_policy()?,
+                            auditor: self.auditor.as_deref(),
+                            subject: &request_subject,
                         };
                         execute_custom_tool(loaded, &args, &executor).await
                     } else {
@@ -14702,29 +15105,25 @@ impl OracleDispatcher {
                 // classifier (SEC-1). The candidate is then re-marked and put
                 // through the SAME semantic read gate as any other statement, so a
                 // rewrite can never widen what the read path admits.
-                let policy = apply_sql_policy(
-                    sql_policy.as_ref(),
-                    current_schema.as_deref(),
-                    context.principal_key(),
-                    &READ_PRECHECK_CLASSIFIER,
-                    &READ_PRECHECK_CLASSIFIER.classify(&parsed.sql),
-                    &parsed.sql,
-                )?;
+                let read_policy = ReadPolicy {
+                    policy: sql_policy.as_ref(),
+                    current_schema: current_schema.as_deref(),
+                    principal: context.principal_key(),
+                    session: &scoped_level,
+                };
+                let policy = read_policy
+                    .admit(&READ_PRECHECK_CLASSIFIER.classify(&parsed.sql), &parsed.sql)?;
                 let policy_sql = policy
                     .effective_sql
                     .clone()
                     .unwrap_or_else(|| parsed.sql.clone());
                 let executed_sql =
                     with_audit_marker(&policy_sql, state.active_profile.as_deref(), "oracle_query");
-                let classified = ensure_resolved_read_only(
-                    cx,
-                    state.conn.as_ref(),
-                    &state.catalog_cache,
-                    &executed_sql,
-                )
-                .await;
+                let classified = read_policy
+                    .prove(cx, state.conn.as_ref(), &state.catalog_cache, &executed_sql)
+                    .await;
                 let (gate, verdict_certificate) = match classified {
-                    Ok(decision) => (Ok(()), Some(decision.verdict_certificate().clone())),
+                    Ok((_, decision)) => (Ok(()), Some(decision.verdict_certificate().clone())),
                     Err(error) => (Err(error), None),
                 };
                 QueryPrepared {

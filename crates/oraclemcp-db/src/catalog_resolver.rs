@@ -13,7 +13,7 @@ use asupersync::Cx;
 use oraclemcp_guard::{
     CatalogObjectKind, CatalogResolver, QuoteSemantics, RawName, RawNamePart, Resolution,
     ResolveCtx, ResolvedContainer, ResolvedIdentity, ResolvedObject, ResolvedOverload,
-    StatementScope, SynonymHop, SyntacticRole,
+    StatementScope, SynonymHop, SyntacticRole, partial_scope_join_values,
 };
 
 use crate::{DbError, OracleBind, OracleConnection, OracleRow};
@@ -37,7 +37,8 @@ const SESSION_ROLES_SQL: &str = "SELECT role FROM (SELECT role FROM session_role
 
 const OBJECTS_SQL: &str = "SELECT owner, object_name, object_type, object_id, status, edition_name \
     FROM (SELECT owner, object_name, object_type, object_id, status, edition_name \
-          FROM all_objects WHERE owner = :1 AND object_name = :2 ORDER BY object_id) \
+          FROM all_objects WHERE owner = :1 AND object_name = :2 AND subobject_name IS NULL \
+          ORDER BY object_id) \
     WHERE ROWNUM <= :3";
 
 const SYNONYMS_SQL: &str = "SELECT s.owner, s.synonym_name, s.table_owner, s.table_name, s.db_link, \
@@ -432,6 +433,36 @@ impl OracleCatalogResolverCache {
                 .insert(ResolverCacheKey::new(&name, context), resolution);
         }
         true
+    }
+}
+
+impl OracleCatalogResolverCache {
+    /// Whether every name in an `ON` condition of `sql` is a column of a relation
+    /// that is visible there. Oracle would call a function for any other name.
+    /// `relations` are the resolved relations of the statement, in source order.
+    #[must_use]
+    pub fn on_conditions_name_visible_columns(
+        &self,
+        sql: &str,
+        relations: &[ResolvedObject],
+        context: &ResolveCtx,
+    ) -> bool {
+        partial_scope_join_values(sql)
+            .into_iter()
+            .all(|(name, visible)| {
+                let Resolution::Resolved(column) = self.resolve(&name, context) else {
+                    return false;
+                };
+                relations.get(visible).is_some_and(|relations| {
+                    relations.iter().any(|relation| {
+                        column.owner == relation.owner
+                            && column
+                                .container
+                                .as_ref()
+                                .is_some_and(|container| container.name == relation.name)
+                    })
+                })
+            })
     }
 }
 
@@ -1871,6 +1902,8 @@ mod tests {
     #[test]
     fn dictionary_queries_bind_every_dynamic_identifier_and_bound_every_result() {
         assert!(OBJECTS_SQL.contains("owner = :1 AND object_name = :2"));
+        // Each partition is a row under its table's name and would use up the cap.
+        assert!(OBJECTS_SQL.contains("subobject_name IS NULL"));
         assert!(OBJECTS_SQL.contains("ROWNUM <= :3"));
         assert!(SYNONYMS_SQL.contains("s.owner = :1 AND s.synonym_name = :2"));
         assert!(SYNONYMS_SQL.contains("ROWNUM <= :3"));

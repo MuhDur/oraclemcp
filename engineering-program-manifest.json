@@ -6,7 +6,7 @@
     {
       "assertion": "patch",
       "repository": "server",
-      "version": "0.11.0"
+      "version": "0.11.1"
     }
   ],
   "repositories": [
@@ -57,7 +57,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -107,7 +107,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -156,7 +156,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -204,7 +204,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -254,7 +254,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -307,7 +307,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -357,7 +357,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -410,7 +410,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -460,7 +460,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -512,7 +512,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -562,7 +562,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -611,7 +611,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -660,7 +660,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -715,7 +715,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -771,7 +771,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -821,7 +821,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -873,7 +873,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -926,7 +926,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -977,7 +977,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1029,7 +1029,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1082,7 +1082,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1135,7 +1135,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1188,7 +1188,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1238,7 +1238,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1288,7 +1288,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1345,7 +1345,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1398,7 +1398,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1447,7 +1447,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1497,7 +1497,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1551,7 +1551,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1599,7 +1599,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1646,7 +1646,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1698,7 +1698,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1750,7 +1750,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1798,7 +1798,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1846,7 +1846,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1898,7 +1898,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -1949,7 +1949,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2002,7 +2002,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2059,7 +2059,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2111,7 +2111,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2170,7 +2170,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2216,7 +2216,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2269,7 +2269,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2317,7 +2317,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2368,7 +2368,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2421,7 +2421,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2469,7 +2469,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2524,7 +2524,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2573,7 +2573,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2621,7 +2621,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2672,7 +2672,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2720,7 +2720,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2769,7 +2769,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2817,7 +2817,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2865,7 +2865,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2916,7 +2916,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -2964,7 +2964,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3015,7 +3015,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3068,7 +3068,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3122,7 +3122,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3173,7 +3173,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3225,7 +3225,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3274,7 +3274,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3325,7 +3325,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3379,7 +3379,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3429,7 +3429,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3481,7 +3481,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3532,7 +3532,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3582,7 +3582,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3631,7 +3631,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3688,7 +3688,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3737,7 +3737,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3789,7 +3789,7 @@
       },
       "priority": 1,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3838,7 +3838,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3886,7 +3886,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3945,7 +3945,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -3994,7 +3994,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4041,7 +4041,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4091,7 +4091,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4141,7 +4141,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4190,7 +4190,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4242,7 +4242,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4296,7 +4296,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4347,7 +4347,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4395,7 +4395,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4445,7 +4445,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4493,7 +4493,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4541,7 +4541,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4589,7 +4589,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4639,7 +4639,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4695,7 +4695,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4746,7 +4746,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4795,7 +4795,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4844,7 +4844,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4898,7 +4898,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -4951,7 +4951,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -5007,7 +5007,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -5061,7 +5061,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -5116,7 +5116,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -5173,7 +5173,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -5219,7 +5219,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -5275,7 +5275,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -5325,7 +5325,7 @@
       },
       "priority": 0,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -5392,7 +5392,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -5469,7 +5469,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -5525,7 +5525,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -5583,7 +5583,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -5636,7 +5636,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -5722,7 +5722,7 @@
       },
       "priority": 1,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -5788,7 +5788,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -5859,7 +5859,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -5919,7 +5919,7 @@
       },
       "priority": 0,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -5970,7 +5970,7 @@
       },
       "priority": 2,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6019,7 +6019,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6068,7 +6068,7 @@
       },
       "priority": 1,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6117,7 +6117,7 @@
       },
       "priority": 0,
       "promotion": "deferred",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "defer-existing",
@@ -6165,7 +6165,7 @@
       },
       "priority": 0,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6220,7 +6220,7 @@
       },
       "priority": 2,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6271,7 +6271,7 @@
       },
       "priority": 2,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6322,7 +6322,7 @@
       },
       "priority": 2,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6371,7 +6371,7 @@
       },
       "priority": 1,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6422,7 +6422,7 @@
       },
       "priority": 2,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6474,7 +6474,7 @@
       },
       "priority": 3,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6522,7 +6522,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6582,7 +6582,7 @@
       },
       "priority": 3,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6601,7 +6601,7 @@
     },
     {
       "acceptance": [
-        "Complete tracker issue oraclemcp-eng-program-bp8ia.13: Publish oraclemcp 0.11.0 (terminal sink; operator tags)."
+        "Complete tracker issue oraclemcp-eng-program-bp8ia.13: Publish oraclemcp 0.11.1 (terminal sink; operator tags)."
       ],
       "cluster": null,
       "dependencies": [
@@ -6650,7 +6650,7 @@
       },
       "priority": 1,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6662,7 +6662,7 @@
       ],
       "slug": "oraclemcp-eng-program-bp8ia-13",
       "tier": "tier-2",
-      "title": "Publish oraclemcp 0.11.0 (terminal sink; operator tags)",
+      "title": "Publish oraclemcp 0.11.1 (terminal sink; operator tags)",
       "tracker": "server",
       "tracking_label": "oraclemcp-eng-program-bp8ia-13",
       "type": "task"
@@ -6700,7 +6700,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6750,7 +6750,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6801,7 +6801,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6857,7 +6857,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6907,7 +6907,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -6959,7 +6959,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7014,7 +7014,7 @@
       },
       "priority": 0,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7064,7 +7064,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7113,7 +7113,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7163,7 +7163,7 @@
       },
       "priority": 2,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7213,7 +7213,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7267,7 +7267,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7316,7 +7316,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7363,7 +7363,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7410,7 +7410,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7457,7 +7457,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7504,7 +7504,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7551,7 +7551,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7599,7 +7599,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7646,7 +7646,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7693,7 +7693,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7740,7 +7740,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7787,7 +7787,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7834,7 +7834,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7881,7 +7881,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7928,7 +7928,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -7975,7 +7975,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8022,7 +8022,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8069,7 +8069,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8118,7 +8118,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8166,7 +8166,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8214,7 +8214,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8264,7 +8264,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8311,7 +8311,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8361,7 +8361,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8410,7 +8410,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8465,7 +8465,7 @@
       },
       "priority": 1,
       "promotion": "held",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8514,7 +8514,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8562,7 +8562,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8610,7 +8610,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8658,7 +8658,7 @@
       },
       "priority": 3,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8706,7 +8706,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8757,7 +8757,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8807,7 +8807,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8853,7 +8853,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8899,7 +8899,7 @@
       },
       "priority": 2,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8947,7 +8947,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -8996,7 +8996,7 @@
       },
       "priority": 1,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -9045,7 +9045,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",
@@ -9091,7 +9091,7 @@
       },
       "priority": 0,
       "promotion": "excluded",
-      "release_target": "0.11.0",
+      "release_target": "0.11.1",
       "repository": "server",
       "reuse": {
         "action": "reuse-existing",

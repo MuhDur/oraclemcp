@@ -237,8 +237,11 @@ impl OracleConnection for RecycledReadOnlyConnection {
         &self,
         _cx: &Cx,
         sql: &str,
-        _binds: &[OracleBind],
+        binds: &[OracleBind],
     ) -> Result<Vec<OracleRow>, DbError> {
+        if let Some(rows) = sample_rows_catalog(sql, binds) {
+            return Ok(rows);
+        }
         self.query_calls.fetch_add(1, Ordering::SeqCst);
         let normalized = sql.to_ascii_lowercase();
         if normalized.contains("get_system_change_number")

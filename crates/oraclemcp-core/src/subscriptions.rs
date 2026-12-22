@@ -491,6 +491,10 @@ async fn prove_cqn_live_read_only(
         }
     }
 
+    if !cache.on_conditions_name_visible_columns(query, &relations, &context) {
+        return Err(CqnRegistrationError::LiveReadProofUnavailable);
+    }
+
     let purity = resolved_relations_read_purity(cx, connection, &relations)
         .await
         .map_err(|_| CqnRegistrationError::LiveReadProofUnavailable)?;

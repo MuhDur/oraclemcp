@@ -410,6 +410,133 @@ fn masked_read_carries_audit_bound_certificate() {
 }
 
 #[test]
+fn issue53_sample_rows_are_masked_and_audit_certified() {
+    let (auditor, sink) = auditor_with_sink();
+    let dispatcher =
+        dispatcher_with(ddl_level(), auditor).with_result_masking_policy(Some(mask_all_policy()));
+
+    let sampled = dispatcher
+        .dispatch(
+            "oracle_sample_rows",
+            json!({"owner": "APP", "table": "EMPLOYEES", "max_rows": 1}),
+        )
+        .expect("an ordinary table sample passes the governed read path");
+    assert_eq!(sampled["owner"], json!("APP"));
+    assert_eq!(sampled["table"], json!("EMPLOYEES"));
+    assert_eq!(sampled["row_count"], json!(1));
+    assert!(!sampled["rows"].to_string().contains("EMPLOYEES"));
+
+    let records = sink.records();
+    let completed = records.last().expect("sample has a completed audit record");
+    assert_eq!(completed.tool, "oracle_sample_rows");
+    assert_eq!(completed.outcome, AuditOutcome::Succeeded);
+    assert!(completed.result_masking.is_some());
+    assert_eq!(
+        sampled["mask_certificate"]["audit_entry_hash"],
+        json!(completed.entry_hash)
+    );
+}
+
+#[test]
+fn issue53_read_clob_is_masked_under_its_real_column_and_audit_certified() {
+    use oraclemcp_db::{ResultMaskingAction, ResultMaskingRule};
+
+    let (auditor, sink) = auditor_with_sink();
+    let policy = ResultMaskingPolicy::new(
+        vec![
+            ResultMaskingRule::column("BODY", ResultMaskingAction::Null)
+                .with_policy_tag("document.body"),
+        ],
+        true,
+    );
+    let dispatcher = dispatcher_with(ddl_level(), auditor).with_result_masking_policy(Some(policy));
+
+    let read = dispatcher
+        .dispatch(
+            "oracle_read_clob",
+            json!({
+                "owner": "APP",
+                "table": "EMPLOYEES",
+                "clob_column": "BODY",
+                "pk_column": "ID",
+                "pk_value": "1",
+            }),
+        )
+        .expect("an ordinary table LOB read passes the governed read path");
+    assert_eq!(read["clob"]["owner"], json!("APP"));
+    assert_eq!(
+        read["clob"]["value"],
+        json!(null),
+        "the rule for BODY applies, not the unknown-column default"
+    );
+    assert!(!read.to_string().contains("sensitive document"));
+    assert_ne!(
+        read["clob"]["char_count"],
+        json!("sensitive document".len()),
+        "the masked value's length must not leak either"
+    );
+
+    let records = sink.records();
+    let completed = records
+        .last()
+        .expect("LOB read has a completed audit record");
+    assert_eq!(completed.tool, "oracle_read_clob");
+    assert!(completed.result_masking.is_some());
+    assert_eq!(
+        read["mask_certificate"]["audit_entry_hash"],
+        json!(completed.entry_hash)
+    );
+}
+
+/// Operator-defined reads and the DML witness return application rows too, so
+/// the profile's masking and its audit certificate apply to them.
+#[test]
+fn custom_reads_and_dml_witnesses_are_masked_and_audit_certified() {
+    let (auditor, sink) = auditor_with_sink();
+    let dispatcher = OracleDispatcher::new_switchable_with_custom_tools(
+        Box::new(OneRowMock),
+        Some("dev".to_owned()),
+        ddl_level(),
+        Arc::new(|_cx, _profile| Box::pin(async move { Ok(session_bundle(OneRowMock)) })),
+        employees_tool_catalog("employees"),
+        None,
+    )
+    .with_auditor(auditor)
+    .with_result_masking_policy(Some(mask_all_policy()));
+
+    let bound = |certificate: &Value, tool: &str| {
+        sink.records().iter().any(|record| {
+            record.tool == tool
+                && record.result_masking.is_some()
+                && certificate["audit_entry_hash"] == json!(record.entry_hash)
+        })
+    };
+
+    let read = dispatcher
+        .dispatch("app_employee_lookup", json!({ "id": 7 }))
+        .expect("custom read");
+    assert_eq!(read["row_count"], json!(1));
+    assert!(!read["rows"].to_string().contains("EMPLOYEES"), "{read}");
+    assert!(bound(&read["mask_certificate"], "app_employee_lookup"));
+
+    let preview = dispatcher
+        .dispatch(
+            "oracle_preview_dml",
+            json!({
+                "sql": "UPDATE app.orders SET name = name WHERE id = 1",
+                "witness": "SELECT id FROM app.employees",
+            }),
+        )
+        .expect("preview with a witness");
+    for side in ["before", "after"] {
+        let page = &preview[side];
+        assert_eq!(page["row_count"], json!(1));
+        assert!(!page["rows"].to_string().contains("EMPLOYEES"), "{page}");
+        assert!(bound(&page["mask_certificate"], "oracle_preview_dml"));
+    }
+}
+
+#[test]
 fn masked_arrow_read_contains_only_audit_bound_masked_values() {
     let (auditor, sink) = auditor_with_sink();
     let dispatcher =

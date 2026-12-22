@@ -28,7 +28,7 @@
           "description": "Governed, least-privilege Oracle Database MCP server with a fail-closed SQL guard and PL/SQL intelligence.",
           "name": "oraclemcp",
           "title": "Oracle MCP server",
-          "version": "0.11.0"
+          "version": "0.11.1"
         }
       }
     },
@@ -1483,7 +1483,7 @@
               "openWorldHint": false,
               "readOnlyHint": true
             },
-            "description": "Read the first rows of a table or view with a hard row cap.",
+            "description": "Read the first rows of a table with a hard row cap.",
             "inputSchema": {
               "additionalProperties": false,
               "properties": {
@@ -1504,7 +1504,7 @@
                   "type": "string"
                 },
                 "table": {
-                  "description": "Table or view name. May be OWNER.TABLE. Required unless table_name is supplied.",
+                  "description": "Table name. May be OWNER.TABLE. Required unless table_name is supplied.",
                   "type": "string"
                 },
                 "table_name": {
@@ -1563,7 +1563,7 @@
                   "type": "string"
                 },
                 "table": {
-                  "description": "Table or view name. May be OWNER.TABLE. Required unless table_name is supplied.",
+                  "description": "Table name. May be OWNER.TABLE. Required unless table_name is supplied.",
                   "type": "string"
                 },
                 "table_name": {

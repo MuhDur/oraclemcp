@@ -21,6 +21,18 @@ ignore = [
     # upgrade is available. Revisit when upstream switches to rustls-pki-types
     # PEM APIs directly.
     "RUSTSEC-2025-0134",
+    # chrono 0.4.45 is unmaintained. Arrow and the official oracledb adapter
+    # require it.
+    "RUSTSEC-2026-0543",
+    # curve25519-dalek 4.1.3 via asupersync 0.3.9 -> nkeys 0.4.5 ->
+    # ed25519-dalek 2. Nightly x86_64 can select the affected AVX-512 code, so
+    # .cargo/config.toml forces the serial backend.
+    "RUSTSEC-2026-0620",
+    # Bundled SQLite via plsql-store 0.7.0, only with the optional
+    # `plsql-intelligence` feature. Needs a database file with a crafted `-wal`
+    # beside it. The engine opens one only when a cache directory is configured,
+    # and the server never sets one. Fixed by engine 0.8.0.
+    "RUSTSEC-2026-0459",
 ]
 
 [licenses]

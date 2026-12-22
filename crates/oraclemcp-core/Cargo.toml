@@ -1,6 +1,6 @@
 [package]
 name = "oraclemcp-core"
-version = "0.11.0"
+version = "0.11.1"
 description = "MCP protocol surface, Tool/ToolRegistry contract and capabilities for the oraclemcp server."
 edition.workspace = true
 license.workspace = true
@@ -14,13 +14,13 @@ default = []
 dashboard-bundle = ["dep:rust-embed"]
 
 [dependencies]
-oraclemcp-error = { path = "../oraclemcp-error", version = "0.11.0" }
-oraclemcp-config = { path = "../oraclemcp-config", version = "0.11.0" }
-oraclemcp-db = { path = "../oraclemcp-db", version = "0.11.0" }
-oraclemcp-guard = { path = "../oraclemcp-guard", version = "0.11.0" }
-oraclemcp-audit = { path = "../oraclemcp-audit", version = "0.11.0" }
-oraclemcp-auth = { path = "../oraclemcp-auth", version = "0.11.0" }
-oraclemcp-telemetry = { path = "../oraclemcp-telemetry", version = "0.11.0" }
+oraclemcp-error = { path = "../oraclemcp-error", version = "0.11.1" }
+oraclemcp-config = { path = "../oraclemcp-config", version = "0.11.1" }
+oraclemcp-db = { path = "../oraclemcp-db", version = "0.11.1" }
+oraclemcp-guard = { path = "../oraclemcp-guard", version = "0.11.1" }
+oraclemcp-audit = { path = "../oraclemcp-audit", version = "0.11.1" }
+oraclemcp-auth = { path = "../oraclemcp-auth", version = "0.11.1" }
+oraclemcp-telemetry = { path = "../oraclemcp-telemetry", version = "0.11.1" }
 # B2.1 doctor wallet-posture probe: the doctor statically probes wallet files and
 # infers "what the driver's wallet loader would do" via the pure, sans-I/O
 # `oraclemcp_driver_cx_protocol::tls::{wallet,sso}` parsers (parse_ewallet_pem/_p12,
@@ -31,8 +31,8 @@ oraclemcp-telemetry = { path = "../oraclemcp-telemetry", version = "0.11.0" }
 oraclemcp-driver-cx-protocol = { workspace = true }
 asupersync.workspace = true
 async-trait.workspace = true
-cap-fs-ext = "4.0.2"
-cap-std = "4.0.2"
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
 # `token_exec` and plugin subprocesses run in OS containment units: POSIX process
 # groups on Unix and Job Objects on Windows. Killing a unit closes
 # descendant-held pipes as well as reaping the direct child, so deadlines are
@@ -58,7 +58,7 @@ wait-timeout = "0.2"
 # the dependency graph transitively; this adds no new package.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 [dev-dependencies]
 async-trait.workspace = true

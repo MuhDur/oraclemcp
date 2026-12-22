@@ -4682,6 +4682,8 @@ pub fn oraclemcp_db::OracleCatalogResolverCache::is_empty(&self) -> bool
 pub fn oraclemcp_db::OracleCatalogResolverCache::len(&self) -> usize
 pub fn oraclemcp_db::OracleCatalogResolverCache::new() -> Self
 pub async fn oraclemcp_db::OracleCatalogResolverCache::preload(&self, &asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &[oraclemcp_guard::resolver::RawName], oraclemcp_guard::resolver::StatementScope) -> core::result::Result<oraclemcp_guard::resolver::ResolveCtx, oraclemcp_db::DbError>
+impl oraclemcp_db::OracleCatalogResolverCache
+pub fn oraclemcp_db::OracleCatalogResolverCache::on_conditions_name_visible_columns(&self, &str, &[oraclemcp_guard::resolver::ResolvedObject], &oraclemcp_guard::resolver::ResolveCtx) -> bool
 impl core::default::Default for oraclemcp_db::OracleCatalogResolverCache
 pub fn oraclemcp_db::OracleCatalogResolverCache::default() -> Self
 impl core::fmt::Debug for oraclemcp_db::OracleCatalogResolverCache
@@ -9615,6 +9617,7 @@ pub async fn oraclemcp_db::probe_privileges(&asupersync::cx::cx::Cx, &dyn oracle
 pub async fn oraclemcp_db::probe_write_posture(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, bool) -> oraclemcp_db::WritePosture
 pub async fn oraclemcp_db::read_catalog_resolve_context(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, oraclemcp_guard::resolver::CatalogGeneration, oraclemcp_guard::resolver::StatementScope) -> core::result::Result<oraclemcp_guard::resolver::ResolveCtx, oraclemcp_db::DbError>
 pub async fn oraclemcp_db::read_lob(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &str, &str, &str, &str, usize) -> core::result::Result<core::option::Option<oraclemcp_db::LobText>, oraclemcp_db::DbError>
+pub fn oraclemcp_db::read_lob_sql(&str, &str, &str, &str) -> core::result::Result<alloc::string::String, oraclemcp_db::DbError>
 pub async fn oraclemcp_db::read_query(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &[oraclemcp_db::OracleBind], oraclemcp_db::QueryCaps, usize, &oraclemcp_db::SerializeOptions) -> core::result::Result<oraclemcp_db::QueryResponse, oraclemcp_db::DbError>
 pub async fn oraclemcp_db::read_query_as_of(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &[oraclemcp_db::OracleBind], oraclemcp_db::QueryCaps, usize, &oraclemcp_db::SerializeOptions, &oraclemcp_db::AsOf) -> core::result::Result<oraclemcp_db::QueryResponse, oraclemcp_db::DbError>
 pub async fn oraclemcp_db::read_query_named(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &[(alloc::string::String, oraclemcp_db::OracleBind)], oraclemcp_db::QueryCaps, usize, &oraclemcp_db::SerializeOptions) -> core::result::Result<oraclemcp_db::QueryResponse, oraclemcp_db::DbError>
@@ -9628,6 +9631,7 @@ pub fn oraclemcp_db::resolve_wallet_choice(&std::path::Path, core::option::Optio
 pub async fn oraclemcp_db::resolved_relations_read_purity(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &[oraclemcp_guard::resolver::ResolvedObject]) -> core::result::Result<oraclemcp_guard::purity::Purity, oraclemcp_db::DbError>
 pub async fn oraclemcp_db::run_health(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &[oraclemcp_db::HealthSubcheck]) -> core::result::Result<alloc::vec::Vec<oraclemcp_db::Finding>, oraclemcp_db::DbError>
 pub async fn oraclemcp_db::sample_rows(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, &str, &str, usize) -> core::result::Result<alloc::vec::Vec<oraclemcp_db::OracleRow>, oraclemcp_db::DbError>
+pub fn oraclemcp_db::sample_rows_sql(&str, &str) -> core::result::Result<alloc::string::String, oraclemcp_db::DbError>
 pub async fn oraclemcp_db::search_objects(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, core::option::Option<&str>, core::option::Option<&str>, core::option::Option<&str>, oraclemcp_db::SearchDetailLevel, usize) -> core::result::Result<alloc::vec::Vec<oraclemcp_db::SearchObject>, oraclemcp_db::DbError>
 pub async fn oraclemcp_db::search_source(&asupersync::cx::cx::Cx, &dyn oraclemcp_db::OracleConnection, core::option::Option<&str>, &str, core::option::Option<&str>, core::option::Option<&str>, usize) -> core::result::Result<alloc::vec::Vec<oraclemcp_db::OracleRow>, oraclemcp_db::DbError>
 pub fn oraclemcp_db::select_connection_backend(&oraclemcp_db::OracleConnectOptions) -> oraclemcp_db::OracleBackend
