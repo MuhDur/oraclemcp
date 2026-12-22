@@ -172,14 +172,15 @@ fn install_broad_directory_dacl(path: &Path) {
     );
 }
 
+/// LocalService: neither the user nor an administrator, so never trusted.
 #[cfg(windows)]
-fn plant_system_owner(path: &Path) {
+fn plant_foreign_owner(path: &Path) {
     let status = std::process::Command::new("icacls.exe")
         .arg(path)
-        .args(["/setowner", "*S-1-5-18"])
+        .args(["/setowner", "*S-1-5-19"])
         .status()
         .expect("run icacls /setowner");
-    assert!(status.success(), "icacls must plant the SYSTEM owner");
+    assert!(status.success(), "icacls must plant the LocalService owner");
     let (owner_is_user, _) = windows_owner_and_dacl(path);
     assert!(!owner_is_user, "fixture owner must differ from TokenUser");
 }
@@ -239,26 +240,56 @@ fn worm_parent_foreign_owned_is_refused_shipping_invalid() {
     let root = tempfile::tempdir().expect("audit tempdir");
     let worm_parent = root.path().join("worm");
     std::fs::create_dir(&worm_parent).expect("pre-create WORM parent");
-    plant_system_owner(&worm_parent);
+    plant_foreign_owner(&worm_parent);
     // The plain directory path this replaced accepts the foreign-owned parent.
     std::fs::create_dir_all(&worm_parent).expect("create_dir_all accepts an existing parent");
     let audit = audit_startup_config(
         &root.path().join("primary/audit.jsonl"),
         Some(&worm_parent.join("audit.jsonl")),
     );
-    let (code, message) = start_audit(&audit).expect_err("a SYSTEM-owned WORM parent is refused");
+    let (code, message) = start_audit(&audit).expect_err("a foreign-owned WORM parent is refused");
     assert_eq!(code, "ORACLEMCP_AUDIT_SHIPPING_INVALID", "{message}");
+    assert!(message.contains("/setowner"), "{message}");
     assert!(
         !worm_parent.join("audit.jsonl").exists(),
         "no mirror file may open beneath it"
     );
     log_audit_parent_case(
         "worm_parent_foreign_owned_is_refused_shipping_invalid",
-        "worm_parent_system_owned",
+        "worm_parent_foreign_owned",
         "refused",
         "refused",
         Some(code),
     );
+}
+
+/// `[audit].path` or `worm_path` directly in a folder that others use.
+#[cfg(windows)]
+#[test]
+fn startup_audit_parent_shared_with_others_is_refused_and_left_alone() {
+    let root = tempfile::tempdir().expect("audit tempdir");
+    let shared = root.path().join("shared");
+    std::fs::create_dir(&shared).expect("pre-create shared folder");
+    std::fs::write(shared.join("their-file.txt"), b"theirs").expect("their file");
+    let before = windows_owner_and_dacl(&shared);
+    let in_shared = shared.join("audit.jsonl");
+    for (audit, expected) in [
+        (
+            audit_startup_config(&in_shared, None),
+            "ORACLEMCP_AUDIT_PATH_INVALID",
+        ),
+        (
+            audit_startup_config(&root.path().join("primary/audit.jsonl"), Some(&in_shared)),
+            "ORACLEMCP_AUDIT_SHIPPING_INVALID",
+        ),
+    ] {
+        let (code, message) = start_audit(&audit).expect_err("a shared folder is refused");
+        assert_eq!(code, expected, "{message}");
+        assert!(message.contains("dedicated folder"), "{message}");
+        assert!(!message.contains("icacls"), "{message}");
+        assert_eq!(windows_owner_and_dacl(&shared), before);
+        assert!(!in_shared.exists(), "no audit file may open in it");
+    }
 }
 
 #[cfg(windows)]
@@ -306,18 +337,19 @@ fn startup_audit_parent_foreign_owned_is_refused() {
     let root = tempfile::tempdir().expect("audit tempdir");
     let parent = root.path().join("foreign");
     std::fs::create_dir(&parent).expect("pre-create audit parent");
-    plant_system_owner(&parent);
+    plant_foreign_owner(&parent);
     std::fs::create_dir_all(&parent).expect("create_dir_all accepts an existing parent");
     let audit = audit_startup_config(&parent.join("audit.jsonl"), None);
-    let (code, message) = start_audit(&audit).expect_err("a SYSTEM-owned audit parent is refused");
+    let (code, message) = start_audit(&audit).expect_err("a foreign-owned audit parent is refused");
     assert_eq!(code, "ORACLEMCP_AUDIT_PATH_INVALID", "{message}");
+    assert!(message.contains("/setowner"), "{message}");
     assert!(
         !parent.join("audit.jsonl").exists(),
         "no audit file may open beneath it"
     );
     log_audit_parent_case(
         "startup_audit_parent_foreign_owned_is_refused",
-        "audit_parent_system_owned",
+        "audit_parent_foreign_owned",
         "refused",
         "refused",
         Some(code),
