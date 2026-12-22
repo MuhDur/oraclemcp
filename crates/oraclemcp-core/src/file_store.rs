@@ -5,7 +5,9 @@
 //! callers can build durable config, metrics, proposal, and idempotency stores
 //! without inventing their own path handling.
 
-use std::fs::{self, File, OpenOptions, TryLockError};
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
+use std::fs::{self, File, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,15 +18,10 @@ use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+#[cfg(windows)]
+use oraclemcp_audit::WindowsPrivateOpenMode;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-// The Windows `custom_flags` lives on a different trait of the same name, so the
-// no-follow opens below need it in scope too (bead oraclemcp-7oaa). No CI job
-// compiles this crate for Windows -- the target is built only at release-tag
-// time -- so a missing import here would surface as a broken release, not a red
-// PR.
-#[cfg(windows)]
-use std::os::windows::fs::OpenOptionsExt;
 
 const APP_STATE_DIR: &str = "oraclemcp";
 const SERVICE_LOCK_FILE: &str = ".service.lock";
@@ -250,7 +247,14 @@ impl FileStore {
         write_metadata: impl FnOnce(&mut File, &str) -> std::io::Result<()>,
     ) -> Result<ServiceOwner> {
         let path = self.root.join(SERVICE_LOCK_FILE);
-        let mut file = open_private_lock_file(&path).map_err(|e| private_open_error(&path, &e))?;
+        let (mut file, _) = open_private_read_write_file(&path).map_err(|e| {
+            // Another process has the lock file open and would not let go of it.
+            #[cfg(windows)]
+            if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+                return FileStoreError::Locked;
+            }
+            private_open_error(&path, &e)
+        })?;
         // Authenticate the sidecar before anything touches it: the descriptor is
         // truncated below, so a linked or special-file sidecar must be refused
         // while that is still harmless.
@@ -273,6 +277,8 @@ impl FileStore {
         // exclusive lock immediately on every failure path; the sidecar may remain
         // partial, but it is never interpreted as ownership by a future process.
         let initialization = (|| -> Result<()> {
+            #[cfg(windows)]
+            harden_existing_contents(&self.root)?;
             file.set_len(0)
                 .and_then(|()| file.seek(SeekFrom::Start(0)).map(|_| ()))
                 .and_then(|()| write_metadata(&mut file, owner))
@@ -378,27 +384,14 @@ impl FileStore {
         let _guard = owner.inner.mutation_gate.lock();
         let dir = self.collection_dir(collection)?;
         let path = self.path_for(collection, id, "jsonl")?;
-        if !path.exists() {
-            let file =
-                create_new_private_file(&path).map_err(|e| FileStoreError::Io(e.to_string()))?;
+        let (mut file, created) =
+            open_private_read_write_file(&path).map_err(|e| private_open_error(&path, &e))?;
+        authenticate_private_file(&file, &path)?;
+        if created {
             file.sync_all()
                 .map_err(|e| FileStoreError::Io(e.to_string()))?;
             fsync_dir(&dir)?;
         }
-
-        // No-follow, then authenticate the descriptor: tail repair shortens this
-        // file with `set_len`, so a followed link would shorten a file of the
-        // attacker's choosing (bead oraclemcp-em39).
-        let mut options = OpenOptions::new();
-        options.read(true).write(true);
-        #[cfg(unix)]
-        options.custom_flags(libc::O_NOFOLLOW);
-        #[cfg(windows)]
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        let mut file = options
-            .open(&path)
-            .map_err(|e| private_open_error(&path, &e))?;
-        authenticate_private_file(&file, &path)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .map_err(|e| FileStoreError::Io(e.to_string()))?;
@@ -437,8 +430,7 @@ impl FileStore {
         let _guard = owner.inner.mutation_gate.lock();
         let dir = self.collection_dir(collection)?;
         let path = self.path_for(collection, id, "jsonl")?;
-        let created = !path.exists();
-        let mut file =
+        let (mut file, created) =
             open_append_private_file(&path).map_err(|e| private_open_error(&path, &e))?;
         // Authenticate before the first write: a linked or special-file target
         // must be refused while refusing is still harmless.
@@ -586,6 +578,33 @@ fn rebuild_jsonl_index(bytes: &[u8]) -> JsonlIndex {
     JsonlIndex { records }
 }
 
+#[cfg(windows)]
+fn ensure_private_dir(path: &Path) -> Result<()> {
+    // The audit producer pins the directory walk and authenticates existing
+    // owners. Only a directory it actually creates may have its owner set.
+    oraclemcp_audit::create_windows_private_audit_directory(path).map_err(|error| {
+        let reason = match error {
+            oraclemcp_audit::AuditError::Io(reason) => reason,
+            other => other.to_string(),
+        };
+        FileStoreError::UnsafePath(format!("{}: {reason}", path.display()))
+    })
+}
+
+/// Make what older versions left in the state directory private. Only the lock
+/// holder does this, before it reads any of it.
+#[cfg(windows)]
+fn harden_existing_contents(root: &Path) -> Result<()> {
+    oraclemcp_audit::harden_windows_private_contents(root).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            FileStoreError::UnsafePath(error.to_string())
+        } else {
+            FileStoreError::Io(format!("cannot make the state files private: {error}"))
+        }
+    })
+}
+
+#[cfg(not(windows))]
 fn ensure_private_dir(path: &Path) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -616,11 +635,17 @@ fn harden_private_dir(path: &Path, meta: fs::Metadata) -> Result<()> {
     fs::set_permissions(path, permissions).map_err(|e| FileStoreError::Io(e.to_string()))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn harden_private_dir(_path: &Path, _meta: fs::Metadata) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn create_new_private_file(path: &Path) -> std::io::Result<File> {
+    oraclemcp_audit::create_new_windows_private_file(path).map_err(std::io::Error::other)
+}
+
+#[cfg(not(windows))]
 fn create_new_private_file(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     // `create_new` is `O_EXCL`: it refuses to open an existing path at all,
@@ -632,23 +657,6 @@ fn create_new_private_file(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-/// Open the reparse point itself instead of walking through it — the Windows
-/// stand-in for `O_NOFOLLOW` (bead oraclemcp-7oaa).
-///
-/// Deliberately a literal rather than a `windows-sys` import, which is where
-/// this departs from the `libc::O_NOFOLLOW` precedent, and the reason is not
-/// laziness: `O_NOFOLLOW` genuinely differs per Unix (`0x20000` on Linux,
-/// `0x100` on macOS/BSD), so hardcoding it there really is fragile. The Win32
-/// file flags are one frozen ABI, identical on every Windows target and
-/// architecture, and `windows-sys` is already carried at two versions in the
-/// lock — a third copy for two integers is a worse trade than a documented
-/// constant. std's `OpenOptionsExt`/`MetadataExt` remain the platform-specific
-/// safe API doing the actual work.
-///
-/// <https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-createfilew>
-#[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-
 /// Set on a file whose contents are a reparse point (symlink, junction, mount
 /// point), i.e. exactly what must never be accepted as a service-owned file.
 ///
@@ -656,38 +664,40 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
-/// Open the service-lock sidecar without ever following a link (bead
-/// oraclemcp-siry).
-///
-/// `O_NOFOLLOW` refuses a symlinked sidecar **in the open itself**. That
-/// atomicity is the point: an inspect-then-open would leave a window for a
-/// same-UID actor to swap the path between the check and the open, and the
-/// caller truncates this descriptor — so following a link would turn lock
-/// acquisition into an arbitrary truncate of any file this UID can write.
-///
-/// `custom_flags` is a safe API, so `#![forbid(unsafe_code)]` still holds.
-///
-/// Windows (bead oraclemcp-7oaa) has no `O_NOFOLLOW`, but
-/// `FILE_FLAG_OPEN_REPARSE_POINT` is the analogue that matters here: it makes
-/// the open return a handle to the *reparse point itself* instead of walking
-/// through it. That is what keeps the refusal honest — without the flag the
-/// open silently follows the link, [`authenticate_private_file`] would then stat
-/// the **victim** (which looks like a perfectly ordinary lone regular file), and
-/// the caller would truncate it. Opening the link rather than its target is what
-/// makes the reparse-point check below able to see anything at all.
-fn open_private_lock_file(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
+#[cfg(windows)]
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// Open a no-follow, non-truncating handle for lock metadata or tail repair.
+#[cfg(windows)]
+fn open_private_read_write_file(path: &Path) -> std::io::Result<(File, bool)> {
+    WindowsPrivateOpenMode::ReadWrite.open(path)
+}
+
+#[cfg(not(windows))]
+fn open_private_read_write_file(path: &Path) -> std::io::Result<(File, bool)> {
+    open_or_create_private_file(path, OpenOptions::new().read(true).write(true))
+}
+
+#[cfg(not(windows))]
+fn open_or_create_private_file(
+    path: &Path,
+    options: &mut OpenOptions,
+) -> std::io::Result<(File, bool)> {
     #[cfg(unix)]
-    {
-        options.mode(0o600);
-        options.custom_flags(libc::O_NOFOLLOW);
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    match options.open(path) {
+        Ok(file) => return Ok((file, false)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
-    #[cfg(windows)]
-    {
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    match options.create_new(true).open(path) {
+        Ok(file) => Ok((file, true)),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => options
+            .create_new(false)
+            .open(path)
+            .map(|file| (file, false)),
+        Err(error) => Err(error),
     }
-    options.open(path)
 }
 
 /// Refuse a service-owned file that is not a lone regular file (beads
@@ -768,6 +778,10 @@ fn authenticate_private_file(file: &File, path: &Path) -> Result<()> {
 /// path-safety refusal, not an ordinary I/O fault — surfacing it as `Io` would
 /// bury an attack signal in transient-error noise.
 fn private_open_error(path: &Path, error: &std::io::Error) -> FileStoreError {
+    #[cfg(windows)]
+    if error.kind() == std::io::ErrorKind::InvalidData {
+        return FileStoreError::UnsafePath(format!("{}: {error}", path.display()));
+    }
     #[cfg(unix)]
     if error.raw_os_error() == Some(libc::ELOOP) {
         return FileStoreError::UnsafePath(format!(
@@ -810,32 +824,14 @@ fn write_service_lock_metadata(file: &mut File, owner: &str) -> std::io::Result<
 /// Same class as the lock sidecar: the caller appends to this descriptor, so a
 /// followed link would append service records — including audit chain records —
 /// into a file of the attacker's choosing.
-fn open_append_private_file(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    // Request read access alongside append. The caller never reads bytes, but
-    // [`authenticate_private_file`] inspects this very handle before the first
-    // write — and on Windows that inspection is exactly the `windows_by_handle`
-    // path: `number_of_links()` reads `FileStandardInfo` via
-    // `GetFileInformationByHandleEx`, which needs `FILE_READ_ATTRIBUTES`.
-    // Append-only maps to `FILE_GENERIC_WRITE & !FILE_WRITE_DATA` (no
-    // read-attributes right), so the metadata call fails `ERROR_ACCESS_DENIED`
-    // (os error 5) and every durable append in this store — the write-intent
-    // log, metrics, source history — fails on Windows. `GENERIC_READ` carries
-    // `FILE_READ_ATTRIBUTES`, restoring the inspection. On Unix `nlink()` comes
-    // from `fstat` on the fd regardless of access mode, so this only widens
-    // `O_WRONLY|O_APPEND` to `O_RDWR|O_APPEND` for a handle the caller writes
-    // to and never reads — behavior-identical.
-    options.read(true).append(true).create(true);
-    #[cfg(unix)]
-    {
-        options.mode(0o600);
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    options.open(path)
+#[cfg(windows)]
+fn open_append_private_file(path: &Path) -> std::io::Result<(File, bool)> {
+    WindowsPrivateOpenMode::Append.open(path)
+}
+
+#[cfg(not(windows))]
+fn open_append_private_file(path: &Path) -> std::io::Result<(File, bool)> {
+    open_or_create_private_file(path, OpenOptions::new().read(true).append(true))
 }
 
 /// Flush a directory's entries to disk so a freshly created/renamed child is
@@ -938,6 +934,518 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/file-store-tests")
             .join(format!("{name}-{}-{stamp}", std::process::id()))
+    }
+
+    #[cfg(windows)]
+    fn assert_private_store_path(path: &Path, directory: bool) {
+        assert_eq!(
+            windows_owner(path),
+            windows_permissions::utilities::current_process_sid()
+                .unwrap()
+                .to_string(),
+            "owner of {path:?}"
+        );
+        assert_private_windows_dacl(path, directory);
+    }
+
+    #[cfg(windows)]
+    fn windows_owner(path: &Path) -> String {
+        use windows_permissions::constants::{SeObjectType, SecurityInformation};
+
+        windows_permissions::wrappers::GetNamedSecurityInfo(
+            path.as_os_str(),
+            SeObjectType::SE_FILE_OBJECT,
+            SecurityInformation::Owner,
+        )
+        .unwrap()
+        .owner()
+        .expect("owner")
+        .to_string()
+    }
+
+    #[cfg(windows)]
+    fn assert_private_windows_dacl(path: &Path, directory: bool) {
+        use windows_permissions::constants::{
+            AccessRights, AceFlags, AceType, SeObjectType, SecurityInformation,
+        };
+        use windows_permissions::wrappers::{
+            ConvertSecurityDescriptorToStringSecurityDescriptor, GetNamedSecurityInfo,
+        };
+
+        let current = windows_permissions::utilities::current_process_sid().unwrap();
+        let descriptor = GetNamedSecurityInfo(
+            path.as_os_str(),
+            SeObjectType::SE_FILE_OBJECT,
+            SecurityInformation::Dacl,
+        )
+        .unwrap();
+        let dacl = descriptor.dacl().expect("non-null DACL");
+        assert_eq!(dacl.len(), 1, "DACL of {path:?}");
+        let ace = dacl.get_ace(0).expect("owner ACE");
+        assert_eq!(ace.sid(), Some(&*current));
+        assert_eq!(ace.mask(), AccessRights::FileAllAccess);
+        assert_eq!(ace.ace_type(), AceType::ACCESS_ALLOWED_ACE_TYPE);
+        let flags = if directory {
+            AceFlags::ContainerInherit | AceFlags::ObjectInherit
+        } else {
+            AceFlags::empty()
+        };
+        assert_eq!(ace.flags(), flags, "ACE flags of {path:?}");
+        let rendered = ConvertSecurityDescriptorToStringSecurityDescriptor(
+            &descriptor,
+            SecurityInformation::Dacl,
+        )
+        .unwrap();
+        let sddl = rendered.to_string_lossy();
+        let (control, _) = sddl.strip_prefix("D:").unwrap().split_once('(').unwrap();
+        assert!(control.contains('P'), "unprotected DACL at {path:?}");
+    }
+
+    #[cfg(unix)]
+    fn assert_private_store_path(path: &Path, directory: bool) {
+        let permissions = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            permissions,
+            if directory { 0o700 } else { 0o600 },
+            "{path:?}"
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn durable_store_paths_are_private_after_creation_replacement_and_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        let store = FileStore::open(&root).unwrap();
+        let owner = store.acquire_service_owner("test").unwrap();
+        let id = StoreId::from_safe_segment("entry").unwrap();
+        let log_id = StoreId::from_safe_segment("log").unwrap();
+        let root_file = store
+            .write_root_atomic(&owner, &id, "json", b"root")
+            .unwrap();
+        let object = store
+            .write_atomic(&owner, "objects", &id, "json", b"first")
+            .unwrap();
+        store
+            .write_atomic(&owner, "objects", &id, "json", b"second")
+            .unwrap();
+        let log = store
+            .append_jsonl(&owner, "objects", &log_id, b"1")
+            .unwrap();
+        store.recover_jsonl(&owner, "objects", &id).unwrap();
+        drop(owner);
+        let reopened = FileStore::open(&root).unwrap();
+        let owner = reopened.acquire_service_owner("reopened").unwrap();
+        reopened
+            .append_jsonl(&owner, "objects", &log_id, b"2")
+            .unwrap();
+        assert_eq!(fs::read(&object).unwrap(), b"second");
+        assert_eq!(fs::read(&log).unwrap(), b"1\n2\n");
+        assert_private_store_path(&root, true);
+        assert_private_store_path(&root.join("objects"), true);
+        for path in [
+            root_file,
+            object,
+            log,
+            root.join(SERVICE_LOCK_FILE),
+            root.join("objects/entry.jsonl"),
+        ] {
+            assert_private_store_path(&path, false);
+        }
+    }
+
+    #[cfg(windows)]
+    const ADMINISTRATORS: &str = "S-1-5-32-544";
+    #[cfg(windows)]
+    const SYSTEM: &str = "S-1-5-18";
+    /// Stands for any account that is neither the user nor an administrator.
+    #[cfg(windows)]
+    const LOCAL_SERVICE: &str = "S-1-5-19";
+    #[cfg(windows)]
+    const EVERYONE_FULL: &str = "D:(A;OICI;FA;;;WD)";
+
+    /// A state directory written by plain file calls: one collection, one log.
+    #[cfg(windows)]
+    fn plant_windows_state(root: &Path, owner: &str, sddl: &str) -> PathBuf {
+        fs::create_dir_all(root.join("objects")).unwrap();
+        let log = root.join("objects/log.jsonl");
+        fs::write(&log, b"1\n").unwrap();
+        fs::write(root.join(SERVICE_LOCK_FILE), b"").unwrap();
+        // The owner first: the inherited access list still allows the rest.
+        icacls(root, &["/setowner", &format!("*{owner}"), "/T"]);
+        set_windows_dacl(root, sddl);
+        log
+    }
+
+    #[cfg(windows)]
+    fn set_windows_dacl(path: &Path, sddl: &str) {
+        use windows_permissions::constants::{SeObjectType, SecurityInformation};
+        use windows_permissions::{LocalBox, SecurityDescriptor};
+
+        let descriptor: LocalBox<SecurityDescriptor> = sddl.parse().unwrap();
+        windows_permissions::wrappers::SetNamedSecurityInfo(
+            path.as_os_str(),
+            SeObjectType::SE_FILE_OBJECT,
+            SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+            None,
+            None,
+            descriptor.dacl(),
+            None,
+        )
+        .unwrap();
+    }
+
+    #[cfg(windows)]
+    fn assert_windows_state_opens_private(root: &Path, log: &Path) {
+        let store = FileStore::open(root).expect("existing state opens");
+        let owner = store.acquire_service_owner("test").expect("service lock");
+        let id = StoreId::from_safe_segment("log").unwrap();
+        store.append_jsonl(&owner, "objects", &id, b"2").unwrap();
+        assert_eq!(fs::read(log).unwrap(), b"1\n2\n");
+        assert_private_windows_dacl(root, true);
+        assert_private_windows_dacl(&root.join("objects"), true);
+        assert_private_windows_dacl(&root.join(SERVICE_LOCK_FILE), false);
+        assert_private_windows_dacl(log, false);
+        // Whoever owns the old state, what this process creates is the user's.
+        let new = StoreId::from_safe_segment("new").unwrap();
+        let created = store
+            .write_atomic(&owner, "objects", &new, "json", b"{}")
+            .unwrap();
+        assert_private_store_path(&created, false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_existing_broad_state_of_a_trusted_owner_is_tightened() {
+        let user = windows_permissions::utilities::current_process_sid()
+            .unwrap()
+            .to_string();
+        for owner in [user.as_str(), ADMINISTRATORS, SYSTEM] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("state");
+            let log = plant_windows_state(&root, owner, EVERYONE_FULL);
+            assert_windows_state_opens_private(&root, &log);
+            assert_eq!(windows_owner(&root), owner, "an owner is never taken over");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_unusable_state_is_refused_and_the_printed_commands_repair_it() {
+        let user = windows_permissions::utilities::current_process_sid()
+            .unwrap()
+            .to_string();
+        let foreign_only = format!("D:P(A;OICI;FA;;;{LOCAL_SERVICE})");
+        let read_only = format!("D:P(A;OICI;FRFX;;;{user})(A;OICI;FA;;;SY)");
+        for (owner, sddl, reason) in [
+            (LOCAL_SERVICE, EVERYONE_FULL, "is not owned by"),
+            (LOCAL_SERVICE, foreign_only.as_str(), "access list"),
+            (SYSTEM, read_only.as_str(), "access list"),
+            (
+                ADMINISTRATORS,
+                "D:P(A;OICI;FA;;;S-1-5-21-1-2-3-1001)",
+                "an account that Windows cannot find",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("state dir");
+            let log = plant_windows_state(&root, owner, sddl);
+            let error = FileStore::open(&root).err().expect("must be refused");
+            assert!(matches!(error, FileStoreError::UnsafePath(_)), "{error:?}");
+            let message = error.to_string();
+            assert!(message.contains(reason), "{message}");
+            assert!(message.contains(&root.display().to_string()), "{message}");
+
+            run_printed_commands(&message);
+            assert_windows_state_opens_private(&root, &log);
+        }
+    }
+
+    /// Files that this version wrote have an access list of their own, so the
+    /// grant on the state directory does not reach them.
+    #[cfg(windows)]
+    #[test]
+    fn windows_printed_commands_repair_entries_with_their_own_access_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        let log = plant_windows_state(&root, LOCAL_SERVICE, EVERYONE_FULL);
+        let private = format!("D:P(A;OICI;FA;;;{LOCAL_SERVICE})");
+        for path in [&log, &root.join("objects"), &root] {
+            set_windows_dacl(path, &private);
+        }
+        let mut refusals = Vec::new();
+        while let Err(error) =
+            FileStore::open(&root).and_then(|store| store.acquire_service_owner("test"))
+        {
+            refusals.push(error.to_string());
+            assert!(refusals.len() < 4, "{refusals:#?}");
+            run_printed_commands(refusals.last().unwrap());
+        }
+        println!("{refusals:#?}");
+        assert_windows_state_opens_private(&root, &log);
+    }
+
+    #[cfg(windows)]
+    fn icacls(path: &Path, args: &[&str]) {
+        let status = Command::new("icacls.exe")
+            .arg(path)
+            .args(args)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls {path:?} {args:?}");
+    }
+
+    #[cfg(windows)]
+    fn windows_dacl(path: &Path) -> String {
+        use windows_permissions::constants::{SeObjectType, SecurityInformation};
+        use windows_permissions::wrappers::{
+            ConvertSecurityDescriptorToStringSecurityDescriptor, GetNamedSecurityInfo,
+        };
+
+        let descriptor = GetNamedSecurityInfo(
+            path.as_os_str(),
+            SeObjectType::SE_FILE_OBJECT,
+            SecurityInformation::Dacl,
+        )
+        .unwrap();
+        ConvertSecurityDescriptorToStringSecurityDescriptor(&descriptor, SecurityInformation::Dacl)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_existing_files_below_the_state_directory_are_made_private() {
+        let user = windows_permissions::utilities::current_process_sid()
+            .unwrap()
+            .to_string();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        plant_windows_state(&root, &user, EVERYONE_FULL);
+        // Everyone's access: inherited here ...
+        let inherited = root.join("clients.json");
+        fs::write(&inherited, b"{}").unwrap();
+        assert!(windows_dacl(&inherited).contains(";;;WD)"));
+        // ... and here an entry of the file's own, which the parent cannot remove.
+        let explicit = root.join("objects/deep/proposal.json");
+        fs::create_dir(explicit.parent().unwrap()).unwrap();
+        fs::write(&explicit, b"{}").unwrap();
+        icacls(&explicit, &["/inheritance:r", "/grant", "*S-1-1-0:F"]);
+        // A link is left alone, and so is what it points to.
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("theirs"), b"").unwrap();
+        let before = [
+            windows_dacl(&outside),
+            windows_dacl(&outside.join("theirs")),
+        ];
+        plant_junction(&root.join("objects").join("link"), &outside);
+
+        let store = FileStore::open(&root).unwrap();
+        drop(store.acquire_service_owner("test").expect("start"));
+        for (path, directory) in [
+            (inherited.as_path(), false),
+            (explicit.as_path(), false),
+            (explicit.parent().unwrap(), true),
+        ] {
+            assert_private_windows_dacl(path, directory);
+        }
+        assert_eq!(
+            [
+                windows_dacl(&outside),
+                windows_dacl(&outside.join("theirs"))
+            ],
+            before
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_large_private_state_does_not_slow_a_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FileStore::open(tmp.path().join("state")).unwrap();
+        let objects = store.root().join("objects");
+        ensure_private_dir(&objects).unwrap();
+        for index in 0..2_000 {
+            fs::write(objects.join(format!("{index}.json")), b"{}").unwrap();
+        }
+        let started = Instant::now();
+        drop(store.acquire_service_owner("test").unwrap());
+        let elapsed = started.elapsed();
+        assert!(
+            windows_dacl(&objects.join("0.json")).contains("ID"),
+            "an inherited private list is left as it is"
+        );
+        assert!(elapsed < Duration::from_secs(5), "2000 files: {elapsed:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_state_private_to_another_account_is_refused_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        // What a SYSTEM service leaves when Administrators own the directory.
+        plant_windows_state(&root, ADMINISTRATORS, "D:P(A;OICI;FA;;;SY)");
+        let before = windows_dacl(&root);
+        let message = FileStore::open(&root).err().expect("refused").to_string();
+        assert!(message.contains("is private to"), "{message}");
+        assert!(message.contains(SYSTEM), "{message}");
+        assert!(!message.contains("icacls"), "{message}");
+        assert_eq!(windows_dacl(&root), before, "the service keeps its access");
+    }
+
+    #[cfg(windows)]
+    fn plant_junction(junction: &Path, target: &Path) {
+        let output = Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(junction)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "mklink {junction:?}: {output:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_printed_commands_do_not_reach_through_a_planted_junction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        plant_windows_state(&root, LOCAL_SERVICE, EVERYONE_FULL);
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("theirs"), b"").unwrap();
+        icacls(&outside, &["/setowner", &format!("*{LOCAL_SERVICE}"), "/T"]);
+        plant_junction(&root.join("objects").join("link"), &outside);
+        let state = |path: &Path| (windows_owner(path), windows_dacl(path));
+        let before = [state(&outside), state(&outside.join("theirs"))];
+
+        let message = FileStore::open(&root).err().expect("refused").to_string();
+        run_printed_commands(&message);
+        assert_eq!(windows_owner(&root), ADMINISTRATORS, "the commands ran");
+        assert_eq!([state(&outside), state(&outside.join("theirs"))], before);
+    }
+
+    #[cfg(windows)]
+    fn run_printed_commands(message: &str) {
+        use std::os::windows::process::CommandExt as _;
+
+        let commands: Vec<&str> = message.split('`').skip(1).step_by(2).collect();
+        assert!(commands.len() >= 2, "{message}");
+        for command in commands {
+            let mut child = Command::new("cmd.exe")
+                .raw_arg(format!("/S /C \"{command}\""))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // takeown asks before it enters a directory that it cannot list. A
+            // command that asks nothing may be gone before it reads this.
+            let _ = child.stdin.take().unwrap().write_all(b"Y\r\n");
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{command}\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lock_left_by_an_interrupted_start_is_used() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FileStore::open(tmp.path().join("state")).unwrap();
+        // A crash between creating the file and making it private.
+        let lock = store.root().join(SERVICE_LOCK_FILE);
+        fs::write(&lock, b"").unwrap();
+        drop(store.acquire_service_owner("next-start").expect("usable"));
+        assert_private_windows_dacl(&lock, false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sharing_violation_is_locked_for_the_lock_and_io_for_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FileStore::open(tmp.path().join("state")).unwrap();
+        let lock = store.root().join(SERVICE_LOCK_FILE);
+        // Not private yet, so it can only be tightened while nobody holds it.
+        fs::write(&lock, b"").unwrap();
+        let holder = File::open(&lock).unwrap();
+        let error = store.acquire_service_owner("second").err().expect("held");
+        assert!(matches!(error, FileStoreError::Locked), "{error:?}");
+        drop(holder);
+
+        let owner = store.acquire_service_owner("first").unwrap();
+        let id = StoreId::from_safe_segment("log").unwrap();
+        let log = store.append_jsonl(&owner, "objects", &id, b"1").unwrap();
+        fs::remove_file(&log).unwrap();
+        fs::write(&log, b"1\n").unwrap();
+        let holder = File::open(&log).unwrap();
+        let error = store
+            .append_jsonl(&owner, "objects", &id, b"2")
+            .expect_err("held");
+        assert!(
+            matches!(&error, FileStoreError::Io(text) if text.contains("os error 32")),
+            "{error:?}"
+        );
+        drop(holder);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_state_behind_a_junction_is_refused_with_path_and_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let junction = tmp.path().join("junction");
+        plant_junction(&junction, &target);
+        let state = junction.join("state");
+        let message = FileStore::open(&state).err().expect("refused").to_string();
+        for part in [
+            state.display().to_string(),
+            format!("refusing the directory {}:", junction.display()),
+            "junction".to_owned(),
+            "XDG_STATE_HOME".to_owned(),
+        ] {
+            assert!(message.contains(&part), "missing {part} in {message}");
+        }
+        assert!(!target.join("state").exists(), "nothing was created");
+    }
+
+    #[test]
+    fn concurrent_first_starts_get_the_lock_or_report_it_held() {
+        const STARTS: usize = 8;
+        for round in 0..20 {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("new/state");
+            let barrier = std::sync::Barrier::new(STARTS);
+            let outcomes: Vec<_> = thread::scope(|scope| {
+                let starts: Vec<_> = (0..STARTS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            FileStore::open(&root)?.acquire_service_owner("start")
+                        })
+                    })
+                    .collect();
+                starts.into_iter().map(|s| s.join().unwrap()).collect()
+            });
+            for error in outcomes.iter().filter_map(|outcome| outcome.as_ref().err()) {
+                assert!(
+                    matches!(error, FileStoreError::Locked),
+                    "round {round}: {error:?}"
+                );
+            }
+            assert_eq!(
+                outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
+                1,
+                "round {round}: exactly one start owns the store"
+            );
+        }
     }
 
     #[test]
@@ -1363,7 +1871,10 @@ mod tests {
         let id = StoreId::from_safe_segment("metrics").expect("id");
         let path = store.path_for("metrics", &id, "jsonl").expect("path");
         ensure_private_dir(path.parent().expect("parent")).expect("metrics dir");
-        fs::write(&path, b"{\"seq\":1}\n{\"seq\":2}").expect("write torn jsonl fixture");
+        create_new_private_file(&path)
+            .expect("create private log")
+            .write_all(b"{\"seq\":1}\n{\"seq\":2}")
+            .expect("write torn jsonl fixture");
 
         let recovered = store
             .recover_jsonl(&lock, "metrics", &id)
@@ -1419,7 +1930,8 @@ mod tests {
             .expect("collection dir");
         let path = dir.join("record.jsonl");
 
-        let file = open_append_private_file(&path).expect("open append handle");
+        let (file, created) = open_append_private_file(&path).expect("open append handle");
+        assert!(created);
         // The inspection `append_jsonl` performs before its first write must
         // succeed on this handle — this is precisely `metadata()` +
         // `number_of_links()` that ERROR_ACCESS_DENIED on a read-attributes-less
@@ -1758,6 +2270,34 @@ mod tests {
             fs::read(&victim).expect("victim readable"),
             VICTIM_BYTES,
             "a shared inode must never receive service records"
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn jsonl_recovery_refuses_a_hard_linked_target_without_shortening_it() {
+        let store = FileStore::open(test_root("jsonl-recover-hardlink")).expect("store");
+        let lock = store.acquire_service_owner("test").expect("lock");
+        let id = StoreId::from_safe_segment("metrics").expect("id");
+        let path = store.path_for("metrics", &id, "jsonl").expect("path");
+        ensure_private_dir(path.parent().expect("parent")).expect("metrics dir");
+        let victim = store.root().join("victim.txt");
+        // The torn tail makes an unchecked recovery shorten the victim.
+        fs::write(&victim, b"{\"seq\":1}\n{\"seq\":2}").expect("plant victim");
+        let before = fs::read(&victim).expect("victim readable");
+        fs::hard_link(&victim, &path).expect("plant hard-linked jsonl");
+
+        let error = store
+            .recover_jsonl(&lock, "metrics", &id)
+            .expect_err("a hard-linked recovery target must be refused");
+        assert!(
+            matches!(error, FileStoreError::UnsafePath(_)),
+            "a hard-linked recovery target is a path-safety refusal: {error:?}"
+        );
+        assert_eq!(
+            fs::read(&victim).expect("victim readable"),
+            before,
+            "tail repair must never shorten a shared inode"
         );
     }
 
