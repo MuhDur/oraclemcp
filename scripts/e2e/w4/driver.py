@@ -2795,7 +2795,6 @@ def run_steps(client, case, row, binary, audit_path, env, connection, lane=None)
     captures, observed = {}, []
     audit_scope_start = len(audit_records(audit_path))
     for index, step in enumerate(case["steps"]):
-        impact.before_step(case, index, connection)
         if "external_scn_capture" in step:
             name = step["external_scn_capture"]
             require(isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,31}", name),
@@ -3630,10 +3629,11 @@ def run_case(client, case, transport, lane, capabilities, connection, barriers,
             served = level["db_evidence"]
             before_preview = served_roundtrips(connection, served)
         impact_before = impact.observe(case, connection) if supported else None
-        captures = (run_steps(client, case, row, binary, audit_path, env, connection, lane)
-                    if "steps" in case else {})
-        if supported and case["case_id"].startswith("w4_impact_token_"):
-            impact.between_preview_and_apply(sys.modules[__name__], connection, case, row)
+        with impact.same_ddl_second(case, connection):
+            captures = (run_steps(client, case, row, binary, audit_path, env, connection, lane)
+                        if "steps" in case else {})
+            if supported and case["case_id"].startswith("w4_impact_token_"):
+                impact.between_preview_and_apply(sys.modules[__name__], connection, case, row)
         if check_roundtrips:
             preview_records = audit_records(audit_path)[before:]
             require(len(preview_records) == 1 and preview_records[0]["subject"] == level["subject"]
@@ -4991,6 +4991,7 @@ def _run_lane(args, output):
     require(config.get("schema_version") == 1 and args.lane in config.get("lanes", {}),
             "capability matrix has no declared lane")
     capabilities, connection, password = probe_capabilities(args.lane, settings, config)
+    impact.release_clock(connection)
     base = ROOT / "target/e2e/w4" / args.lane
     base.mkdir(parents=True, exist_ok=True)
     run_id = "w4-" + secrets.token_hex(8)
