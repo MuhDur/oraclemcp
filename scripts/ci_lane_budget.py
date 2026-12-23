@@ -42,7 +42,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # A fuzz shard may sit on a runner this long. The point of sharding is that the
 # lane's wall clock is one shard, not the sum, so this is the lane budget too.
-DEFAULT_SHARD_CEILING_MINUTES = 20
+# 30: a cold build alone takes 15 minutes, and the longest shard of run
+# 51156056419 took 21. The campaign itself stays capped at 5 minutes.
+DEFAULT_SHARD_CEILING_MINUTES = 30
 DIFFERENTIAL_FUZZ_TARGETS = {
     ("oraclemcp-guard", "alter_session_parse"): 4,
 }

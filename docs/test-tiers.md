@@ -135,7 +135,7 @@ prevent. As of this writing:
    independent daily/manual Tier-2 shards. The two guard targets retain a
    shard-isolated persistent coverage corpus; each campaign is capped at 300
    seconds, 2 GiB RSS, 10 seconds per input, two Cargo build jobs, and a
-   20-minute job timeout. Plan §30.6's "22 protocol targets + the new
+   30-minute job timeout. Plan §30.6's "22 protocol targets + the new
    guard/config/sql targets" remains a breadth goal; D4 makes the 5 real
    targets runnable on a bounded schedule without claiming the larger count.
 4. **Code-coverage measurement and the mutation floor were retired (R34, §6).**
